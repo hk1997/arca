@@ -157,11 +157,11 @@ def unified_portfolio_analytics(
             legacy_realized_gbp += float(port.get("realized_pnl_gbp") or 0.0)
 
     enriched = _enrich_holdings(all_holdings, currency)
-    analytics = compute_portfolio_analytics(enriched["holdings"])
+    rates = get_fx_rates()
+    analytics = compute_portfolio_analytics(enriched["holdings"], currency=currency, rates=rates)
 
     # Compute All-Time + YTD realized P&L, dividends, win rate, and closed trades log
     current_year = str(datetime.now(UTC).year)
-    rates = get_fx_rates()
     realized_all_gbp = legacy_realized_gbp
     realized_ytd_gbp = 0.0
     dividends_all_gbp = 0.0
@@ -210,15 +210,32 @@ def unified_portfolio_analytics(
     total_closed = len(closed_trades)
     win_rate = round((wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
 
+    realized_all_conv = round(convert_amount(realized_all_gbp, "GBP", currency, rates), 2)
+    dividends_all_conv = round(convert_amount(dividends_all_gbp, "GBP", currency, rates), 2)
+    unrealized_conv = float(enriched["total_pnl"])
+    cost_basis_conv = float(enriched["total_cost"])
+    net_total_pnl = round(unrealized_conv + realized_all_conv + dividends_all_conv, 2)
+    net_total_return_pct = (
+        round((net_total_pnl / cost_basis_conv) * 100.0, 2) if cost_basis_conv > 0 else 0.0
+    )
+
     return {
         **analytics,
+        "actual_return": {
+            "currency": currency,
+            "market_value": float(enriched["total_value"]),
+            "cost_basis": cost_basis_conv,
+            "unrealized_pnl": unrealized_conv,
+            "realized_pnl": realized_all_conv,
+            "dividends": dividends_all_conv,
+            "net_total_pnl": net_total_pnl,
+            "net_total_return_pct": net_total_return_pct,
+        },
         "realized": {
             "currency": currency,
-            "all_time_pnl": round(convert_amount(realized_all_gbp, "GBP", currency, rates), 2),
+            "all_time_pnl": realized_all_conv,
             "ytd_pnl": round(convert_amount(realized_ytd_gbp, "GBP", currency, rates), 2),
-            "all_time_dividends": round(
-                convert_amount(dividends_all_gbp, "GBP", currency, rates), 2
-            ),
+            "all_time_dividends": dividends_all_conv,
             "ytd_dividends": round(convert_amount(dividends_ytd_gbp, "GBP", currency, rates), 2),
             "closed_trades_count": total_closed,
             "win_rate_pct": win_rate,

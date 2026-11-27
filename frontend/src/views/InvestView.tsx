@@ -25,12 +25,14 @@ interface PortfolioAnalyticsResponse {
   metrics: {
     return_1y_pct: number
     sp500_return_1y_pct: number
+    nasdaq_return_1y_pct: number
     ftse100_return_1y_pct: number
     sharpe_ratio: number
     sortino_ratio: number
     volatility_pct: number
     max_drawdown_pct: number
     beta: number
+    beta_nasdaq: number
     alpha_pct: number
     top3_weight_pct: number
   }
@@ -38,7 +40,24 @@ interface PortfolioAnalyticsResponse {
     labels: string[]
     portfolio: number[]
     sp500: number[]
+    nasdaq: number[]
     ftse100: number[]
+  }
+  methodology?: {
+    start_date: string
+    end_date: string
+    trading_days: number
+    risk_free_rate_pct: number
+  }
+  actual_return?: {
+    currency: string
+    market_value: number
+    cost_basis: number
+    unrealized_pnl: number
+    realized_pnl: number
+    dividends: number
+    net_total_pnl: number
+    net_total_return_pct: number
   }
   realized: {
     currency: string
@@ -306,6 +325,7 @@ export function InvestView() {
         labels: BENCHMARK_SERIES.labels,
         portfolio: BENCHMARK_SERIES.arca,
         sp500: BENCHMARK_SERIES.sp500,
+        nasdaq: BENCHMARK_SERIES.sp500.map((v, idx) => Number((v + idx * 0.6).toFixed(1))),
         ftse100: BENCHMARK_SERIES.ftse100,
       }
   const metrics = analytics?.has_data
@@ -313,15 +333,25 @@ export function InvestView() {
     : {
         return_1y_pct: 24.2,
         sp500_return_1y_pct: 19.1,
+        nasdaq_return_1y_pct: 22.8,
         ftse100_return_1y_pct: 8.4,
         sharpe_ratio: 1.42,
         sortino_ratio: 1.98,
         volatility_pct: 18.4,
         max_drawdown_pct: -11.2,
         beta: 1.18,
+        beta_nasdaq: 0.96,
         alpha_pct: 3.1,
         top3_weight_pct: 42.5,
       }
+  const actualNetPnl = analytics?.actual_return
+    ? analytics.actual_return.net_total_pnl
+    : totals.pnl + realizedAll + dividendsAll
+  const actualNetPct = analytics?.actual_return
+    ? analytics.actual_return.net_total_return_pct
+    : totals.cost > 0
+      ? ((totals.pnl + realizedAll + dividendsAll) / totals.cost) * 100
+      : 0
 
   return (
     <div className="space-y-5">
@@ -607,119 +637,189 @@ export function InvestView() {
             </div>
           ) : (
             <>
+              {/* Actual Net Profit Summary (Unrealized + Realized + Dividends) */}
+              <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-[#687588]">
+                      Actual Net Profit (All-Time)
+                    </p>
+                    <p
+                      className={`mt-1 text-2xl font-semibold tabular-nums ${
+                        actualNetPnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                      }`}
+                    >
+                      {formatMoney(actualNetPnl, currency, { signed: true })}{' '}
+                      <span className="text-sm font-medium">
+                        ({actualNetPct >= 0 ? '+' : ''}
+                        {actualNetPct.toFixed(1)}%)
+                      </span>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-xs tabular-nums text-[#98a4b5]">
+                    <span>
+                      Unrealized:{' '}
+                      <strong className={totals.pnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'}>
+                        {formatMoney(totals.pnl, currency, { signed: true })}
+                      </strong>
+                    </span>
+                    <span>
+                      Realized:{' '}
+                      <strong className={realizedAll >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'}>
+                        {formatMoney(realizedAll, currency, { signed: true })}
+                      </strong>
+                    </span>
+                    <span>
+                      Dividends:{' '}
+                      <strong className="text-[#f3f5f7]">{formatMoney(dividendsAll, currency)}</strong>
+                    </span>
+                  </div>
+                </div>
+              </section>
+
               {/* Quant Risk Metrics Grid */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Sharpe Ratio</p>
-              <p
-                className={`mt-1 text-xl font-semibold tabular-nums ${
-                  metrics.sharpe_ratio >= 1 ? 'text-[#22c58b]' : 'text-[#f3f5f7]'
-                }`}
-              >
-                {metrics.sharpe_ratio.toFixed(2)}
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Risk-adj return (4.5% Rf)</p>
-            </div>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Sharpe Ratio (1Y)</p>
+                  <p
+                    className={`mt-1 text-xl font-semibold tabular-nums ${
+                      metrics.sharpe_ratio >= 1
+                        ? 'text-[#22c58b]'
+                        : metrics.sharpe_ratio < 0
+                          ? 'text-[#f06464]'
+                          : 'text-[#f3f5f7]'
+                    }`}
+                  >
+                    {metrics.sharpe_ratio.toFixed(2)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Excess ret / vol (4.5% Rf)</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Sortino Ratio</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
-                {metrics.sortino_ratio.toFixed(2)}
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Downside risk-adjusted</p>
-            </div>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Sortino Ratio (1Y)</p>
+                  <p
+                    className={`mt-1 text-xl font-semibold tabular-nums ${
+                      metrics.sortino_ratio >= 1.5
+                        ? 'text-[#22c58b]'
+                        : metrics.sortino_ratio < 0
+                          ? 'text-[#f06464]'
+                          : 'text-[#f3f5f7]'
+                    }`}
+                  >
+                    {metrics.sortino_ratio.toFixed(2)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Downside-only risk-adj</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Max Drawdown (1Y)</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#f06464]">
-                {metrics.max_drawdown_pct.toFixed(1)}%
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Peak-to-trough drop</p>
-            </div>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Max Drawdown (1Y)</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#f06464]">
+                    {metrics.max_drawdown_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Peak-to-trough drop</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Volatility (Ann.)</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
-                {metrics.volatility_pct.toFixed(1)}%
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Annualized std dev</p>
-            </div>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Volatility (Ann.)</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                    {metrics.volatility_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Annualized daily std dev</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Beta (vs S&amp;P 500)</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
-                {metrics.beta.toFixed(2)}
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Market sensitivity</p>
-            </div>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Beta (S&amp;P / NASDAQ)</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                    {metrics.beta.toFixed(2)}{' '}
+                    <span className="text-sm font-normal text-[#38bdf8]">
+                      / {metrics.beta_nasdaq.toFixed(2)}
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Market sensitivity</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Alpha (Ann.)</p>
-              <p
-                className={`mt-1 text-xl font-semibold tabular-nums ${
-                  metrics.alpha_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                }`}
-              >
-                {metrics.alpha_pct >= 0 ? '+' : ''}
-                {metrics.alpha_pct.toFixed(1)}%
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Excess vs CAPM</p>
-            </div>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Alpha (vs S&amp;P 500)</p>
+                  <p
+                    className={`mt-1 text-xl font-semibold tabular-nums ${
+                      metrics.alpha_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                    }`}
+                  >
+                    {metrics.alpha_pct >= 0 ? '+' : ''}
+                    {metrics.alpha_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">CAPM excess return</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">1Y Weighted Return</p>
-              <p
-                className={`mt-1 text-xl font-semibold tabular-nums ${
-                  metrics.return_1y_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                }`}
-              >
-                {metrics.return_1y_pct >= 0 ? '+' : ''}
-                {metrics.return_1y_pct.toFixed(1)}%
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Current holdings 1Y</p>
-            </div>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">1Y Basket Backtest</p>
+                  <p
+                    className={`mt-1 text-xl font-semibold tabular-nums ${
+                      metrics.return_1y_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                    }`}
+                  >
+                    {metrics.return_1y_pct >= 0 ? '+' : ''}
+                    {metrics.return_1y_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Current shares held 1Y</p>
+                </div>
 
-            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-              <p className="text-[11px] text-[#687588]">Top-3 Concentration</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#e5a54b]">
-                {metrics.top3_weight_pct.toFixed(1)}%
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#687588]">Weight in top 3 stocks</p>
-            </div>
-          </div>
-
-          {/* 1Y Benchmark Comparison Chart */}
-          <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold">1-Year Indexed Performance (Base = 100)</h2>
-              <div className="flex flex-wrap gap-3 text-[11px] tabular-nums">
-                <span className="text-[#22c58b]">
-                  ● Portfolio ({metrics.return_1y_pct >= 0 ? '+' : ''}
-                  {metrics.return_1y_pct.toFixed(1)}%)
-                </span>
-                <span className="text-[#e5a54b]">
-                  ● S&amp;P 500 ({metrics.sp500_return_1y_pct >= 0 ? '+' : ''}
-                  {metrics.sp500_return_1y_pct.toFixed(1)}%)
-                </span>
-                <span className="text-[#98a4b5]">
-                  ● FTSE 100 ({metrics.ftse100_return_1y_pct >= 0 ? '+' : ''}
-                  {metrics.ftse100_return_1y_pct.toFixed(1)}%)
-                </span>
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <p className="text-[11px] text-[#687588]">Top-3 Concentration</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#e5a54b]">
+                    {metrics.top3_weight_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Weight in top 3 stocks</p>
+                </div>
               </div>
-            </div>
-            <div className="mt-4">
-              <SparklineChart
-                labels={chartSeries.labels}
-                series={[
-                  { label: 'Portfolio', values: chartSeries.portfolio, color: '#22c58b' },
-                  { label: 'S&P 500', values: chartSeries.sp500, color: '#e5a54b' },
-                  { label: 'FTSE 100', values: chartSeries.ftse100, color: '#98a4b5' },
-                ]}
-                height={165}
-                ariaLabel="1-year portfolio performance vs S&P 500 and FTSE 100"
-              />
-            </div>
-          </section>
+
+              {/* 1Y Benchmark Comparison Chart */}
+              <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold">
+                    1-Year Current Holdings Backtest (Base = 100)
+                  </h2>
+                  <div className="flex flex-wrap gap-3 text-[11px] tabular-nums">
+                    <span className="text-[#22c58b]">
+                      ● Portfolio ({metrics.return_1y_pct >= 0 ? '+' : ''}
+                      {metrics.return_1y_pct.toFixed(1)}%)
+                    </span>
+                    <span className="text-[#e5a54b]">
+                      ● S&amp;P 500 ({metrics.sp500_return_1y_pct >= 0 ? '+' : ''}
+                      {metrics.sp500_return_1y_pct.toFixed(1)}%)
+                    </span>
+                    <span className="text-[#38bdf8]">
+                      ● NASDAQ ({metrics.nasdaq_return_1y_pct >= 0 ? '+' : ''}
+                      {metrics.nasdaq_return_1y_pct.toFixed(1)}%)
+                    </span>
+                    <span className="text-[#98a4b5]">
+                      ● FTSE 100 ({metrics.ftse100_return_1y_pct >= 0 ? '+' : ''}
+                      {metrics.ftse100_return_1y_pct.toFixed(1)}%)
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-4">
+                  <SparklineChart
+                    labels={chartSeries.labels}
+                    series={[
+                      { label: 'Portfolio', values: chartSeries.portfolio, color: '#22c58b' },
+                      { label: 'S&P 500', values: chartSeries.sp500, color: '#e5a54b' },
+                      { label: 'NASDAQ', values: chartSeries.nasdaq, color: '#38bdf8' },
+                      { label: 'FTSE 100', values: chartSeries.ftse100, color: '#98a4b5' },
+                    ]}
+                    height={175}
+                    ariaLabel="1-year holdings backtest vs S&P 500, NASDAQ, and FTSE 100"
+                  />
+                </div>
+                <p className="mt-3 text-[11px] leading-relaxed text-[#687588]">
+                  Risk metrics simulate holding today&apos;s share quantities over{' '}
+                  {analytics?.methodology?.start_date
+                    ? `${analytics.methodology.start_date} → ${analytics.methodology.end_date} (${analytics.methodology.trading_days} trading days)`
+                    : 'the trailing 252 trading days'}{' '}
+                  using dividend/split-adjusted Yahoo closes (Rf = 4.5%). Actual Net Profit above
+                  reflects your real entry cost basis and closed sells.
+                </p>
+              </section>
             </>
           )}
         </div>

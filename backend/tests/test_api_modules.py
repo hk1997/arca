@@ -157,6 +157,10 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert "sortino_ratio" in body["metrics"]
     assert "max_drawdown_pct" in body["metrics"]
     assert "beta" in body["metrics"]
+    assert "beta_nasdaq" in body["metrics"]
+    assert "nasdaq_return_1y_pct" in body["metrics"]
+    assert "nasdaq" in body["series"]
+    assert "net_total_pnl" in body["actual_return"]
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]
 

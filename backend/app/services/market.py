@@ -188,12 +188,18 @@ def get_1y_daily_closes(ticker: str) -> dict[str, float]:
                 continue
             r0 = results[0]
             timestamps = r0.get("timestamp") or []
-            quote_closes = (r0.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+            indicators = r0.get("indicators", {})
+            adj_closes = (indicators.get("adjclose") or [{}])[0].get("adjclose") or []
+            raw_closes = (indicators.get("quote") or [{}])[0].get("close") or []
+            quote_closes = adj_closes if len(adj_closes) == len(timestamps) else raw_closes
             raw_curr = str(r0.get("meta", {}).get("currency") or "USD")
             scale = 0.01 if raw_curr in ("GBp", "GBX") else 1.0
 
             closes: dict[str, float] = {}
-            for ts, px in zip(timestamps, quote_closes, strict=False):
+            for idx, ts in enumerate(timestamps):
+                px = quote_closes[idx] if idx < len(quote_closes) else None
+                if (px is None or px <= 0) and idx < len(raw_closes):
+                    px = raw_closes[idx]
                 if px is None or px <= 0:
                     continue
                 day = datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d")
