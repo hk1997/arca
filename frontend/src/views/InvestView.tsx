@@ -165,6 +165,12 @@ export function InvestView() {
 
       {subTab === 'holdings' && (
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+          {activeHoldings.length === 0 ? (
+            <p className="p-8 text-center text-xs text-[#687588]">
+              No holdings yet. Click &ldquo;Broker CSV&rdquo; above to import Trading 212 or Schwab
+              trades.
+            </p>
+          ) : (
           <ul className="divide-y divide-[#1f2733]">
             {activeHoldings.map((h) => {
               const val = convertCurrency(h.shares * h.price, h.currency, currency)
@@ -204,6 +210,7 @@ export function InvestView() {
               )
             })}
           </ul>
+          )}
         </section>
       )}
 

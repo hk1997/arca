@@ -27,23 +27,29 @@ export function HomeView() {
   )
 
   const delta = convertedSeries[convertedSeries.length - 1] - convertedSeries[0]
-  const deltaPct = (delta / convertedSeries[0]) * 100
+  const deltaPct = convertedSeries[0] > 0 ? (delta / convertedSeries[0]) * 100 : 0
 
-  const novExpenses = expenses.filter((e) => e.month === '2026-11')
+  const currentMonth = new Date().toISOString().slice(0, 7)
+  const monthExpenses = expenses.filter(
+    (e) => e.month === currentMonth || e.month === '2026-11',
+  )
   const totalSpend = convertCurrency(
-    novExpenses.reduce((sum, e) => sum + e.amountGbp, 0),
+    monthExpenses.reduce((sum, e) => sum + e.amountGbp, 0),
     'GBP',
     currency,
   )
   const jointSpend = convertCurrency(
-    novExpenses.filter((e) => e.isJoint).reduce((sum, e) => sum + e.amountGbp, 0),
+    monthExpenses.filter((e) => e.isJoint).reduce((sum, e) => sum + e.amountGbp, 0),
     'GBP',
     currency,
   )
   const jointPct = totalSpend > 0 ? Math.round((jointSpend / totalSpend) * 100) : 0
   const uncategorizedCount = expenses.filter((e) => e.uncategorized).length
-  const topGoal = goals[0]
-  const topGoalPct = Math.min(100, Math.round((topGoal.currentGbp / topGoal.targetGbp) * 100))
+  const topGoal = goals[0] ?? null
+  const topGoalPct =
+    topGoal && topGoal.targetGbp > 0
+      ? Math.min(100, Math.round((topGoal.currentGbp / topGoal.targetGbp) * 100))
+      : 0
 
   return (
     <div className="space-y-5">
@@ -152,29 +158,40 @@ export function HomeView() {
 
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">{topGoal.title}</h2>
+            <h2 className="text-sm font-semibold">{topGoal ? topGoal.title : 'Financial Goals'}</h2>
             <button
               type="button"
               onClick={() => setActiveTab('hub')}
               className="text-xs font-medium text-[#22c58b] hover:underline"
             >
-              All Goals
+              {topGoal ? 'All Goals' : 'Set a Goal'}
             </button>
           </div>
-          <div className="mt-2 flex items-baseline justify-between">
-            <p className="text-2xl font-semibold tabular-nums">
-              {formatMoney(convertCurrency(topGoal.currentGbp, 'GBP', currency), currency)}
+          {topGoal ? (
+            <>
+              <div className="mt-2 flex items-baseline justify-between">
+                <p className="text-2xl font-semibold tabular-nums">
+                  {formatMoney(convertCurrency(topGoal.currentGbp, 'GBP', currency), currency)}
+                </p>
+                <span className="text-xs text-[#98a4b5] tabular-nums">
+                  of {formatMoney(convertCurrency(topGoal.targetGbp, 'GBP', currency), currency)}
+                </span>
+              </div>
+              <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+                <div
+                  className="h-full rounded-full bg-[#e5a54b]"
+                  style={{ width: `${topGoalPct}%` }}
+                />
+              </div>
+              <p className="mt-2 text-xs text-[#98a4b5]">
+                {topGoalPct}% funded · Linked to {topGoal.linkedLabel}
+              </p>
+            </>
+          ) : (
+            <p className="mt-3 text-xs text-[#687588]">
+              No goals created yet. Open the Hub tab to set your first savings target.
             </p>
-            <span className="text-xs text-[#98a4b5] tabular-nums">
-              of {formatMoney(convertCurrency(topGoal.targetGbp, 'GBP', currency), currency)}
-            </span>
-          </div>
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
-            <div className="h-full rounded-full bg-[#e5a54b]" style={{ width: `${topGoalPct}%` }} />
-          </div>
-          <p className="mt-2 text-xs text-[#98a4b5]">
-            {topGoalPct}% funded · Linked to {topGoal.linkedLabel}
-          </p>
+          )}
         </section>
       </div>
 

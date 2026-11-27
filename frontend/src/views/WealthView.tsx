@@ -106,6 +106,15 @@ export function WealthView() {
       </div>
 
       {subTab === 'accounts' ? (
+        accounts.length === 0 ? (
+          <section className="rounded-xl border border-dashed border-[#2d3848] bg-[#11151b] p-8 text-center">
+            <p className="text-sm font-medium text-[#f3f5f7]">No accounts added yet</p>
+            <p className="mt-1 text-xs text-[#687588]">
+              Your account is fresh! Add bank accounts, brokerages, or cards to start tracking
+              multi-currency net worth.
+            </p>
+          </section>
+        ) : (
         <div className="space-y-4">
           {Object.entries(grouped).map(([groupName, items]) => (
             <section key={groupName} className="rounded-xl border border-[#1f2733] bg-[#11151b]">
@@ -155,6 +164,7 @@ export function WealthView() {
             </section>
           ))}
         </div>
+        )
       ) : (
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
           <h2 className="text-sm font-semibold">12-Month Nightly Snapshots</h2>

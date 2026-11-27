@@ -22,6 +22,17 @@ export function SparklineChart({
   const padX = 8
   const padY = 12
   const allValues = series.flatMap((s) => s.values)
+  if (allValues.length === 0) {
+    return (
+      <div
+        role="img"
+        aria-label={ariaLabel}
+        className="flex h-28 items-center justify-center rounded-lg border border-dashed border-[#1f2733] text-xs text-[#687588]"
+      >
+        No history data yet
+      </div>
+    )
+  }
   const minVal = Math.min(...allValues)
   const maxVal = Math.max(...allValues)
   const range = maxVal - minVal || 1

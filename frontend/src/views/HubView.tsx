@@ -82,6 +82,11 @@ export function HubView() {
           </button>
         </div>
 
+        {goals.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#2d3848] bg-[#11151b] p-6 text-center text-xs text-[#687588]">
+            No financial goals yet.
+          </div>
+        ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {goals.map((g) => {
             const pct = Math.min(100, Math.round((g.currentGbp / g.targetGbp) * 100))
@@ -109,6 +114,7 @@ export function HubView() {
             )
           })}
         </div>
+        )}
       </section>
 
       {/* Scheduled Automations */}

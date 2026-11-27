@@ -1,4 +1,5 @@
 import { AppShell } from './components/AppShell'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { QuickAddSheet } from './components/QuickAddSheet'
 import { ArcaProvider, useArca } from './state/arcaStore'
 import { AuthView } from './views/AuthView'
@@ -43,9 +44,11 @@ function ArcaRoot() {
 
 export function App() {
   return (
-    <ArcaProvider>
-      <ArcaRoot />
-    </ArcaProvider>
+    <ErrorBoundary>
+      <ArcaProvider>
+        <ArcaRoot />
+      </ArcaProvider>
+    </ErrorBoundary>
   )
 }
 

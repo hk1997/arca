@@ -1,8 +1,15 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from './App'
+import { HomeView } from './views/HomeView'
+import { ArcaProvider } from './state/arcaStore'
 
 describe('Arca Interactive Mock', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    localStorage.clear()
+  })
+
   it('renders Home dashboard and switches display currency live', () => {
     render(<App />)
 
@@ -35,5 +42,25 @@ describe('Arca Interactive Mock', () => {
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Spend' })[0])
     expect(screen.getByText('Blue Bottle Coffee')).toBeInTheDocument()
+  })
+
+  it('renders cleanly with empty live API data (brand-new user regression test)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/portfolios/unified')) {
+        return { ok: true, json: async () => ({ portfolios: [], holdings: [] }) } as Response
+      }
+      return { ok: true, json: async () => [] } as Response
+    })
+
+    render(
+      <ArcaProvider>
+        <HomeView />
+      </ArcaProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('Household Net Worth')).toBeInTheDocument()
+    })
   })
 })
