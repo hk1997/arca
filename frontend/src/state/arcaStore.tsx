@@ -42,6 +42,19 @@ export interface ToastMessage {
   message: string
 }
 
+export interface SyncedPortfolioAccount {
+  portfolioId: string
+  name: string
+  broker: string
+  owner: 'me' | 'partner'
+  ownerName: string
+  holdingsCount: number
+  valueInCurrency: number
+  costInCurrency: number
+  pnlInCurrency: number
+  pnlPct: number
+}
+
 interface ArcaContextValue {
   mode: 'demo' | 'live'
   authenticated: boolean
@@ -57,6 +70,9 @@ interface ArcaContextValue {
   logout: () => void
   activeTab: TabId
   setActiveTab: (tab: TabId) => void
+  selectedInvestPortfolio: string
+  setSelectedInvestPortfolio: (portfolioId: string) => void
+  openPortfolioInInvest: (portfolioId: string) => void
   currency: CurrencyCode
   setCurrency: (c: CurrencyCode) => void
   scope: ViewScope
@@ -66,6 +82,8 @@ interface ArcaContextValue {
   closeQuickAdd: () => void
   quickAddMode: 'expense' | 'transfer' | 'goal'
   accounts: AccountItem[]
+  syncedEquityPortfolios: SyncedPortfolioAccount[]
+  equitiesTotalInCurrency: number
   accountTxns: AccountTransaction[]
   expenses: ExpenseItem[]
   rules: CategoryRule[]
@@ -122,6 +140,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   )
 
   const [activeTab, setActiveTab] = useState<TabId>('home')
+  const [selectedInvestPortfolio, setSelectedInvestPortfolio] = useState<string>('all')
   const [currency, setCurrency] = useState<CurrencyCode>('GBP')
   const [scope, setScope] = useState<ViewScope>('household')
   const [quickAddOpen, setQuickAddOpen] = useState(false)
@@ -346,13 +365,63 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const openPortfolioInInvest = useCallback((portfolioId: string) => {
+    setSelectedInvestPortfolio(portfolioId)
+    setActiveTab('invest')
+  }, [])
+
+  // Exclude legacy manual brokerage rows so Equity Portfolios are always the single live source of truth
   const scopedAccounts = useMemo(
-    () => (scope === 'household' ? accounts : accounts.filter((a) => a.owner === 'me')),
+    () =>
+      accounts.filter((a) => {
+        if (a.accountClass === 'brokerage') return false
+        return scope === 'household' || a.owner === 'me'
+      }),
     [accounts, scope],
   )
 
+  const syncedEquityPortfolios = useMemo<SyncedPortfolioAccount[]>(() => {
+    const visiblePorts =
+      scope === 'household' ? portfolios : portfolios.filter((p) => p.owner === 'me')
+    const byPort = new Map<string, { value: number; cost: number; count: number }>()
+    for (const h of holdings) {
+      const val = convertCurrency(h.shares * h.price, h.currency, currency)
+      const cost = convertCurrency(h.shares * h.avgCost, h.currency, currency)
+      const prev = byPort.get(h.portfolioId) ?? { value: 0, cost: 0, count: 0 }
+      prev.value += val
+      prev.cost += cost
+      prev.count += 1
+      byPort.set(h.portfolioId, prev)
+    }
+    return visiblePorts
+      .map((p): SyncedPortfolioAccount => {
+        const agg = byPort.get(p.id) ?? { value: 0, cost: 0, count: 0 }
+        const pnl = agg.value - agg.cost
+        const pnlPct = agg.cost > 0 ? (pnl / agg.cost) * 100 : 0
+        return {
+          portfolioId: p.id,
+          name: p.name,
+          broker: p.broker,
+          owner: p.owner,
+          ownerName: p.ownerName || (p.owner === 'me' ? 'You' : 'Partner'),
+          holdingsCount: agg.count,
+          valueInCurrency: agg.value,
+          costInCurrency: agg.cost,
+          pnlInCurrency: pnl,
+          pnlPct,
+        }
+      })
+      .filter((p) => p.holdingsCount > 0 || p.valueInCurrency > 0)
+      .sort((a, b) => b.valueInCurrency - a.valueInCurrency)
+  }, [portfolios, holdings, scope, currency])
+
+  const equitiesTotalInCurrency = useMemo(
+    () => syncedEquityPortfolios.reduce((sum, p) => sum + p.valueInCurrency, 0),
+    [syncedEquityPortfolios],
+  )
+
   const { assetsInCurrency, liabilitiesInCurrency, netWorthInCurrency } = useMemo(() => {
-    let assets = 0
+    let assets = equitiesTotalInCurrency
     let liabilities = 0
     for (const acc of scopedAccounts) {
       const val = convertCurrency(acc.balance, acc.currency, currency)
@@ -364,7 +433,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       liabilitiesInCurrency: liabilities,
       netWorthInCurrency: assets - liabilities,
     }
-  }, [scopedAccounts, currency])
+  }, [scopedAccounts, equitiesTotalInCurrency, currency])
 
   const openQuickAdd = (initialMode: 'expense' | 'transfer' | 'goal' = 'expense') => {
     setQuickAddMode(initialMode)
@@ -855,6 +924,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         logout,
         activeTab,
         setActiveTab,
+        selectedInvestPortfolio,
+        setSelectedInvestPortfolio,
+        openPortfolioInInvest,
         currency,
         setCurrency,
         scope,
@@ -864,6 +936,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         closeQuickAdd,
         quickAddMode,
         accounts: scopedAccounts,
+        syncedEquityPortfolios,
+        equitiesTotalInCurrency,
         accountTxns,
         expenses: scope === 'household' ? expenses : expenses.filter((e) => e.owner === 'me'),
         rules,

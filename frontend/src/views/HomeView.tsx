@@ -10,6 +10,8 @@ export function HomeView() {
   const {
     currency,
     scope,
+    accounts,
+    equitiesTotalInCurrency,
     netWorthInCurrency,
     assetsInCurrency,
     liabilitiesInCurrency,
@@ -18,6 +20,11 @@ export function HomeView() {
     automations,
     setActiveTab,
   } = useArca()
+
+  const cashTotal = accounts
+    .filter((a) => a.classification === 'asset' && a.accountClass === 'cash')
+    .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
+  const otherAssetsTotal = Math.max(0, assetsInCurrency - equitiesTotalInCurrency - cashTotal)
 
   const [range, setRange] = useState<RangeKey>('3M')
   const series = NET_WORTH_SERIES[range]
@@ -97,23 +104,60 @@ export function HomeView() {
           <SparklineChart
             labels={series.labels}
             series={[{ label: 'Net Worth', values: convertedSeries, color: '#22c58b', fill: true }]}
+            formatY={(v) => formatMoney(v, currency, { compact: true })}
             ariaLabel={`Net worth trend over ${range}`}
           />
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[#1f2733] pt-3.5 text-xs">
-          <div>
-            <span className="text-[#687588]">Total Assets</span>
+        <div className="mt-4 grid grid-cols-3 gap-2.5 border-t border-[#1f2733] pt-3.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setActiveTab('invest')}
+            className="rounded-lg bg-[#090b0e] p-2.5 text-left transition hover:bg-[#171d26]"
+          >
+            <span className="flex items-center gap-1 text-[11px] text-[#687588]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#22c58b]" />
+              Equities
+            </span>
             <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f3f5f7]">
-              {formatMoney(assetsInCurrency, currency)}
+              {formatMoney(equitiesTotalInCurrency, currency, { compact: true })}
             </p>
-          </div>
-          <div className="text-right">
-            <span className="text-[#687588]">Liabilities</span>
-            <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f06464]">
-              {formatMoney(liabilitiesInCurrency, currency)}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('wealth')}
+            className="rounded-lg bg-[#090b0e] p-2.5 text-left transition hover:bg-[#171d26]"
+          >
+            <span className="flex items-center gap-1 text-[11px] text-[#687588]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#e5a54b]" />
+              Cash
+            </span>
+            <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f3f5f7]">
+              {formatMoney(cashTotal, currency, { compact: true })}
             </p>
-          </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('wealth')}
+            className="rounded-lg bg-[#090b0e] p-2.5 text-left transition hover:bg-[#171d26]"
+          >
+            <span className="flex items-center gap-1 text-[11px] text-[#687588]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              Property
+            </span>
+            <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f3f5f7]">
+              {formatMoney(otherAssetsTotal, currency, { compact: true })}
+            </p>
+          </button>
+        </div>
+
+        <div className="mt-3 flex items-center justify-between text-xs text-[#687588] tabular-nums">
+          <span>
+            Assets <strong className="text-[#f3f5f7]">{formatMoney(assetsInCurrency, currency, { compact: true })}</strong>
+          </span>
+          <span>
+            Liabilities <strong className="text-[#f06464]">{formatMoney(liabilitiesInCurrency, currency, { compact: true })}</strong>
+          </span>
         </div>
       </section>
 

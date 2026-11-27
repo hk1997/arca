@@ -13,7 +13,7 @@ from app.models import (
     TransferCreate,
     utc_now_iso,
 )
-from app.services.market import convert_amount, get_fx_rates
+from app.services.market import convert_amount, get_fx_rates, get_live_quote
 
 router = APIRouter(prefix="/api/v1", tags=["wealth"])
 
@@ -34,6 +34,25 @@ def compute_household_net_worth_gbp(household_id: str) -> dict[str, float]:
             liabilities += bal_gbp
         else:
             assets += bal_gbp
+
+    # Auto-include live Equity Portfolio valuations (no manually maintained brokerage duplicates)
+    ports = [
+        p
+        for p in query_prefix(f"HH#{household_id}", "PORT#")
+        if str(p.get("sk", "")).count("#") == 1
+    ]
+    for port in ports:
+        for h in query_prefix(f"PORT#{port['id']}", "HOLDING#"):
+            tk = str(h.get("ticker") or "").upper()
+            shares = float(h.get("shares") or 0.0)
+            avg_cost = float(h.get("avg_cost") or 0.0)
+            if shares <= 0 or not tk:
+                continue
+            q = get_live_quote(tk, fallback_price=avg_cost)
+            px = float(q.get("price") or avg_cost)
+            h_curr = str(h.get("currency") or q.get("currency") or "USD")
+            assets += convert_amount(shares * px, h_curr, "GBP", rates)
+
     return {
         "total_assets_gbp": round(assets, 2),
         "total_liabilities_gbp": round(liabilities, 2),

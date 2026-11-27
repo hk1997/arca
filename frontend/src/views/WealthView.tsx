@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { ArrowRightLeft, ChevronRight, Plus, Trash2, X } from 'lucide-react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { ArrowRightLeft, ChevronRight, Plus, Trash2, TrendingUp, X } from 'lucide-react'
 import { OwnerChip } from '../components/OwnerChip'
 import { SparklineChart } from '../components/SparklineChart'
 import {
@@ -24,12 +24,15 @@ const CLASS_LABEL: Record<AccountItem['accountClass'], string> = {
 export function WealthView() {
   const {
     accounts,
+    syncedEquityPortfolios,
+    equitiesTotalInCurrency,
     currency,
     scope,
     assetsInCurrency,
     liabilitiesInCurrency,
     netWorthInCurrency,
     openQuickAdd,
+    openPortfolioInInvest,
     createAccount,
     updateAccountBalance,
     deleteAccount,
@@ -62,12 +65,58 @@ export function WealthView() {
       .finally(() => setLoadingTxns(false))
   }, [selectedAccount, loadAccountTransactions])
 
-  const grouped = accounts.reduce<Record<string, AccountItem[]>>((acc, item) => {
-    const key = CLASS_LABEL[item.accountClass] || 'Other'
-    acc[key] = acc[key] ? [...acc[key], item] : [item]
-    return acc
-  }, {})
+  const grouped = useMemo(() => {
+    const map = new Map<string, { items: AccountItem[]; total: number; isLiability: boolean }>()
+    for (const item of accounts) {
+      const key = CLASS_LABEL[item.accountClass] || 'Other'
+      const val = convertCurrency(item.balance, item.currency, currency)
+      const entry = map.get(key) ?? {
+        items: [],
+        total: 0,
+        isLiability: item.classification === 'liability',
+      }
+      entry.items.push(item)
+      entry.total += val
+      map.set(key, entry)
+    }
+    return Array.from(map.entries()).map(([name, data]) => ({
+      name,
+      items: data.items.sort(
+        (a, b) =>
+          convertCurrency(b.balance, b.currency, currency) -
+          convertCurrency(a.balance, a.currency, currency),
+      ),
+      total: data.total,
+      isLiability: data.isLiability,
+    }))
+  }, [accounts, currency])
 
+  const allocationSlices = useMemo(() => {
+    if (assetsInCurrency <= 0) return []
+    const byClass: Record<string, number> = {
+      equities: equitiesTotalInCurrency,
+      property: 0,
+      cash: 0,
+      pension: 0,
+    }
+    for (const acc of accounts) {
+      if (acc.classification !== 'asset') continue
+      const v = convertCurrency(acc.balance, acc.currency, currency)
+      if (acc.accountClass === 'property') byClass.property += v
+      else if (acc.accountClass === 'pension') byClass.pension += v
+      else byClass.cash += v
+    }
+    return [
+      { label: 'Equities (Live)', value: byClass.equities, color: '#22c58b' },
+      { label: 'Property', value: byClass.property, color: '#38bdf8' },
+      { label: 'Cash & Savings', value: byClass.cash, color: '#e5a54b' },
+      { label: 'Pension', value: byClass.pension, color: '#a78bfa' },
+    ]
+      .filter((s) => s.value > 0)
+      .map((s) => ({ ...s, pct: (s.value / assetsInCurrency) * 100 }))
+  }, [accounts, equitiesTotalInCurrency, assetsInCurrency, currency])
+
+  const totalAccountCount = accounts.length + syncedEquityPortfolios.length
   const historySeries = NET_WORTH_SERIES['1Y']
   const historyValues = historySeries.valuesGbp.map((v) => convertCurrency(v, 'GBP', currency))
 
@@ -110,7 +159,9 @@ export function WealthView() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth &amp; Accounts</h1>
-          <p className="text-xs text-[#687588]">Multi-currency ledger with automatic FX conversion</p>
+          <p className="text-xs text-[#687588]">
+            Live-synced equity portfolios + multi-currency cash &amp; property
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -154,6 +205,37 @@ export function WealthView() {
         </div>
       </div>
 
+      {/* Asset Allocation Bar */}
+      {allocationSlices.length > 0 && (
+        <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-[#98a4b5]">Asset Allocation</span>
+            <span className="tabular-nums text-[#687588]">
+              {formatMoney(assetsInCurrency, currency, { compact: true })} total
+            </span>
+          </div>
+          <div className="mt-2.5 flex h-2.5 w-full overflow-hidden rounded-full bg-[#171d26]">
+            {allocationSlices.map((sl) => (
+              <div
+                key={sl.label}
+                style={{ width: `${sl.pct}%`, backgroundColor: sl.color }}
+                title={`${sl.label}: ${sl.pct.toFixed(1)}%`}
+                className="h-full border-r border-[#090b0e] last:border-r-0"
+              />
+            ))}
+          </div>
+          <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] tabular-nums">
+            {allocationSlices.map((sl) => (
+              <span key={sl.label} className="inline-flex items-center gap-1.5 text-[#98a4b5]">
+                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: sl.color }} />
+                <span>{sl.label}</span>
+                <strong className="text-[#f3f5f7]">{sl.pct.toFixed(0)}%</strong>
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Segmented Switch */}
       <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#11151b] p-1 ring-1 ring-[#1f2733]">
         <button
@@ -163,7 +245,7 @@ export function WealthView() {
             subTab === 'accounts' ? 'bg-[#171d26] text-[#f3f5f7]' : 'text-[#687588]'
           }`}
         >
-          Accounts ({accounts.length})
+          Accounts ({totalAccountCount})
         </button>
         <button
           type="button"
@@ -177,11 +259,11 @@ export function WealthView() {
       </div>
 
       {subTab === 'accounts' ? (
-        accounts.length === 0 ? (
+        totalAccountCount === 0 ? (
           <section className="rounded-xl border border-dashed border-[#2d3848] bg-[#11151b] p-8 text-center">
             <p className="text-sm font-medium text-[#f3f5f7]">No accounts added yet</p>
             <p className="mt-1 text-xs text-[#687588]">
-              Add bank accounts, brokerages, property, or cards to start tracking net worth.
+              Add bank accounts, property, or cards — stock portfolios auto-sync from Invest.
             </p>
             <button
               type="button"
@@ -194,13 +276,99 @@ export function WealthView() {
           </section>
         ) : (
           <div className="space-y-4">
-            {Object.entries(grouped).map(([groupName, items]) => (
-              <section key={groupName} className="rounded-xl border border-[#1f2733] bg-[#11151b]">
-                <div className="border-b border-[#1f2733] px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-[#687588]">
-                  {groupName}
+            {/* Live Auto-Synced Equity Portfolios */}
+            {syncedEquityPortfolios.length > 0 && (
+              <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+                <div className="flex items-center justify-between border-b border-[#1f2733] px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <TrendingUp className="h-3.5 w-3.5 text-[#22c58b]" />
+                    <span className="text-xs font-semibold uppercase tracking-wider text-[#98a4b5]">
+                      Equity Portfolios
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#22c58b]/12 px-2 py-0.5 text-[10px] font-semibold text-[#22c58b]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#22c58b]" />
+                      Auto-Synced
+                    </span>
+                  </div>
+                  <span className="text-xs font-semibold tabular-nums text-[#f3f5f7]">
+                    {formatMoney(equitiesTotalInCurrency, currency)}
+                    {assetsInCurrency > 0 && (
+                      <span className="ml-1.5 font-normal text-[#687588]">
+                        ({((equitiesTotalInCurrency / assetsInCurrency) * 100).toFixed(0)}%)
+                      </span>
+                    )}
+                  </span>
                 </div>
                 <ul className="divide-y divide-[#1f2733]">
-                  {items.map((acc) => {
+                  {syncedEquityPortfolios.map((port) => (
+                    <li key={port.portfolioId}>
+                      <button
+                        type="button"
+                        onClick={() => openPortfolioInInvest(port.portfolioId)}
+                        className="flex w-full items-center justify-between px-4 py-3 text-left transition hover:bg-[#171d26]/60"
+                      >
+                        <div className="min-w-0 pr-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="truncate text-sm font-medium text-[#f3f5f7]">
+                              {port.name}
+                            </p>
+                            {scope === 'household' && (
+                              <OwnerChip name={port.ownerName} isMe={port.owner === 'me'} />
+                            )}
+                          </div>
+                          <p className="text-xs text-[#687588]">
+                            {port.broker} · {port.holdingsCount}{' '}
+                            {port.holdingsCount === 1 ? 'stock' : 'stocks'} · Live quotes
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <div className="text-right tabular-nums">
+                            <p className="text-sm font-semibold text-[#f3f5f7]">
+                              {formatMoney(port.valueInCurrency, currency)}
+                            </p>
+                            <span
+                              className={`inline-block rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                port.pnlPct >= 0
+                                  ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                                  : 'bg-[#f06464]/15 text-[#f06464]'
+                              }`}
+                            >
+                              {port.pnlPct >= 0 ? '+' : ''}
+                              {port.pnlPct.toFixed(1)}%
+                            </span>
+                          </div>
+                          <ChevronRight className="h-4 w-4 text-[#687588]" />
+                        </div>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {/* Cash, Property, Pension, Liabilities */}
+            {grouped.map((group) => (
+              <section key={group.name} className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+                <div className="flex items-center justify-between border-b border-[#1f2733] px-4 py-2.5">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#687588]">
+                    {group.name}
+                  </span>
+                  <span
+                    className={`text-xs font-semibold tabular-nums ${
+                      group.isLiability ? 'text-[#f06464]' : 'text-[#f3f5f7]'
+                    }`}
+                  >
+                    {group.isLiability ? '-' : ''}
+                    {formatMoney(group.total, currency)}
+                    {!group.isLiability && assetsInCurrency > 0 && (
+                      <span className="ml-1.5 font-normal text-[#687588]">
+                        ({((group.total / assetsInCurrency) * 100).toFixed(0)}%)
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <ul className="divide-y divide-[#1f2733]">
+                  {group.items.map((acc) => {
                     const converted = convertCurrency(acc.balance, acc.currency, currency)
                     const isLiability = acc.classification === 'liability'
                     return (
@@ -210,9 +378,11 @@ export function WealthView() {
                           onClick={() => setSelectedAccount(acc)}
                           className="flex w-full items-center justify-between px-4 py-3 text-left transition hover:bg-[#171d26]/60"
                         >
-                          <div>
+                          <div className="min-w-0 pr-3">
                             <div className="flex flex-wrap items-center gap-2">
-                              <p className="text-sm font-medium text-[#f3f5f7]">{acc.name}</p>
+                              <p className="truncate text-sm font-medium text-[#f3f5f7]">
+                                {acc.name}
+                              </p>
                               {scope === 'household' && (
                                 <OwnerChip name={acc.ownerName} isMe={acc.owner === 'me'} />
                               )}
@@ -221,7 +391,7 @@ export function WealthView() {
                               {acc.institution} · {acc.updatedLabel}
                             </p>
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex shrink-0 items-center gap-2">
                             <div className="text-right tabular-nums">
                               <p
                                 className={`text-sm font-semibold ${
@@ -258,7 +428,8 @@ export function WealthView() {
             <SparklineChart
               labels={historySeries.labels}
               series={[{ label: 'Net Worth', values: historyValues, color: '#22c58b', fill: true }]}
-              height={160}
+              formatY={(v) => formatMoney(v, currency, { compact: true })}
+              height={170}
               ariaLabel="12-month net worth snapshot history"
             />
           </div>
@@ -285,6 +456,10 @@ export function WealthView() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+            <p className="mt-1 text-[11px] text-[#687588]">
+              Equity portfolios auto-sync from the Invest tab — add bank, savings, property, or
+              credit accounts here.
+            </p>
 
             <form onSubmit={(e) => void handleCreateAccount(e)} className="mt-4 space-y-3.5">
               <div>
@@ -307,7 +482,7 @@ export function WealthView() {
                 </label>
                 <input
                   id="acc-inst"
-                  placeholder="e.g. HSBC UK, SBI, Trading 212"
+                  placeholder="e.g. HSBC UK, SBI, Revolut"
                   value={newInst}
                   onChange={(e) => setNewInst(e.target.value)}
                   className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
@@ -340,7 +515,6 @@ export function WealthView() {
                     className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm text-[#f3f5f7]"
                   >
                     <option value="cash">Cash &amp; Savings</option>
-                    <option value="brokerage">Investments</option>
                     <option value="pension">Pension</option>
                     <option value="property">Property</option>
                     <option value="credit_card">Credit Card</option>
@@ -383,7 +557,10 @@ export function WealthView() {
               </div>
 
               {accError && (
-                <p role="alert" className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]">
+                <p
+                  role="alert"
+                  className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]"
+                >
                   {accError}
                 </p>
               )}

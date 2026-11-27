@@ -147,10 +147,15 @@ def unified_portfolio_analytics(
 
     all_holdings: list[dict[str, Any]] = []
     all_txns: list[dict[str, Any]] = []
+    port_name_by_id: dict[str, str] = {}
     legacy_realized_gbp = 0.0
     for port in portfolios:
-        all_holdings.extend(query_prefix(f"PORT#{port['id']}", "HOLDING#"))
-        port_txns = query_prefix(f"PORT#{port['id']}", "TX#")
+        pid = str(port["id"])
+        port_name_by_id[pid] = str(port.get("name") or pid)
+        all_holdings.extend(query_prefix(f"PORT#{pid}", "HOLDING#"))
+        port_txns = query_prefix(f"PORT#{pid}", "TX#")
+        for t in port_txns:
+            t.setdefault("portfolio_id", pid)
         all_txns.extend(port_txns)
         has_sell_tx = any("sell" in str(t.get("action", "")).lower() for t in port_txns)
         if not has_sell_tx:
@@ -160,13 +165,16 @@ def unified_portfolio_analytics(
     rates = get_fx_rates()
     analytics = compute_portfolio_analytics(enriched["holdings"], currency=currency, rates=rates)
 
-    # Compute All-Time + YTD realized P&L, dividends, win rate, and closed trades log
+    # Compute All-Time + YTD realized P&L, dividends, win rate, and complete closed trades log
     current_year = str(datetime.now(UTC).year)
     realized_all_gbp = legacy_realized_gbp
     realized_ytd_gbp = 0.0
     dividends_all_gbp = 0.0
     dividends_ytd_gbp = 0.0
     wins = 0
+    losses = 0
+    gross_wins_gbp = 0.0
+    gross_losses_gbp = 0.0
     closed_trades: list[dict[str, Any]] = []
 
     for tx in sorted(all_txns, key=lambda x: str(x.get("executed_at", "")), reverse=True):
@@ -180,14 +188,26 @@ def unified_portfolio_analytics(
                 realized_ytd_gbp += res_gbp
             if res_gbp > 0:
                 wins += 1
+                gross_wins_gbp += res_gbp
+            elif res_gbp < 0:
+                losses += 1
+                gross_losses_gbp += abs(res_gbp)
+            pid = str(tx.get("portfolio_id") or "")
+            sh = float(tx.get("shares", 0))
+            px = float(tx.get("price", 0))
+            tx_curr = str(tx.get("currency") or "USD")
             closed_trades.append(
                 {
                     "id": str(tx.get("id", "")),
+                    "portfolio_id": pid,
+                    "portfolio_name": port_name_by_id.get(pid, ""),
                     "date": date_str,
+                    "is_ytd": is_ytd,
                     "ticker": str(tx.get("ticker", "")),
-                    "shares": float(tx.get("shares", 0)),
-                    "price": float(tx.get("price", 0)),
-                    "currency": str(tx.get("currency") or "USD"),
+                    "shares": sh,
+                    "price": px,
+                    "currency": tx_curr,
+                    "proceeds": round(convert_amount(sh * px, tx_curr, currency, rates), 2),
                     "result": round(convert_amount(res_gbp, "GBP", currency, rates), 2),
                 }
             )
@@ -209,6 +229,19 @@ def unified_portfolio_analytics(
 
     total_closed = len(closed_trades)
     win_rate = round((wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
+    profit_factor = (
+        round(gross_wins_gbp / gross_losses_gbp, 2)
+        if gross_losses_gbp > 0
+        else (99.0 if gross_wins_gbp > 0 else 0.0)
+    )
+    avg_win_conv = (
+        round(convert_amount(gross_wins_gbp / wins, "GBP", currency, rates), 2) if wins > 0 else 0.0
+    )
+    avg_loss_conv = (
+        round(convert_amount(-gross_losses_gbp / losses, "GBP", currency, rates), 2)
+        if losses > 0
+        else 0.0
+    )
 
     realized_all_conv = round(convert_amount(realized_all_gbp, "GBP", currency, rates), 2)
     dividends_all_conv = round(convert_amount(dividends_all_gbp, "GBP", currency, rates), 2)
@@ -238,8 +271,13 @@ def unified_portfolio_analytics(
             "all_time_dividends": dividends_all_conv,
             "ytd_dividends": round(convert_amount(dividends_ytd_gbp, "GBP", currency, rates), 2),
             "closed_trades_count": total_closed,
+            "wins_count": wins,
+            "losses_count": losses,
             "win_rate_pct": win_rate,
-            "recent_sells": closed_trades[:15],
+            "profit_factor": profit_factor,
+            "avg_win": avg_win_conv,
+            "avg_loss": avg_loss_conv,
+            "recent_sells": closed_trades,
         },
     }
 
@@ -404,8 +442,17 @@ async def import_broker_csv(
                     old_shares = float(existing["shares"])
                     old_avg = float(existing["avg_cost"])
                     sold = min(shares, old_shares)
-                    pnl = float(tx.get("result") or 0.0) or (price - old_avg) * sold
-                    realized_pnl += pnl
+                    raw_res = float(tx.get("result") or 0.0)
+                    if raw_res == 0.0 and sold > 0:
+                        tx_curr = str(tx.get("currency") or existing.get("currency") or "USD")
+                        pnl_gbp = round(
+                            convert_amount((price - old_avg) * sold, tx_curr, "GBP"), 2
+                        )
+                        tx["result"] = pnl_gbp
+                        put_item(tx)
+                        realized_pnl += pnl_gbp
+                    else:
+                        realized_pnl += raw_res
                     remaining = round(old_shares - sold, 6)
                     if remaining <= 1e-4:
                         delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")

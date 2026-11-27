@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Loader2,
   Plus,
+  Search,
   Trash2,
   Upload,
   X,
@@ -19,6 +20,20 @@ import {
 } from '../data/mockData'
 import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
+
+interface ClosedSellTrade {
+  id: string
+  portfolio_id?: string
+  portfolio_name?: string
+  date: string
+  is_ytd?: boolean
+  ticker: string
+  shares: number
+  price: number
+  currency?: string
+  proceeds?: number
+  result: number
+}
 
 interface PortfolioAnalyticsResponse {
   has_data: boolean
@@ -66,18 +81,37 @@ interface PortfolioAnalyticsResponse {
     all_time_dividends: number
     ytd_dividends: number
     closed_trades_count: number
+    wins_count?: number
+    losses_count?: number
     win_rate_pct: number
-    recent_sells: Array<{
-      id: string
-      date: string
-      ticker: string
-      shares: number
-      price: number
-      currency?: string
-      result: number
-    }>
+    profit_factor?: number
+    avg_win?: number
+    avg_loss?: number
+    recent_sells: ClosedSellTrade[]
   }
 }
+
+type PillTone = 'good' | 'warn' | 'bad' | 'neutral'
+
+function StatusPill({ label, tone }: { label: string; tone: PillTone }) {
+  const cls =
+    tone === 'good'
+      ? 'bg-[#22c58b]/15 text-[#22c58b] ring-[#22c58b]/25'
+      : tone === 'warn'
+        ? 'bg-[#e5a54b]/15 text-[#e5a54b] ring-[#e5a54b]/25'
+        : tone === 'bad'
+          ? 'bg-[#f06464]/15 text-[#f06464] ring-[#f06464]/25'
+          : 'bg-[#171d26] text-[#98a4b5] ring-[#273140]'
+  return (
+    <span
+      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ${cls}`}
+    >
+      {label}
+    </span>
+  )
+}
+
+const SLICE_COLORS = ['#22c58b', '#38bdf8', '#e5a54b', '#a78bfa', '#f472b6', '#475569']
 
 export function InvestView() {
   const {
@@ -86,11 +120,16 @@ export function InvestView() {
     holdings,
     currency,
     scope,
+    selectedInvestPortfolio,
+    setSelectedInvestPortfolio,
     uploadBrokerCsv,
     createPortfolio,
     deletePortfolio,
   } = useArca()
-  const [selectedPort, setSelectedPort] = useState<string>('all')
+
+  const selectedPort = selectedInvestPortfolio
+  const setSelectedPort = setSelectedInvestPortfolio
+
   const [subTab, setSubTab] = useState<'holdings' | 'analytics' | 'realized'>('holdings')
   const [importStatus, setImportStatus] = useState<string | null>(null)
   const [importingCsv, setImportingCsv] = useState(false)
@@ -103,6 +142,22 @@ export function InvestView() {
   const [portBroker, setPortBroker] = useState('')
   const [analytics, setAnalytics] = useState<PortfolioAnalyticsResponse | null>(null)
   const [loadingAnalytics, setLoadingAnalytics] = useState(false)
+  const [tradeFilter, setTradeFilter] = useState<'all' | 'ytd' | 'wins' | 'losses'>('all')
+  const [tradeSearch, setTradeSearch] = useState('')
+
+  const visiblePortfolios = useMemo(
+    () => (scope === 'household' ? portfolios : portfolios.filter((p) => p.owner === 'me')),
+    [portfolios, scope],
+  )
+
+  const visiblePortIds = useMemo(
+    () => new Set(visiblePortfolios.map((p) => p.id)),
+    [visiblePortfolios],
+  )
+
+  // If scope changed and selected portfolio is no longer visible, cleanly fall back to All Unified
+  const effectivePort =
+    selectedPort !== 'all' && visiblePortIds.has(selectedPort) ? selectedPort : 'all'
 
   useEffect(() => {
     if (mode !== 'live' || (subTab !== 'analytics' && subTab !== 'realized')) return
@@ -110,7 +165,7 @@ export function InvestView() {
     setLoadingAnalytics(true)
     setAnalytics(null)
     apiFetch<PortfolioAnalyticsResponse>(
-      `/api/v1/portfolios/unified/analytics?portfolio_id=${encodeURIComponent(selectedPort)}&currency=${currency}&scope=${scope}`,
+      `/api/v1/portfolios/unified/analytics?portfolio_id=${encodeURIComponent(effectivePort)}&currency=${currency}&scope=${scope}`,
     )
       .then((data) => {
         if (active) setAnalytics(data)
@@ -124,7 +179,7 @@ export function InvestView() {
     return () => {
       active = false
     }
-  }, [mode, subTab, selectedPort, currency, scope])
+  }, [mode, subTab, effectivePort, currency, scope])
 
   const handleCreatePortfolio = async (e: FormEvent) => {
     e.preventDefault()
@@ -147,7 +202,7 @@ export function InvestView() {
     if (!file || importingCsv) return
     setImportingCsv(true)
     try {
-      const msg = await uploadBrokerCsv(selectedPort, file)
+      const msg = await uploadBrokerCsv(effectivePort, file)
       setImportStatus(msg)
     } catch (err: unknown) {
       setImportStatus(err instanceof Error ? err.message : 'Broker CSV upload failed')
@@ -156,16 +211,6 @@ export function InvestView() {
     }
   }
 
-  const visiblePortfolios = useMemo(
-    () => (scope === 'household' ? portfolios : portfolios.filter((p) => p.owner === 'me')),
-    [portfolios, scope],
-  )
-
-  const visiblePortIds = useMemo(
-    () => new Set(visiblePortfolios.map((p) => p.id)),
-    [visiblePortfolios],
-  )
-
   const portfolioNameById = useMemo(() => {
     const map = new Map<string, string>()
     for (const p of visiblePortfolios) map.set(p.id, p.name)
@@ -173,8 +218,11 @@ export function InvestView() {
   }, [visiblePortfolios])
 
   const selectedPortfolioObj = useMemo(
-    () => (selectedPort === 'all' ? null : visiblePortfolios.find((p) => p.id === selectedPort) ?? null),
-    [visiblePortfolios, selectedPort],
+    () =>
+      effectivePort === 'all'
+        ? null
+        : (visiblePortfolios.find((p) => p.id === effectivePort) ?? null),
+    [visiblePortfolios, effectivePort],
   )
 
   const handleDeleteSelectedPortfolio = async () => {
@@ -196,9 +244,9 @@ export function InvestView() {
     () =>
       holdings.filter((h) => {
         if (!visiblePortIds.has(h.portfolioId)) return false
-        return selectedPort === 'all' || h.portfolioId === selectedPort
+        return effectivePort === 'all' || h.portfolioId === effectivePort
       }),
-    [holdings, visiblePortIds, selectedPort],
+    [holdings, visiblePortIds, effectivePort],
   )
 
   const displayHoldings = useMemo(() => {
@@ -222,7 +270,7 @@ export function InvestView() {
       lots: LotBreakdown[]
     }
 
-    if (selectedPort !== 'all') {
+    if (effectivePort !== 'all') {
       return activeHoldings
         .map((h): ConsolidatedRow => {
           const val = convertCurrency(h.shares * h.price, h.currency, currency)
@@ -288,7 +336,7 @@ export function InvestView() {
     const rows = Array.from(merged.values())
     for (const r of rows) r.lots.sort((a, b) => b.value - a.value)
     return rows.sort((a, b) => b.value - a.value)
-  }, [activeHoldings, selectedPort, currency, portfolioNameById])
+  }, [activeHoldings, effectivePort, currency, portfolioNameById])
 
   const activePortfolioCount = useMemo(
     () => new Set(activeHoldings.map((h) => h.portfolioId)).size,
@@ -307,18 +355,67 @@ export function InvestView() {
     return { value, cost, pnl, pnlPct }
   }, [displayHoldings])
 
+  const topSlices = useMemo(() => {
+    if (totals.value <= 0 || displayHoldings.length === 0) return []
+    const top5 = displayHoldings.slice(0, 5).map((h, i) => ({
+      label: h.ticker,
+      pct: (h.value / totals.value) * 100,
+      color: SLICE_COLORS[i],
+    }))
+    const restVal = displayHoldings.slice(5).reduce((s, h) => s + h.value, 0)
+    if (restVal > 0) {
+      top5.push({
+        label: `+${displayHoldings.length - 5} other`,
+        pct: (restVal / totals.value) * 100,
+        color: SLICE_COLORS[5],
+      })
+    }
+    return top5
+  }, [displayHoldings, totals.value])
+
+  const maxHoldingWeight = useMemo(() => {
+    if (totals.value <= 0 || displayHoldings.length === 0) return 1
+    return Math.max((displayHoldings[0].value / totals.value) * 100, 1)
+  }, [displayHoldings, totals.value])
+
   const fallbackRealized = visiblePortfolios
-    .filter((p) => selectedPort === 'all' || p.id === selectedPort)
+    .filter((p) => effectivePort === 'all' || p.id === effectivePort)
     .reduce((sum, p) => sum + convertCurrency(p.realizedPnlGbp, 'GBP', currency), 0)
 
   const fallbackDividends = visiblePortfolios
-    .filter((p) => selectedPort === 'all' || p.id === selectedPort)
+    .filter((p) => effectivePort === 'all' || p.id === effectivePort)
     .reduce((sum, p) => sum + convertCurrency(p.dividendsYtdGbp, 'GBP', currency), 0)
 
   const realizedAll = analytics ? analytics.realized.all_time_pnl : fallbackRealized
   const realizedYtd = analytics ? analytics.realized.ytd_pnl : fallbackRealized
   const dividendsAll = analytics ? analytics.realized.all_time_dividends : fallbackDividends
   const dividendsYtd = analytics ? analytics.realized.ytd_dividends : fallbackDividends
+
+  const allSells = useMemo(() => analytics?.realized.recent_sells ?? [], [analytics])
+  const winsCount =
+    analytics?.realized.wins_count ?? allSells.filter((t) => t.result > 0).length
+  const lossesCount =
+    analytics?.realized.losses_count ?? allSells.filter((t) => t.result < 0).length
+
+  const filteredSells = useMemo(() => {
+    const q = tradeSearch.trim().toLowerCase()
+    return allSells.filter((s) => {
+      if (tradeFilter === 'ytd' && !s.is_ytd) return false
+      if (tradeFilter === 'wins' && s.result <= 0) return false
+      if (tradeFilter === 'losses' && s.result >= 0) return false
+      if (q) {
+        const hay = `${s.ticker} ${s.portfolio_name ?? ''} ${s.date}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [allSells, tradeFilter, tradeSearch])
+
+  const filteredSellsSum = useMemo(
+    () => filteredSells.reduce((sum, s) => sum + s.result, 0),
+    [filteredSells],
+  )
+
   const chartSeries = analytics?.has_data
     ? analytics.series
     : {
@@ -344,6 +441,7 @@ export function InvestView() {
         alpha_pct: 3.1,
         top3_weight_pct: 42.5,
       }
+
   const actualNetPnl = analytics?.actual_return
     ? analytics.actual_return.net_total_pnl
     : totals.pnl + realizedAll + dividendsAll
@@ -353,12 +451,61 @@ export function InvestView() {
       ? ((totals.pnl + realizedAll + dividendsAll) / totals.cost) * 100
       : 0
 
+  // Semantic signal interpretations for quant metrics
+  const sharpeSignal: { label: string; tone: PillTone } =
+    metrics.sharpe_ratio >= 1.5
+      ? { label: 'Excellent', tone: 'good' }
+      : metrics.sharpe_ratio >= 1
+        ? { label: 'Solid', tone: 'good' }
+        : metrics.sharpe_ratio >= 0
+          ? { label: 'Subpar', tone: 'warn' }
+          : { label: 'Below Rf', tone: 'bad' }
+
+  const sortinoSignal: { label: string; tone: PillTone } =
+    metrics.sortino_ratio >= 2
+      ? { label: 'Strong', tone: 'good' }
+      : metrics.sortino_ratio >= 1
+        ? { label: 'Healthy', tone: 'good' }
+        : metrics.sortino_ratio >= 0
+          ? { label: 'Modest', tone: 'warn' }
+          : { label: 'Negative', tone: 'bad' }
+
+  const ddSignal: { label: string; tone: PillTone } =
+    metrics.max_drawdown_pct > -10
+      ? { label: 'Shallow', tone: 'good' }
+      : metrics.max_drawdown_pct > -20
+        ? { label: 'Moderate', tone: 'warn' }
+        : { label: 'Deep', tone: 'bad' }
+
+  const volSignal: { label: string; tone: PillTone } =
+    metrics.volatility_pct < 15
+      ? { label: 'Calm', tone: 'good' }
+      : metrics.volatility_pct <= 22
+        ? { label: 'Moderate', tone: 'warn' }
+        : { label: 'High Vol', tone: 'bad' }
+
+  const betaSignal: { label: string; tone: PillTone } =
+    metrics.beta < 0.85
+      ? { label: 'Defensive', tone: 'good' }
+      : metrics.beta <= 1.15
+        ? { label: 'Market-Like', tone: 'neutral' }
+        : { label: 'High Beta', tone: 'warn' }
+
+  const concSignal: { label: string; tone: PillTone } =
+    metrics.top3_weight_pct < 35
+      ? { label: 'Diversified', tone: 'good' }
+      : metrics.top3_weight_pct <= 55
+        ? { label: 'Focused', tone: 'warn' }
+        : { label: 'Concentrated', tone: 'bad' }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Investments</h1>
-          <p className="text-xs text-[#687588]">US, UK (GBp→GBP), and India holdings</p>
+          <p className="text-xs text-[#687588]">
+            Live multi-broker portfolios · auto-synced to Net Worth
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -405,9 +552,9 @@ export function InvestView() {
           type="button"
           onClick={() => setSelectedPort('all')}
           className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition ${
-            selectedPort === 'all'
+            effectivePort === 'all'
               ? 'bg-[#22c58b] text-[#06130e]'
-              : 'border border-[#1f2733] bg-[#11151b] text-[#98a4b5]'
+              : 'border border-[#1f2733] bg-[#11151b] text-[#98a4b5] hover:border-[#2d3848]'
           }`}
         >
           All Unified
@@ -418,16 +565,16 @@ export function InvestView() {
             type="button"
             onClick={() => setSelectedPort(p.id)}
             className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
-              selectedPort === p.id
+              effectivePort === p.id
                 ? 'bg-[#22c58b] text-[#06130e]'
-                : 'border border-[#1f2733] bg-[#11151b] text-[#98a4b5]'
+                : 'border border-[#1f2733] bg-[#11151b] text-[#98a4b5] hover:border-[#2d3848]'
             }`}
           >
             <span>{p.name}</span>
             {scope === 'household' && p.ownerName && (
               <span
                 className={`rounded-full px-1.5 py-0.2 text-[10px] ${
-                  selectedPort === p.id
+                  effectivePort === p.id
                     ? 'bg-[#06130e]/20 text-[#06130e]'
                     : p.owner === 'me'
                       ? 'bg-[#22c58b]/15 text-[#22c58b]'
@@ -446,13 +593,30 @@ export function InvestView() {
         <div className="flex items-start justify-between gap-2">
           <div>
             <p className="text-xs text-[#687588]">
-              {selectedPort === 'all'
+              {effectivePort === 'all'
                 ? `Unified Market Value · ${activePortfolioCount} portfolios · ${displayHoldings.length} stocks`
                 : `${selectedPortfolioObj?.name ?? 'Portfolio'} · ${selectedPortfolioObj?.broker ?? ''}`}
             </p>
-            <p className="mt-1 text-3xl font-semibold tabular-nums">
-              {formatMoney(totals.value, currency)}
-            </p>
+            <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
+              <p className="text-3xl font-semibold tracking-tight tabular-nums">
+                {formatMoney(totals.value, currency)}
+              </p>
+              <span
+                className={`inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${
+                  totals.pnl >= 0
+                    ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                    : 'bg-[#f06464]/15 text-[#f06464]'
+                }`}
+              >
+                {totals.pnl >= 0 ? (
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                ) : (
+                  <ArrowDownRight className="h-3.5 w-3.5" />
+                )}
+                {totals.pnlPct >= 0 ? '+' : ''}
+                {totals.pnlPct.toFixed(1)}%
+              </span>
+            </div>
           </div>
           {selectedPortfolioObj && (
             <button
@@ -471,22 +635,34 @@ export function InvestView() {
             </button>
           )}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-4 text-xs tabular-nums">
-          <span
-            className={`inline-flex items-center gap-1 font-medium ${
-              totals.pnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-            }`}
-          >
-            {totals.pnl >= 0 ? (
-              <ArrowUpRight className="h-3.5 w-3.5" />
-            ) : (
-              <ArrowDownRight className="h-3.5 w-3.5" />
-            )}
-            {formatMoney(totals.pnl, currency, { signed: true })} ({totals.pnlPct.toFixed(1)}%)
-          </span>
-          <span className="text-[#687588]">
-            Cost Basis: {formatMoney(totals.cost, currency)}
-          </span>
+
+        <div className="mt-4 grid grid-cols-3 gap-2.5 border-t border-[#1f2733] pt-3.5 text-xs tabular-nums">
+          <div className="rounded-lg bg-[#090b0e] p-2.5">
+            <p className="text-[11px] text-[#687588]">Unrealized P&amp;L</p>
+            <p
+              className={`mt-0.5 text-sm font-semibold ${
+                totals.pnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+              }`}
+            >
+              {formatMoney(totals.pnl, currency, { signed: true, compact: true })}
+            </p>
+          </div>
+          <div className="rounded-lg bg-[#090b0e] p-2.5">
+            <p className="text-[11px] text-[#687588]">Cost Basis</p>
+            <p className="mt-0.5 text-sm font-semibold text-[#f3f5f7]">
+              {formatMoney(totals.cost, currency, { compact: true })}
+            </p>
+          </div>
+          <div className="rounded-lg bg-[#090b0e] p-2.5">
+            <p className="text-[11px] text-[#687588]">Realized (All)</p>
+            <p
+              className={`mt-0.5 text-sm font-semibold ${
+                realizedAll >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+              }`}
+            >
+              {formatMoney(realizedAll, currency, { signed: true, compact: true })}
+            </p>
+          </div>
         </div>
       </section>
 
@@ -494,7 +670,7 @@ export function InvestView() {
       <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#11151b] p-1 ring-1 ring-[#1f2733]">
         {(
           [
-            { id: 'holdings', label: 'Holdings' },
+            { id: 'holdings', label: `Holdings (${displayHoldings.length})` },
             { id: 'analytics', label: 'Analytics' },
             { id: 'realized', label: 'Realized P&L' },
           ] as const
@@ -504,7 +680,7 @@ export function InvestView() {
             type="button"
             onClick={() => setSubTab(t.id)}
             className={`rounded-lg py-2 text-xs font-semibold transition ${
-              subTab === t.id ? 'bg-[#171d26] text-[#f3f5f7]' : 'text-[#687588]'
+              subTab === t.id ? 'bg-[#171d26] text-[#f3f5f7]' : 'text-[#687588] hover:text-[#98a4b5]'
             }`}
           >
             {t.label}
@@ -513,113 +689,168 @@ export function InvestView() {
       </div>
 
       {subTab === 'holdings' && (
-        <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
-          {displayHoldings.length === 0 ? (
-            <p className="p-8 text-center text-xs text-[#687588]">
-              No holdings yet. Click &ldquo;Broker CSV&rdquo; above to import Trading 212 or Schwab
-              trades.
-            </p>
-          ) : (
-            <ul className="divide-y divide-[#1f2733]">
-              {displayHoldings.map((h) => {
-                const gainPct = h.cost > 0 ? ((h.value - h.cost) / h.cost) * 100 : 0
-                const weight = totals.value > 0 ? (h.value / totals.value) * 100 : 0
-                const isMulti = h.lots.length > 1
-                const isExpanded = isMulti && expandedTicker === h.ticker
-                return (
-                  <li key={h.key} className="px-4 py-3.5">
-                    <div
-                      role={isMulti ? 'button' : undefined}
-                      tabIndex={isMulti ? 0 : undefined}
-                      onClick={() =>
-                        isMulti && setExpandedTicker((prev) => (prev === h.ticker ? null : h.ticker))
-                      }
-                      onKeyDown={(e) => {
-                        if (isMulti && (e.key === 'Enter' || e.key === ' ')) {
-                          e.preventDefault()
+        <div className="space-y-4">
+          {/* Visual Top-5 Allocation Bar */}
+          {topSlices.length > 0 && (
+            <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[#98a4b5]">Position Concentration</span>
+                <span className="tabular-nums text-[#687588]">
+                  Top 3: {topSlices.slice(0, 3).reduce((s, x) => s + x.pct, 0).toFixed(1)}%
+                </span>
+              </div>
+              <div className="mt-2.5 flex h-2.5 w-full overflow-hidden rounded-full bg-[#171d26]">
+                {topSlices.map((sl) => (
+                  <div
+                    key={sl.label}
+                    style={{ width: `${sl.pct}%`, backgroundColor: sl.color }}
+                    title={`${sl.label}: ${sl.pct.toFixed(1)}%`}
+                    className="h-full border-r border-[#090b0e] last:border-r-0"
+                  />
+                ))}
+              </div>
+              <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] tabular-nums text-[#98a4b5]">
+                {topSlices.map((sl) => (
+                  <span key={sl.label} className="inline-flex items-center gap-1.5">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: sl.color }}
+                    />
+                    <span className="font-medium text-[#f3f5f7]">{sl.label}</span>
+                    <span className="text-[#687588]">{sl.pct.toFixed(1)}%</span>
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+            {displayHoldings.length === 0 ? (
+              <p className="p-8 text-center text-xs text-[#687588]">
+                No holdings yet. Click &ldquo;Broker CSV&rdquo; above to import Trading 212 or
+                Schwab trades.
+              </p>
+            ) : (
+              <ul className="divide-y divide-[#1f2733]">
+                {displayHoldings.map((h) => {
+                  const gain = h.value - h.cost
+                  const gainPct = h.cost > 0 ? (gain / h.cost) * 100 : 0
+                  const weight = totals.value > 0 ? (h.value / totals.value) * 100 : 0
+                  const barPct = Math.max(4, (weight / maxHoldingWeight) * 100)
+                  const isMulti = h.lots.length > 1
+                  const isExpanded = isMulti && expandedTicker === h.ticker
+                  return (
+                    <li key={h.key} className="px-4 py-3.5">
+                      <div
+                        role={isMulti ? 'button' : undefined}
+                        tabIndex={isMulti ? 0 : undefined}
+                        onClick={() =>
+                          isMulti &&
                           setExpandedTicker((prev) => (prev === h.ticker ? null : h.ticker))
                         }
-                      }}
-                      className={`flex items-center justify-between ${isMulti ? 'cursor-pointer' : ''}`}
-                    >
-                      <div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-semibold text-[#f3f5f7]">{h.ticker}</span>
-                          <span className="rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] font-medium text-[#98a4b5]">
-                            {h.market}
-                          </span>
-                          {isMulti && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-[#22c58b]/12 px-1.5 py-0.5 text-[10px] font-medium text-[#22c58b]">
-                              {h.lots.length} portfolios
-                              {isExpanded ? (
-                                <ChevronUp className="h-2.5 w-2.5" />
-                              ) : (
-                                <ChevronDown className="h-2.5 w-2.5" />
-                              )}
+                        onKeyDown={(e) => {
+                          if (isMulti && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault()
+                            setExpandedTicker((prev) => (prev === h.ticker ? null : h.ticker))
+                          }
+                        }}
+                        className={`flex items-center justify-between gap-3 ${isMulti ? 'cursor-pointer' : ''}`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-semibold text-[#f3f5f7]">{h.ticker}</span>
+                            <span className="rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] font-medium text-[#98a4b5]">
+                              {h.market}
                             </span>
-                          )}
-                          <span className="text-[11px] tabular-nums text-[#687588]">
-                            {weight.toFixed(1)}%
-                          </span>
-                        </div>
-                        <p className="mt-0.5 text-xs text-[#687588]">
-                          {h.name} · {Number(h.shares.toFixed(4))} sh @{' '}
-                          {formatMoney(h.price, h.priceCurrency)}
-                        </p>
-                      </div>
-                      <div className="text-right tabular-nums">
-                        <p className="text-sm font-semibold text-[#f3f5f7]">
-                          {formatMoney(h.value, currency)}
-                        </p>
-                        <p
-                          className={`text-xs font-medium ${
-                            gainPct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                          }`}
-                        >
-                          {gainPct >= 0 ? '+' : ''}
-                          {gainPct.toFixed(1)}%
-                        </p>
-                      </div>
-                    </div>
-
-                    {isExpanded && (
-                      <div className="mt-2.5 space-y-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs">
-                        {h.lots.map((lot) => {
-                          const lotGainPct =
-                            lot.cost > 0 ? ((lot.value - lot.cost) / lot.cost) * 100 : 0
-                          return (
+                            {isMulti && (
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-[#22c58b]/12 px-2 py-0.5 text-[10px] font-semibold text-[#22c58b]">
+                                {h.lots.length} portfolios
+                                {isExpanded ? (
+                                  <ChevronUp className="h-2.5 w-2.5" />
+                                ) : (
+                                  <ChevronDown className="h-2.5 w-2.5" />
+                                )}
+                              </span>
+                            )}
+                            <span className="text-[11px] font-medium tabular-nums text-[#98a4b5]">
+                              {weight.toFixed(1)}%
+                            </span>
+                          </div>
+                          <p className="mt-0.5 truncate text-xs text-[#687588]">
+                            {h.name} · {Number(h.shares.toFixed(4))} sh @{' '}
+                            {formatMoney(h.price, h.priceCurrency)}
+                          </p>
+                          <div className="mt-2 h-1 w-full max-w-[160px] overflow-hidden rounded-full bg-[#171d26]">
                             <div
-                              key={`${h.ticker}-${lot.portfolioId}`}
-                              className="flex items-center justify-between gap-2 tabular-nums"
+                              className={`h-full rounded-full ${
+                                gain >= 0 ? 'bg-[#22c58b]/70' : 'bg-[#f06464]/70'
+                              }`}
+                              style={{ width: `${barPct}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="shrink-0 text-right tabular-nums">
+                          <p className="text-sm font-semibold text-[#f3f5f7]">
+                            {formatMoney(h.value, currency)}
+                          </p>
+                          <div className="mt-1 flex items-center justify-end gap-1.5">
+                            <span className="text-[11px] text-[#687588]">
+                              {formatMoney(gain, currency, { signed: true, compact: true })}
+                            </span>
+                            <span
+                              className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                gainPct >= 0
+                                  ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                                  : 'bg-[#f06464]/15 text-[#f06464]'
+                              }`}
                             >
-                              <span className="truncate text-[#98a4b5]">
-                                {lot.portfolioName}{' '}
-                                <span className="text-[#687588]">
-                                  ({Number(lot.shares.toFixed(4))} sh)
-                                </span>
-                              </span>
-                              <span className="shrink-0 font-medium text-[#f3f5f7]">
-                                {formatMoney(lot.value, currency)}{' '}
-                                <span
-                                  className={
-                                    lotGainPct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                                  }
-                                >
-                                  ({lotGainPct >= 0 ? '+' : ''}
-                                  {lotGainPct.toFixed(1)}%)
-                                </span>
-                              </span>
-                            </div>
-                          )
-                        })}
+                              {gainPct >= 0 ? '+' : ''}
+                              {gainPct.toFixed(1)}%
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </section>
+
+                      {isExpanded && (
+                        <div className="mt-2.5 space-y-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs">
+                          {h.lots.map((lot) => {
+                            const lotGainPct =
+                              lot.cost > 0 ? ((lot.value - lot.cost) / lot.cost) * 100 : 0
+                            return (
+                              <div
+                                key={`${h.ticker}-${lot.portfolioId}`}
+                                className="flex items-center justify-between gap-2 tabular-nums"
+                              >
+                                <span className="truncate text-[#98a4b5]">
+                                  {lot.portfolioName}{' '}
+                                  <span className="text-[#687588]">
+                                    ({Number(lot.shares.toFixed(4))} sh)
+                                  </span>
+                                </span>
+                                <span className="shrink-0 font-medium text-[#f3f5f7]">
+                                  {formatMoney(lot.value, currency)}{' '}
+                                  <span
+                                    className={
+                                      lotGainPct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                                    }
+                                  >
+                                    ({lotGainPct >= 0 ? '+' : ''}
+                                    {lotGainPct.toFixed(1)}%)
+                                  </span>
+                                </span>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </section>
+        </div>
       )}
 
       {subTab === 'analytics' && (
@@ -627,7 +858,7 @@ export function InvestView() {
           {loadingAnalytics && (
             <div className="flex items-center gap-2 rounded-xl border border-[#1f2733] bg-[#11151b] px-4 py-3 text-xs text-[#98a4b5]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#22c58b]" />
-              Computing 1Y quant risk metrics &amp; benchmark curves...
+              Computing 1Y quant risk metrics &amp; S&amp;P / NASDAQ / FTSE curves...
             </div>
           )}
 
@@ -637,149 +868,70 @@ export function InvestView() {
             </div>
           ) : (
             <>
-              {/* Actual Net Profit Summary (Unrealized + Realized + Dividends) */}
+              {/* Actual Net Profit Hero */}
               <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-[11px] font-medium uppercase tracking-wider text-[#687588]">
-                      Actual Net Profit (All-Time)
+                      Your Actual Net Profit (All-Time)
                     </p>
-                    <p
-                      className={`mt-1 text-2xl font-semibold tabular-nums ${
-                        actualNetPnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                      }`}
-                    >
-                      {formatMoney(actualNetPnl, currency, { signed: true })}{' '}
-                      <span className="text-sm font-medium">
-                        ({actualNetPct >= 0 ? '+' : ''}
-                        {actualNetPct.toFixed(1)}%)
-                      </span>
-                    </p>
+                    <div className="mt-1 flex items-baseline gap-2">
+                      <p
+                        className={`text-2xl font-semibold tabular-nums ${
+                          actualNetPnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                        }`}
+                      >
+                        {formatMoney(actualNetPnl, currency, { signed: true })}
+                      </p>
+                      <StatusPill
+                        label={`${actualNetPct >= 0 ? '+' : ''}${actualNetPct.toFixed(1)}% on cost`}
+                        tone={actualNetPnl >= 0 ? 'good' : 'bad'}
+                      />
+                    </div>
                   </div>
-                  <div className="flex flex-wrap gap-3 text-xs tabular-nums text-[#98a4b5]">
-                    <span>
-                      Unrealized:{' '}
-                      <strong className={totals.pnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'}>
-                        {formatMoney(totals.pnl, currency, { signed: true })}
-                      </strong>
-                    </span>
-                    <span>
-                      Realized:{' '}
-                      <strong className={realizedAll >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'}>
-                        {formatMoney(realizedAll, currency, { signed: true })}
-                      </strong>
-                    </span>
-                    <span>
-                      Dividends:{' '}
-                      <strong className="text-[#f3f5f7]">{formatMoney(dividendsAll, currency)}</strong>
-                    </span>
+                  <div className="grid grid-cols-3 gap-3 text-xs tabular-nums">
+                    <div>
+                      <p className="text-[10px] text-[#687588]">Unrealized</p>
+                      <p
+                        className={`font-semibold ${
+                          totals.pnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                        }`}
+                      >
+                        {formatMoney(totals.pnl, currency, { signed: true, compact: true })}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-[#687588]">Realized</p>
+                      <p
+                        className={`font-semibold ${
+                          realizedAll >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                        }`}
+                      >
+                        {formatMoney(realizedAll, currency, { signed: true, compact: true })}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-[#687588]">Dividends</p>
+                      <p className="font-semibold text-[#f3f5f7]">
+                        {formatMoney(dividendsAll, currency)}
+                      </p>
+                    </div>
                   </div>
                 </div>
               </section>
 
-              {/* Quant Risk Metrics Grid */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Sharpe Ratio (1Y)</p>
-                  <p
-                    className={`mt-1 text-xl font-semibold tabular-nums ${
-                      metrics.sharpe_ratio >= 1
-                        ? 'text-[#22c58b]'
-                        : metrics.sharpe_ratio < 0
-                          ? 'text-[#f06464]'
-                          : 'text-[#f3f5f7]'
-                    }`}
-                  >
-                    {metrics.sharpe_ratio.toFixed(2)}
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Excess ret / vol (4.5% Rf)</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Sortino Ratio (1Y)</p>
-                  <p
-                    className={`mt-1 text-xl font-semibold tabular-nums ${
-                      metrics.sortino_ratio >= 1.5
-                        ? 'text-[#22c58b]'
-                        : metrics.sortino_ratio < 0
-                          ? 'text-[#f06464]'
-                          : 'text-[#f3f5f7]'
-                    }`}
-                  >
-                    {metrics.sortino_ratio.toFixed(2)}
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Downside-only risk-adj</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Max Drawdown (1Y)</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#f06464]">
-                    {metrics.max_drawdown_pct.toFixed(1)}%
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Peak-to-trough drop</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Volatility (Ann.)</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
-                    {metrics.volatility_pct.toFixed(1)}%
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Annualized daily std dev</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Beta (S&amp;P / NASDAQ)</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
-                    {metrics.beta.toFixed(2)}{' '}
-                    <span className="text-sm font-normal text-[#38bdf8]">
-                      / {metrics.beta_nasdaq.toFixed(2)}
-                    </span>
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Market sensitivity</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Alpha (vs S&amp;P 500)</p>
-                  <p
-                    className={`mt-1 text-xl font-semibold tabular-nums ${
-                      metrics.alpha_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                    }`}
-                  >
-                    {metrics.alpha_pct >= 0 ? '+' : ''}
-                    {metrics.alpha_pct.toFixed(1)}%
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">CAPM excess return</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">1Y Basket Backtest</p>
-                  <p
-                    className={`mt-1 text-xl font-semibold tabular-nums ${
-                      metrics.return_1y_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                    }`}
-                  >
-                    {metrics.return_1y_pct >= 0 ? '+' : ''}
-                    {metrics.return_1y_pct.toFixed(1)}%
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Current shares held 1Y</p>
-                </div>
-
-                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
-                  <p className="text-[11px] text-[#687588]">Top-3 Concentration</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-[#e5a54b]">
-                    {metrics.top3_weight_pct.toFixed(1)}%
-                  </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Weight in top 3 stocks</p>
-                </div>
-              </div>
-
               {/* 1Y Benchmark Comparison Chart */}
               <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold">
-                    1-Year Current Holdings Backtest (Base = 100)
-                  </h2>
-                  <div className="flex flex-wrap gap-3 text-[11px] tabular-nums">
+                  <div>
+                    <h2 className="text-sm font-semibold">
+                      1-Year Holdings Backtest vs Indices
+                    </h2>
+                    <p className="text-[11px] text-[#687588]">
+                      Hover or tap the chart to inspect values · Base = 100
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2.5 text-[11px] font-medium tabular-nums">
                     <span className="text-[#22c58b]">
                       ● Portfolio ({metrics.return_1y_pct >= 0 ? '+' : ''}
                       {metrics.return_1y_pct.toFixed(1)}%)
@@ -798,6 +950,7 @@ export function InvestView() {
                     </span>
                   </div>
                 </div>
+
                 <div className="mt-4">
                   <SparklineChart
                     labels={chartSeries.labels}
@@ -807,19 +960,162 @@ export function InvestView() {
                       { label: 'NASDAQ', values: chartSeries.nasdaq, color: '#38bdf8' },
                       { label: 'FTSE 100', values: chartSeries.ftse100, color: '#98a4b5' },
                     ]}
-                    height={175}
+                    baselineValue={100}
+                    formatY={(v) => v.toFixed(0)}
+                    height={185}
                     ariaLabel="1-year holdings backtest vs S&P 500, NASDAQ, and FTSE 100"
                   />
                 </div>
-                <p className="mt-3 text-[11px] leading-relaxed text-[#687588]">
-                  Risk metrics simulate holding today&apos;s share quantities over{' '}
-                  {analytics?.methodology?.start_date
-                    ? `${analytics.methodology.start_date} → ${analytics.methodology.end_date} (${analytics.methodology.trading_days} trading days)`
-                    : 'the trailing 252 trading days'}{' '}
-                  using dividend/split-adjusted Yahoo closes (Rf = 4.5%). Actual Net Profit above
-                  reflects your real entry cost basis and closed sells.
-                </p>
+
+                {/* Relative Spread Scorecard */}
+                <div className="mt-4 grid grid-cols-3 gap-2 border-t border-[#1f2733] pt-3.5 text-xs tabular-nums">
+                  {[
+                    {
+                      name: 'vs S&P 500',
+                      diff: metrics.return_1y_pct - metrics.sp500_return_1y_pct,
+                    },
+                    {
+                      name: 'vs NASDAQ',
+                      diff: metrics.return_1y_pct - metrics.nasdaq_return_1y_pct,
+                    },
+                    {
+                      name: 'vs FTSE 100',
+                      diff: metrics.return_1y_pct - metrics.ftse100_return_1y_pct,
+                    },
+                  ].map((b) => (
+                    <div key={b.name} className="rounded-lg bg-[#090b0e] p-2.5">
+                      <p className="text-[10px] text-[#687588]">{b.name}</p>
+                      <p
+                        className={`mt-0.5 text-sm font-semibold ${
+                          b.diff >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                        }`}
+                      >
+                        {b.diff >= 0 ? '+' : ''}
+                        {b.diff.toFixed(1)}%
+                      </p>
+                    </div>
+                  ))}
+                </div>
               </section>
+
+              {/* Indicative Quant Risk Metrics Grid */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Sharpe Ratio</p>
+                    <StatusPill label={sharpeSignal.label} tone={sharpeSignal.tone} />
+                  </div>
+                  <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                    {metrics.sharpe_ratio.toFixed(2)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Excess return / vol (4.5% Rf)</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Sortino Ratio</p>
+                    <StatusPill label={sortinoSignal.label} tone={sortinoSignal.tone} />
+                  </div>
+                  <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                    {metrics.sortino_ratio.toFixed(2)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Downside-only risk-adjusted</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Max Drawdown</p>
+                    <StatusPill label={ddSignal.label} tone={ddSignal.tone} />
+                  </div>
+                  <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#f06464]">
+                    {metrics.max_drawdown_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Worst 1Y peak-to-trough</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Volatility</p>
+                    <StatusPill label={volSignal.label} tone={volSignal.tone} />
+                  </div>
+                  <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                    {metrics.volatility_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Annualized std dev</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Beta</p>
+                    <StatusPill label={betaSignal.label} tone={betaSignal.tone} />
+                  </div>
+                  <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                    {metrics.beta.toFixed(2)}{' '}
+                    <span className="text-sm font-normal text-[#38bdf8]">
+                      / {metrics.beta_nasdaq.toFixed(2)}
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">vs S&amp;P 500 / NASDAQ</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Alpha (CAPM)</p>
+                    <StatusPill
+                      label={metrics.alpha_pct >= 0 ? 'Outperforming' : 'Lagging'}
+                      tone={metrics.alpha_pct >= 0 ? 'good' : 'bad'}
+                    />
+                  </div>
+                  <p
+                    className={`mt-1.5 text-xl font-semibold tabular-nums ${
+                      metrics.alpha_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                    }`}
+                  >
+                    {metrics.alpha_pct >= 0 ? '+' : ''}
+                    {metrics.alpha_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Excess vs S&amp;P CAPM</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">1Y Backtest</p>
+                    <StatusPill
+                      label={metrics.return_1y_pct >= 0 ? 'Positive' : 'Drawdown'}
+                      tone={metrics.return_1y_pct >= 0 ? 'good' : 'bad'}
+                    />
+                  </div>
+                  <p
+                    className={`mt-1.5 text-xl font-semibold tabular-nums ${
+                      metrics.return_1y_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                    }`}
+                  >
+                    {metrics.return_1y_pct >= 0 ? '+' : ''}
+                    {metrics.return_1y_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Current shares held 1Y</p>
+                </div>
+
+                <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] text-[#687588]">Top-3 Weight</p>
+                    <StatusPill label={concSignal.label} tone={concSignal.tone} />
+                  </div>
+                  <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#e5a54b]">
+                    {metrics.top3_weight_pct.toFixed(1)}%
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">Concentration risk</p>
+                </div>
+              </div>
+
+              <p className="px-1 text-[11px] leading-relaxed text-[#687588]">
+                1Y risk metrics simulate holding today&apos;s exact share quantities over{' '}
+                {analytics?.methodology?.start_date
+                  ? `${analytics.methodology.start_date} → ${analytics.methodology.end_date} (${analytics.methodology.trading_days} trading days)`
+                  : 'the trailing 252 trading days'}{' '}
+                using split &amp; dividend-adjusted Yahoo closes (Rf = 4.5%). Your actual total
+                profit above reflects real cost basis and closed sells.
+              </p>
             </>
           )}
         </div>
@@ -830,10 +1126,11 @@ export function InvestView() {
           {loadingAnalytics && (
             <div className="flex items-center gap-2 rounded-xl border border-[#1f2733] bg-[#11151b] px-4 py-3 text-xs text-[#98a4b5]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#22c58b]" />
-              Loading realized trade breakdown...
+              Loading full realized trade journal...
             </div>
           )}
 
+          {/* Realized Summary KPI Grid */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
               <p className="text-xs text-[#687588]">All-Time Realized</p>
@@ -844,7 +1141,9 @@ export function InvestView() {
               >
                 {formatMoney(realizedAll, currency, { signed: true })}
               </p>
-              <p className="mt-1 text-[11px] text-[#687588]">All imported sell lots</p>
+              <p className="mt-1 text-[11px] text-[#687588]">
+                {analytics ? `${analytics.realized.closed_trades_count} closed sells` : 'All trades'}
+              </p>
             </div>
 
             <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
@@ -860,38 +1159,154 @@ export function InvestView() {
             </div>
 
             <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-              <p className="text-xs text-[#687588]">Dividends (All / YTD)</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
-                {formatMoney(dividendsAll, currency)}
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-[#687588]">Win Rate</p>
+                {analytics && (
+                  <StatusPill
+                    label={
+                      analytics.realized.win_rate_pct >= 65
+                        ? 'Strong'
+                        : analytics.realized.win_rate_pct >= 50
+                          ? 'Balanced'
+                          : 'Low'
+                    }
+                    tone={
+                      analytics.realized.win_rate_pct >= 65
+                        ? 'good'
+                        : analytics.realized.win_rate_pct >= 50
+                          ? 'warn'
+                          : 'bad'
+                    }
+                  />
+                )}
+              </div>
+              <p className="mt-1 text-xl font-semibold tabular-nums text-[#22c58b]">
+                {analytics ? `${analytics.realized.win_rate_pct.toFixed(1)}%` : '—'}
               </p>
-              <p className="mt-1 text-[11px] text-[#687588]">
-                YTD: {formatMoney(dividendsYtd, currency)}
+              <p className="mt-1 text-[11px] tabular-nums text-[#687588]">
+                {winsCount}W · {lossesCount}L
+                {analytics?.realized.profit_factor
+                  ? ` · PF ${analytics.realized.profit_factor.toFixed(1)}x`
+                  : ''}
               </p>
             </div>
 
             <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-              <p className="text-xs text-[#687588]">Trade Win Rate</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-[#22c58b]">
-                {analytics ? `${analytics.realized.win_rate_pct.toFixed(0)}%` : '—'}
+              <p className="text-xs text-[#687588]">Dividends (All / YTD)</p>
+              <p className="mt-1 text-xl font-semibold tabular-nums text-[#f3f5f7]">
+                {formatMoney(dividendsAll, currency)}
               </p>
-              <p className="mt-1 text-[11px] text-[#687588]">
-                {analytics ? `${analytics.realized.closed_trades_count} closed sells` : 'From CSV'}
+              <p className="mt-1 text-[11px] tabular-nums text-[#687588]">
+                YTD: {formatMoney(dividendsYtd, currency)}
               </p>
             </div>
           </div>
 
-          {analytics && analytics.realized.recent_sells.length > 0 && (
-            <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
-              <div className="border-b border-[#1f2733] px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-[#687588]">
-                Closed Sells ({analytics.realized.recent_sells.length})
+          {/* Win / Loss Visual Bar + Avg Win / Avg Loss */}
+          {allSells.length > 0 && (
+            <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                <span className="text-[#22c58b]">
+                  Avg Win:{' '}
+                  <strong>
+                    {formatMoney(analytics?.realized.avg_win ?? 0, currency, { signed: true })}
+                  </strong>
+                </span>
+                <span className="text-[#f06464]">
+                  Avg Loss:{' '}
+                  <strong>
+                    {formatMoney(analytics?.realized.avg_loss ?? 0, currency, { signed: true })}
+                  </strong>
+                </span>
               </div>
-              <ul className="divide-y divide-[#1f2733]">
-                {analytics.realized.recent_sells.map((s) => (
-                  <li key={`${s.id}-${s.date}`} className="flex items-center justify-between px-4 py-3 text-sm">
-                    <div>
-                      <p className="font-semibold text-[#f3f5f7]">{s.ticker}</p>
-                      <p className="text-xs text-[#687588]">
-                        {s.date} · {s.shares} sh @{' '}
+              <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+                <div
+                  className="h-full bg-[#22c58b]"
+                  style={{
+                    width: `${(winsCount / Math.max(1, winsCount + lossesCount)) * 100}%`,
+                  }}
+                />
+                <div
+                  className="h-full bg-[#f06464]"
+                  style={{
+                    width: `${(lossesCount / Math.max(1, winsCount + lossesCount)) * 100}%`,
+                  }}
+                />
+              </div>
+            </section>
+          )}
+
+          {/* Complete Searchable & Filterable Closed Sells Journal */}
+          {allSells.length > 0 && (
+            <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+              <div className="space-y-3 border-b border-[#1f2733] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#98a4b5]">
+                    All Realized Trades ({filteredSells.length} of {allSells.length})
+                  </h2>
+                  <span
+                    className={`text-xs font-semibold tabular-nums ${
+                      filteredSellsSum >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                    }`}
+                  >
+                    Filtered Sum: {formatMoney(filteredSellsSum, currency, { signed: true })}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-[160px] flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#687588]" />
+                    <input
+                      type="search"
+                      placeholder="Filter ticker, portfolio, or date..."
+                      value={tradeSearch}
+                      onChange={(e) => setTradeSearch(e.target.value)}
+                      className="w-full rounded-lg border border-[#1f2733] bg-[#090b0e] py-1.5 pl-8 pr-3 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                    />
+                  </div>
+                  <div className="flex gap-1 rounded-lg bg-[#090b0e] p-1">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'ytd', label: 'YTD' },
+                        { id: 'wins', label: 'Gains' },
+                        { id: 'losses', label: 'Losses' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setTradeFilter(f.id)}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                          tradeFilter === f.id
+                            ? 'bg-[#171d26] text-[#f3f5f7]'
+                            : 'text-[#687588] hover:text-[#98a4b5]'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <ul className="max-h-[520px] divide-y divide-[#1f2733] overflow-y-auto">
+                {filteredSells.map((s, idx) => (
+                  <li
+                    key={`${s.id}-${s.date}-${idx}`}
+                    className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#f3f5f7]">{s.ticker}</span>
+                        {s.portfolio_name && effectivePort === 'all' && (
+                          <span className="rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] text-[#98a4b5]">
+                            {s.portfolio_name}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs tabular-nums text-[#687588]">
+                        {s.date} · {Number(s.shares.toFixed(4))} sh @{' '}
                         {formatMoney(
                           s.price,
                           s.currency === 'GBP' || s.currency === 'USD' || s.currency === 'INR'
@@ -900,13 +1315,24 @@ export function InvestView() {
                         )}
                       </p>
                     </div>
-                    <span
-                      className={`font-semibold tabular-nums ${
-                        s.result >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                      }`}
-                    >
-                      {formatMoney(s.result, currency, { signed: true })}
-                    </span>
+                    <div className="shrink-0 text-right tabular-nums">
+                      <span
+                        className={`inline-flex rounded-full px-2 py-0.5 text-xs font-semibold ${
+                          s.result > 0
+                            ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                            : s.result < 0
+                              ? 'bg-[#f06464]/15 text-[#f06464]'
+                              : 'bg-[#171d26] text-[#98a4b5]'
+                        }`}
+                      >
+                        {formatMoney(s.result, currency, { signed: true })}
+                      </span>
+                      {s.proceeds !== undefined && s.proceeds > 0 && (
+                        <p className="mt-0.5 text-[10px] text-[#687588]">
+                          Proceeds {formatMoney(s.proceeds, currency)}
+                        </p>
+                      )}
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -961,7 +1387,10 @@ export function InvestView() {
                 />
               </div>
               {portError && (
-                <p role="alert" className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]">
+                <p
+                  role="alert"
+                  className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]"
+                >
                   {portError}
                 </p>
               )}
