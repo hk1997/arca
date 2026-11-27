@@ -58,6 +58,10 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]
             "day_change_pct": 1.5,
         },
     )
+    mock_series = {
+        f"2026-01-{day:02d}": 100.0 + day * (1.2 if day % 3 else -0.4) for day in range(1, 26)
+    }
+    monkeypatch.setattr("app.services.analytics.get_1y_daily_closes", lambda _ticker: mock_series)
 
     with mock_aws():
         create_mock_arca_table()

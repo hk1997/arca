@@ -1,5 +1,6 @@
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -7,6 +8,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import HoldingUpsert, PortfolioCreate, utc_now_iso
+from app.services.analytics import compute_portfolio_analytics
 from app.services.csv_parser import compute_holdings_from_txns, parse_broker_csv
 from app.services.market import convert_amount, get_fx_rates, get_live_quote
 
@@ -130,6 +132,99 @@ def delete_portfolio(
     for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
         delete_item(str(h["pk"]), str(h["sk"]))
     return {"status": "deleted", "id": portfolio_id}
+
+
+@router.get("/portfolios/unified/analytics")
+def unified_portfolio_analytics(
+    portfolio_id: str = "all",
+    currency: str = "GBP",
+    scope: str = "household",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    portfolios = list_portfolios(scope=scope, ctx=ctx)
+    if portfolio_id != "all":
+        portfolios = [p for p in portfolios if p["id"] == portfolio_id]
+
+    all_holdings: list[dict[str, Any]] = []
+    all_txns: list[dict[str, Any]] = []
+    legacy_realized_gbp = 0.0
+    for port in portfolios:
+        all_holdings.extend(query_prefix(f"PORT#{port['id']}", "HOLDING#"))
+        port_txns = query_prefix(f"PORT#{port['id']}", "TX#")
+        all_txns.extend(port_txns)
+        has_sell_tx = any("sell" in str(t.get("action", "")).lower() for t in port_txns)
+        if not has_sell_tx:
+            legacy_realized_gbp += float(port.get("realized_pnl_gbp") or 0.0)
+
+    enriched = _enrich_holdings(all_holdings, currency)
+    analytics = compute_portfolio_analytics(enriched["holdings"])
+
+    # Compute All-Time + YTD realized P&L, dividends, win rate, and closed trades log
+    current_year = str(datetime.now(UTC).year)
+    rates = get_fx_rates()
+    realized_all_gbp = legacy_realized_gbp
+    realized_ytd_gbp = 0.0
+    dividends_all_gbp = 0.0
+    dividends_ytd_gbp = 0.0
+    wins = 0
+    closed_trades: list[dict[str, Any]] = []
+
+    for tx in sorted(all_txns, key=lambda x: str(x.get("executed_at", "")), reverse=True):
+        act = str(tx.get("action", "")).lower()
+        date_str = str(tx.get("executed_at", ""))
+        is_ytd = date_str.startswith(current_year)
+        if "sell" in act:
+            res_gbp = float(tx.get("result") or 0.0)
+            realized_all_gbp += res_gbp
+            if is_ytd:
+                realized_ytd_gbp += res_gbp
+            if res_gbp > 0:
+                wins += 1
+            closed_trades.append(
+                {
+                    "id": str(tx.get("id", "")),
+                    "date": date_str,
+                    "ticker": str(tx.get("ticker", "")),
+                    "shares": float(tx.get("shares", 0)),
+                    "price": float(tx.get("price", 0)),
+                    "currency": str(tx.get("currency") or "USD"),
+                    "result": round(convert_amount(res_gbp, "GBP", currency, rates), 2),
+                }
+            )
+        elif "dividend" in act:
+            tot = float(tx.get("total") or 0.0)
+            div_gbp = (
+                tot
+                if tot > 0
+                else convert_amount(
+                    float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0),
+                    str(tx.get("currency") or "USD"),
+                    "GBP",
+                    rates,
+                )
+            )
+            dividends_all_gbp += div_gbp
+            if is_ytd:
+                dividends_ytd_gbp += div_gbp
+
+    total_closed = len(closed_trades)
+    win_rate = round((wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
+
+    return {
+        **analytics,
+        "realized": {
+            "currency": currency,
+            "all_time_pnl": round(convert_amount(realized_all_gbp, "GBP", currency, rates), 2),
+            "ytd_pnl": round(convert_amount(realized_ytd_gbp, "GBP", currency, rates), 2),
+            "all_time_dividends": round(
+                convert_amount(dividends_all_gbp, "GBP", currency, rates), 2
+            ),
+            "ytd_dividends": round(convert_amount(dividends_ytd_gbp, "GBP", currency, rates), 2),
+            "closed_trades_count": total_closed,
+            "win_rate_pct": win_rate,
+            "recent_sells": closed_trades[:15],
+        },
+    }
 
 
 @router.get("/portfolios/unified")

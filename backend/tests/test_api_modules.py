@@ -146,6 +146,20 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert inc.status_code == 200
     assert inc.json()["holdings_count"] == 4  # VUAG.L, MSFT, NVDA (preserved!), AAPL (added!)
 
+    analytics = client.get(
+        "/api/v1/portfolios/unified/analytics",
+        params={"portfolio_id": port["id"], "currency": "GBP"},
+    )
+    assert analytics.status_code == 200
+    body = analytics.json()
+    assert body["has_data"] is True
+    assert "sharpe_ratio" in body["metrics"]
+    assert "sortino_ratio" in body["metrics"]
+    assert "max_drawdown_pct" in body["metrics"]
+    assert "beta" in body["metrics"]
+    assert "all_time_pnl" in body["realized"]
+    assert "ytd_pnl" in body["realized"]
+
 
 def test_goals_and_automations_end_to_end(client: TestClient) -> None:
     goal = client.post(

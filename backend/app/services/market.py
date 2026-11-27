@@ -15,6 +15,7 @@ DEFAULT_FX_FROM_GBP: dict[str, float] = {
 
 FX_TTL_SECONDS = 3600
 QUOTE_TTL_SECONDS = 900
+HIST_TTL_SECONDS = 21600  # 6 hours for 1Y daily close series
 
 
 def get_fx_rates() -> dict[str, float]:
@@ -159,3 +160,56 @@ def get_live_quote(ticker: str, fallback_price: float = 0.0) -> dict[str, Any]:
             continue
 
     return result
+
+
+def get_1y_daily_closes(ticker: str) -> dict[str, float]:
+    """Fetch 1-year daily closing prices {YYYY-MM-DD: close} with 6h DynamoDB TTL cache."""
+    from datetime import UTC, datetime
+
+    sym = ticker.strip().upper()
+    now = int(time.time())
+    cached = get_item("CACHE#HIST1Y", sym)
+    if cached and int(cached.get("ttl", 0)) > now and isinstance(cached.get("closes"), dict):
+        return {str(k): float(v) for k, v in cached["closes"].items()}
+
+    candidates = [sym] if ("." in sym or sym.startswith("^")) else [sym, f"{sym}.L"]
+    for candidate in candidates:
+        try:
+            resp = httpx.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{candidate}",
+                params={"interval": "1d", "range": "1y"},
+                headers={"User-Agent": "ArcaFinance/1.0"},
+                timeout=5.0,
+            )
+            if resp.status_code != 200:
+                continue
+            results = resp.json().get("chart", {}).get("result") or []
+            if not results:
+                continue
+            r0 = results[0]
+            timestamps = r0.get("timestamp") or []
+            quote_closes = (r0.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+            raw_curr = str(r0.get("meta", {}).get("currency") or "USD")
+            scale = 0.01 if raw_curr in ("GBp", "GBX") else 1.0
+
+            closes: dict[str, float] = {}
+            for ts, px in zip(timestamps, quote_closes, strict=False):
+                if px is None or px <= 0:
+                    continue
+                day = datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d")
+                closes[day] = round(float(px) * scale, 4)
+
+            if len(closes) >= 20:
+                put_item(
+                    {
+                        "pk": "CACHE#HIST1Y",
+                        "sk": sym,
+                        "closes": closes,
+                        "ttl": now + HIST_TTL_SECONDS,
+                    }
+                )
+                return closes
+        except Exception:
+            continue
+
+    return {}
