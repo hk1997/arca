@@ -25,10 +25,12 @@ def get_fx_rates() -> dict[str, float]:
         return {k: float(v) for k, v in cached["rates"].items()}
 
     rates = dict(DEFAULT_FX_FROM_GBP)
+    updated = False
     try:
         resp = httpx.get(
-            "https://api.frankfurter.app/latest",
-            params={"from": "GBP", "to": "USD,INR,EUR"},
+            "https://api.frankfurter.dev/v1/latest",
+            params={"base": "GBP", "symbols": "USD,INR,EUR"},
+            follow_redirects=True,
             timeout=4.0,
         )
         if resp.status_code == 200:
@@ -36,16 +38,37 @@ def get_fx_rates() -> dict[str, float]:
             for code in ("USD", "INR", "EUR"):
                 if code in payload:
                     rates[code] = float(payload[code])
-            put_item(
-                {
-                    "pk": "CACHE#FX",
-                    "sk": "GBP",
-                    "rates": rates,
-                    "ttl": now + FX_TTL_SECONDS,
-                }
-            )
+                    updated = True
     except Exception:
         pass
+
+    if not updated:
+        # Fallback to Yahoo Finance FX pairs if Frankfurter is unreachable
+        for code in ("USD", "INR", "EUR"):
+            try:
+                r = httpx.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/GBP{code}=X",
+                    params={"interval": "1d", "range": "5d"},
+                    headers={"User-Agent": "ArcaFinance/1.0"},
+                    timeout=3.0,
+                )
+                if r.status_code == 200:
+                    px = r.json()["chart"]["result"][0]["meta"].get("regularMarketPrice")
+                    if px:
+                        rates[code] = float(px)
+                        updated = True
+            except Exception:
+                continue
+
+    if updated:
+        put_item(
+            {
+                "pk": "CACHE#FX",
+                "sk": "GBP",
+                "rates": rates,
+                "ttl": now + FX_TTL_SECONDS,
+            }
+        )
 
     return rates
 
@@ -88,16 +111,25 @@ def get_live_quote(ticker: str, fallback_price: float = 0.0) -> dict[str, Any]:
         "day_change_pct": 0.0,
     }
 
-    try:
-        resp = httpx.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
-            params={"interval": "1d", "range": "5d"},
-            headers={"User-Agent": "ArcaFinance/1.0"},
-            timeout=4.0,
-        )
-        if resp.status_code == 200:
-            meta = resp.json()["chart"]["result"][0]["meta"]
-            raw_price = float(meta.get("regularMarketPrice") or fallback_price)
+    candidates = [sym] if "." in sym else [sym, f"{sym}.L"]
+    for candidate in candidates:
+        try:
+            resp = httpx.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{candidate}",
+                params={"interval": "1d", "range": "5d"},
+                headers={"User-Agent": "ArcaFinance/1.0"},
+                timeout=4.0,
+            )
+            if resp.status_code != 200:
+                continue
+            chart_results = resp.json().get("chart", {}).get("result") or []
+            if not chart_results:
+                continue
+            meta = chart_results[0]["meta"]
+            raw_price = meta.get("regularMarketPrice")
+            if raw_price is None:
+                continue
+            raw_price = float(raw_price)
             prev_close = float(meta.get("chartPreviousClose") or raw_price or 1.0)
             raw_currency = str(meta.get("currency") or result["currency"])
 
@@ -122,7 +154,8 @@ def get_live_quote(ticker: str, fallback_price: float = 0.0) -> dict[str, Any]:
                     "ttl": now + QUOTE_TTL_SECONDS,
                 }
             )
-    except Exception:
-        pass
+            break
+        except Exception:
+            continue
 
     return result

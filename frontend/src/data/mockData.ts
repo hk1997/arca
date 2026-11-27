@@ -8,11 +8,16 @@ export const CURRENCY_SYMBOL: Record<CurrencyCode, string> = {
   INR: '₹',
 }
 
-// Base rates relative to 1 GBP
+// Base rates relative to 1 GBP (updated dynamically from /api/v1/fx when live)
 export const FX_FROM_GBP: Record<CurrencyCode, number> = {
   GBP: 1,
-  USD: 1.27,
-  INR: 107.4,
+  USD: 1.31,
+  INR: 121.8,
+}
+
+export function setLiveFxRates(rates: Partial<Record<CurrencyCode, number>>): void {
+  if (rates.USD && rates.USD > 0) FX_FROM_GBP.USD = rates.USD
+  if (rates.INR && rates.INR > 0) FX_FROM_GBP.INR = rates.INR
 }
 
 export function convertCurrency(

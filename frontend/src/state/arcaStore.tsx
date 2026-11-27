@@ -20,6 +20,7 @@ import {
   type TabId,
   type ViewScope,
   convertCurrency,
+  setLiveFxRates,
 } from '../data/mockData'
 import { apiFetch, apiUploadCsv } from '../lib/api'
 import {
@@ -128,10 +129,13 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const syncFromApi = useCallback(async () => {
     try {
-      const [me, accs, exps, rls, unified, gls, autos] = await Promise.all([
+      const [me, fxResp, accs, exps, rls, unified, gls, autos] = await Promise.all([
         apiFetch<{ user_id: string; name?: string; email?: string; members?: HouseholdMember[] }>(
           '/api/v1/me',
         ),
+        apiFetch<{ rates?: Partial<Record<CurrencyCode, number>> }>('/api/v1/fx').catch(() => ({
+          rates: undefined,
+        })),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/accounts'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/expenses'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/category-rules'),
@@ -142,6 +146,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         apiFetch<Array<Record<string, unknown>>>('/api/v1/goals'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/automations'),
       ])
+
+      if (fxResp.rates) setLiveFxRates(fxResp.rates)
 
       const myId = me.user_id
       if (me.name) setUserName(me.name)
