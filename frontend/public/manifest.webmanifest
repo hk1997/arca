@@ -1,0 +1,10 @@
+{
+  "name": "Arca",
+  "short_name": "Arca",
+  "description": "Personal superapp for daily automations, wealth, spending, and portfolios",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "orientation": "portrait"
+}

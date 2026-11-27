@@ -1,0 +1,121 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Quality Gates
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Deploy ArcaStack & Frontend
+    needs: verify
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install AWS CDK CLI
+        run: npm install -g aws-cdk
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python 3.12
+        run: uv python install 3.12
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-west-2' }}
+
+      - name: Build Python ARM64 Lambda bundle
+        run: bash scripts/build_lambda.sh
+
+      - name: Deploy AWS CDK Stack
+        working-directory: infra
+        env:
+          ARCA_DOMAIN_NAME: ${{ vars.ARCA_DOMAIN_NAME }}
+          ARCA_CERTIFICATE_ARN: ${{ vars.ARCA_CERTIFICATE_ARN }}
+        run: |
+          uv sync
+          cdk deploy ArcaStack \
+            --require-approval never \
+            --outputs-file ../cdk-outputs.json
+
+      - name: Extract Stack Outputs
+        id: outputs
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          with open("cdk-outputs.json") as f:
+              out = json.load(f)["ArcaStack"]
+          for key in ["CloudFrontUrl", "DistributionId", "FrontendBucketName", "UserPoolId", "UserPoolClientId"]:
+              print(f"{key}={out.get(key, '')}")
+          EOF
+
+      - name: Build Frontend
+        working-directory: frontend
+        env:
+          VITE_COGNITO_USER_POOL_ID: ${{ steps.outputs.outputs.UserPoolId }}
+          VITE_COGNITO_CLIENT_ID: ${{ steps.outputs.outputs.UserPoolClientId }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Sync Frontend to S3
+        run: |
+          BUCKET="${{ steps.outputs.outputs.FrontendBucketName }}"
+          aws s3 sync frontend/dist/ "s3://$BUCKET/" \
+            --delete \
+            --exclude "index.html" \
+            --exclude "manifest.webmanifest" \
+            --cache-control "public,max-age=31536000,immutable"
+
+          aws s3 cp frontend/dist/index.html "s3://$BUCKET/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate"
+
+          if [ -f frontend/dist/manifest.webmanifest ]; then
+            aws s3 cp frontend/dist/manifest.webmanifest "s3://$BUCKET/manifest.webmanifest" \
+              --cache-control "no-cache"
+          fi
+
+      - name: Invalidate CloudFront Cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ steps.outputs.outputs.DistributionId }}" \
+            --paths "/*"
+
+      - name: Smoke Test Live Health Endpoint
+        run: |
+          URL="${{ steps.outputs.outputs.CloudFrontUrl }}/api/health"
+          echo "Checking $URL"
+          for i in 1 2 3 4 5; do
+            if curl -fsSL "$URL"; then
+              echo ""
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
