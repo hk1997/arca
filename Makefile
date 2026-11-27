@@ -19,4 +19,4 @@ lint:
 	cd infra && uv run ruff check .
 
 synth: build-lambda
-	cd infra && cdk synth ArcaStack -c account=111111111111 -c region=eu-west-2
+	cd infra && cdk synth ArcaStack -c account=111111111111 -c region=eu-north-1

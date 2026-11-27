@@ -8,7 +8,7 @@ class Settings(BaseSettings):
 
     app_name: str = "Arca API"
     app_env: str = "dev"
-    aws_region: str = "eu-west-2"
+    aws_region: str = "eu-north-1"
     table_name: str = "ArcaTable"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 

@@ -9,7 +9,7 @@ from stacks.oidc_stack import ArcaOidcStack
 app = cdk.App()
 
 account = app.node.try_get_context("account") or os.getenv("CDK_DEFAULT_ACCOUNT")
-region = app.node.try_get_context("region") or os.getenv("CDK_DEFAULT_REGION") or "eu-west-2"
+region = app.node.try_get_context("region") or os.getenv("CDK_DEFAULT_REGION") or "eu-north-1"
 stage = app.node.try_get_context("stage") or "prod"
 domain_name = app.node.try_get_context("domain_name") or os.getenv("ARCA_DOMAIN_NAME")
 certificate_arn = app.node.try_get_context("certificate_arn") or os.getenv("ARCA_CERTIFICATE_ARN")

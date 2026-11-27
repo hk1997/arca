@@ -96,4 +96,4 @@ jobs:
 
       - name: CDK Synth
         working-directory: infra
-        run: cdk synth ArcaStack -c account=111111111111 -c region=eu-west-2
+        run: cdk synth ArcaStack -c account=111111111111 -c region=eu-north-1

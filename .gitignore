@@ -28,6 +28,7 @@ node_modules/
 frontend/dist/
 .vite/
 *.local
+*.tsbuildinfo
 npm-debug.log*
 
 # AWS CDK / SAM
