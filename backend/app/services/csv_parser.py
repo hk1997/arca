@@ -121,6 +121,8 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
             fmap.setdefault("currency", col)
         elif low in ("result", "realized p&l"):
             fmap.setdefault("result", col)
+        elif low in ("total", "net amount", "amount"):
+            fmap.setdefault("total", col)
         elif low in ("id", "transaction id", "reference"):
             fmap.setdefault("external_id", col)
 
@@ -147,6 +149,7 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
                 "price": price,
                 "currency": norm_curr if norm_curr in ("GBP", "USD", "INR", "EUR") else "USD",
                 "result": _parse_float(row.get(fmap.get("result", ""))),
+                "total": _parse_float(row.get(fmap.get("total", ""))),
                 "executed_at": _parse_iso_date(row.get(fmap.get("date", "")) or ""),
             }
         )

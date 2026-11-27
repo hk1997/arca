@@ -259,7 +259,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
             owner: String(p.owner_id || myId) === myId ? 'me' : 'partner',
             ownerName: resolveOwnerName(p.owner_id),
             realizedPnlGbp: Number(p.realized_pnl_gbp || 0),
-            dividendsYtdGbp: 0,
+            dividendsYtdGbp: Number(p.dividends_ytd_gbp || 0),
           })),
         )
       }

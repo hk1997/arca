@@ -338,7 +338,30 @@ async def import_broker_csv(
                 current_map[ticker] = created
 
         holdings = list(current_map.values())
-        port["realized_pnl_gbp"] = round(realized_pnl, 2)
+
+    # Always derive realized P&L and dividends cleanly from all stored TX# history (GBP)
+    rates = get_fx_rates()
+    total_realized_gbp = 0.0
+    total_dividends_gbp = 0.0
+    for tx in existing_txns:
+        act = str(tx.get("action", "")).lower()
+        if "dividend" in act:
+            tot = float(tx.get("total") or 0.0)
+            if tot > 0:
+                total_dividends_gbp += tot
+            else:
+                gross = float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0)
+                total_dividends_gbp += convert_amount(
+                    gross, str(tx.get("currency") or "USD"), "GBP", rates
+                )
+        elif "sell" in act:
+            res = float(tx.get("result") or 0.0)
+            if res != 0.0:
+                total_realized_gbp += res
+
+    if total_realized_gbp != 0.0:
+        port["realized_pnl_gbp"] = round(total_realized_gbp, 2)
+    port["dividends_ytd_gbp"] = round(total_dividends_gbp, 2)
 
     if new_txns:
         latest_tx_date = max(str(t.get("executed_at", "")) for t in new_txns)
@@ -352,4 +375,5 @@ async def import_broker_csv(
         "imported_transactions": len(new_txns),
         "holdings_count": len(holdings),
         "realized_pnl_gbp": port["realized_pnl_gbp"],
+        "dividends_ytd_gbp": port["dividends_ytd_gbp"],
     }
