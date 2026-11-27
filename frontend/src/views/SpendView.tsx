@@ -3,13 +3,27 @@ import { ChevronLeft, ChevronRight, Search, Sparkles, Upload } from 'lucide-reac
 import { convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
-const MONTHS = ['2026-10', '2026-11']
-const MONTH_LABELS: Record<string, string> = { '2026-10': 'October 2026', '2026-11': 'November 2026' }
 const TRIAGE_CATS = ['Shopping', 'Dining', 'Groceries', 'Transport', 'Health']
+
+function formatMonthLabel(ym: string): string {
+  const [y, m] = ym.split('-').map(Number)
+  if (!y || !m) return ym
+  return new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })
+}
 
 export function SpendView() {
   const { expenses, currency, categorizeExpense, uploadExpensesCsv } = useArca()
-  const [monthIdx, setMonthIdx] = useState(1)
+  const months = useMemo(() => {
+    const set = new Set<string>(expenses.map((e) => e.month).filter(Boolean))
+    if (set.size === 0) set.add(new Date().toISOString().slice(0, 7))
+    return [...set].sort()
+  }, [expenses])
+
+  const [selectedMonth, setSelectedMonth] = useState<string | null>(null)
+  const month =
+    selectedMonth && months.includes(selectedMonth) ? selectedMonth : months[months.length - 1]
+  const monthIdx = Math.max(0, months.indexOf(month))
+
   const [filter, setFilter] = useState<'all' | 'joint' | 'personal'>('all')
   const [query, setQuery] = useState('')
   const [csvStatus, setCsvStatus] = useState<string | null>(null)
@@ -23,8 +37,6 @@ export function SpendView() {
       setCsvStatus(err instanceof Error ? err.message : 'Upload failed')
     }
   }
-
-  const month = MONTHS[monthIdx]
 
   const uncategorized = useMemo(
     () => expenses.filter((e) => e.uncategorized && e.month === month),
@@ -88,22 +100,22 @@ export function SpendView() {
           <button
             type="button"
             disabled={monthIdx === 0}
-            onClick={() => setMonthIdx((i) => Math.max(0, i - 1))}
+            onClick={() => setSelectedMonth(months[Math.max(0, monthIdx - 1)])}
             aria-label="Previous month"
             className="rounded-lg p-1.5 text-[#98a4b5] hover:bg-[#171d26] disabled:opacity-30"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
           <div className="text-center">
-            <p className="text-xs font-medium text-[#687588]">{MONTH_LABELS[month]}</p>
+            <p className="text-xs font-medium text-[#687588]">{formatMonthLabel(month)}</p>
             <p className="mt-0.5 text-2xl font-semibold tabular-nums">
               {formatMoney(convertCurrency(totalGbp, 'GBP', currency), currency)}
             </p>
           </div>
           <button
             type="button"
-            disabled={monthIdx === MONTHS.length - 1}
-            onClick={() => setMonthIdx((i) => Math.min(MONTHS.length - 1, i + 1))}
+            disabled={monthIdx === months.length - 1}
+            onClick={() => setSelectedMonth(months[Math.min(months.length - 1, monthIdx + 1)])}
             aria-label="Next month"
             className="rounded-lg p-1.5 text-[#98a4b5] hover:bg-[#171d26] disabled:opacity-30"
           >

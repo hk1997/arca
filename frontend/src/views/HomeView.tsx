@@ -29,10 +29,16 @@ export function HomeView() {
   const delta = convertedSeries[convertedSeries.length - 1] - convertedSeries[0]
   const deltaPct = convertedSeries[0] > 0 ? (delta / convertedSeries[0]) * 100 : 0
 
-  const currentMonth = new Date().toISOString().slice(0, 7)
-  const monthExpenses = expenses.filter(
-    (e) => e.month === currentMonth || e.month === '2026-11',
-  )
+  const latestMonth =
+    [...new Set(expenses.map((e) => e.month).filter(Boolean))].sort().at(-1) ??
+    new Date().toISOString().slice(0, 7)
+  const monthExpenses = expenses.filter((e) => e.month === latestMonth)
+  const latestMonthLabel = (() => {
+    const [y, m] = latestMonth.split('-').map(Number)
+    return y && m
+      ? new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'long' })
+      : 'Monthly'
+  })()
   const totalSpend = convertCurrency(
     monthExpenses.reduce((sum, e) => sum + e.amountGbp, 0),
     'GBP',
@@ -135,7 +141,7 @@ export function HomeView() {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">November Spend</h2>
+            <h2 className="text-sm font-semibold">{latestMonthLabel} Spend</h2>
             <button
               type="button"
               onClick={() => setActiveTab('spend')}

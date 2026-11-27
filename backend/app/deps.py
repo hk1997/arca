@@ -1,4 +1,3 @@
-import uuid
 from dataclasses import dataclass
 
 from fastapi import Request
@@ -27,7 +26,7 @@ def _ensure_user_and_household(user_id: str, email: str) -> AuthContext:
             default_currency=str(existing.get("default_currency", "GBP")),
         )
 
-    household_id = f"hh_{uuid.uuid4().hex[:10]}"
+    household_id = f"hh_{user_id.replace('-', '')[:10]}"
     now = utc_now_iso()
     display_name = email.split("@")[0].replace(".", " ").title()
 

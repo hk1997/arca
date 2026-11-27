@@ -98,7 +98,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const syncFromApi = useCallback(async () => {
     try {
-      const [accs, exps, rls, unified, gls, autos] = await Promise.all([
+      const [me, accs, exps, rls, unified, gls, autos] = await Promise.all([
+        apiFetch<{ user_id: string }>('/api/v1/me'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/accounts'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/expenses'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/category-rules'),
@@ -110,6 +111,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         apiFetch<Array<Record<string, unknown>>>('/api/v1/automations'),
       ])
 
+      const myId = me.user_id
+
       setAccounts(
         accs.map((a) => ({
           id: String(a.id),
@@ -119,7 +122,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           accountClass: (a.account_class as AccountItem['accountClass']) || 'cash',
           balance: Number(a.balance || 0),
           currency: (a.currency as CurrencyCode) || 'GBP',
-          owner: 'me',
+          owner: String(a.owner_id || myId) === myId ? 'me' : 'partner',
           updatedLabel: 'Synced',
         })),
       )
@@ -133,7 +136,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           category: String(e.category),
           amountGbp: Number(e.amount_gbp || e.amount || 0),
           isJoint: Boolean(e.is_joint),
-          owner: 'me',
+          owner: String(e.owner_id || myId) === myId ? 'me' : 'partner',
           uncategorized: Boolean(e.uncategorized),
         })),
       )
@@ -153,7 +156,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
             id: String(p.id),
             name: String(p.name),
             broker: String(p.broker || 'Broker'),
-            owner: 'me',
+            owner: String(p.owner_id || myId) === myId ? 'me' : 'partner',
             realizedPnlGbp: Number(p.realized_pnl_gbp || 0),
             dividendsYtdGbp: 0,
           })),
