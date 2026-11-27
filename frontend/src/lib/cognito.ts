@@ -74,6 +74,26 @@ export async function confirmSignUp(email: string, code: string): Promise<void> 
   })
 }
 
+export async function forgotPassword(email: string): Promise<void> {
+  await cognitoRequest('ForgotPassword', {
+    ClientId: CLIENT_ID,
+    Username: email,
+  })
+}
+
+export async function confirmForgotPassword(
+  email: string,
+  code: string,
+  newPassword: string,
+): Promise<void> {
+  await cognitoRequest('ConfirmForgotPassword', {
+    ClientId: CLIENT_ID,
+    Username: email,
+    ConfirmationCode: code.trim(),
+    Password: newPassword,
+  })
+}
+
 export async function signIn(email: string, password: string): Promise<CognitoSession> {
   const resp = await cognitoRequest<{
     AuthenticationResult?: {

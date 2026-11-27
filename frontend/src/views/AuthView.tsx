@@ -1,14 +1,24 @@
 import { useState, type FormEvent } from 'react'
 import { Layers, Sparkles } from 'lucide-react'
-import { confirmSignUp, isCognitoConfigured, signIn, signUp, type CognitoSession } from '../lib/cognito'
+import {
+  confirmForgotPassword,
+  confirmSignUp,
+  forgotPassword,
+  isCognitoConfigured,
+  signIn,
+  signUp,
+  type CognitoSession,
+} from '../lib/cognito'
 
 interface AuthViewProps {
   onAuthenticated: (session: CognitoSession) => void
   onEnterDemo: () => void
 }
 
+type AuthMode = 'signin' | 'signup' | 'confirm' | 'forgot' | 'reset'
+
 export function AuthView({ onAuthenticated, onEnterDemo }: AuthViewProps) {
-  const [mode, setMode] = useState<'signin' | 'signup' | 'confirm'>('signin')
+  const [mode, setMode] = useState<AuthMode>('signin')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [code, setCode] = useState('')
@@ -18,22 +28,39 @@ export function AuthView({ onAuthenticated, onEnterDemo }: AuthViewProps) {
 
   const cognitoReady = isCognitoConfigured()
 
+  const switchMode = (next: AuthMode) => {
+    setError(null)
+    setInfo(null)
+    setMode(next)
+  }
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
     setError(null)
     setInfo(null)
     setLoading(true)
     try {
+      const trimmedEmail = email.trim()
       if (mode === 'signup') {
-        await signUp(email.trim(), password)
+        await signUp(trimmedEmail, password)
         setInfo('Check your email for a 6-digit verification code.')
         setMode('confirm')
       } else if (mode === 'confirm') {
-        await confirmSignUp(email.trim(), code)
-        const session = await signIn(email.trim(), password)
+        await confirmSignUp(trimmedEmail, code)
+        const session = await signIn(trimmedEmail, password)
+        onAuthenticated(session)
+      } else if (mode === 'forgot') {
+        await forgotPassword(trimmedEmail)
+        setInfo('Reset code sent! Check your email and choose a new password.')
+        setPassword('')
+        setCode('')
+        setMode('reset')
+      } else if (mode === 'reset') {
+        await confirmForgotPassword(trimmedEmail, code, password)
+        const session = await signIn(trimmedEmail, password)
         onAuthenticated(session)
       } else {
-        const session = await signIn(email.trim(), password)
+        const session = await signIn(trimmedEmail, password)
         onAuthenticated(session)
       }
     } catch (err: unknown) {
@@ -73,26 +100,10 @@ export function AuthView({ onAuthenticated, onEnterDemo }: AuthViewProps) {
               />
             </div>
 
-            {mode !== 'confirm' ? (
-              <div>
-                <label htmlFor="auth-pass" className="block text-xs font-medium text-[#98a4b5]">
-                  Password
-                </label>
-                <input
-                  id="auth-pass"
-                  type="password"
-                  required
-                  minLength={8}
-                  autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
-                />
-              </div>
-            ) : (
+            {(mode === 'confirm' || mode === 'reset') && (
               <div>
                 <label htmlFor="auth-code" className="block text-xs font-medium text-[#98a4b5]">
-                  Verification Code
+                  6-Digit Email Code
                 </label>
                 <input
                   id="auth-code"
@@ -102,6 +113,35 @@ export function AuthView({ onAuthenticated, onEnterDemo }: AuthViewProps) {
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
                   className="mt-1.5 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm tracking-widest text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+            )}
+
+            {(mode === 'signin' || mode === 'signup' || mode === 'reset') && (
+              <div>
+                <div className="flex items-center justify-between">
+                  <label htmlFor="auth-pass" className="block text-xs font-medium text-[#98a4b5]">
+                    {mode === 'reset' ? 'New Password' : 'Password'}
+                  </label>
+                  {mode === 'signin' && (
+                    <button
+                      type="button"
+                      onClick={() => switchMode('forgot')}
+                      className="text-xs font-medium text-[#22c58b] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="auth-pass"
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
                 />
               </div>
             )}
@@ -128,17 +168,29 @@ export function AuthView({ onAuthenticated, onEnterDemo }: AuthViewProps) {
                   ? 'Create Account'
                   : mode === 'confirm'
                     ? 'Verify & Sign In'
-                    : 'Sign In'}
+                    : mode === 'forgot'
+                      ? 'Send Reset Code'
+                      : mode === 'reset'
+                        ? 'Reset Password & Sign In'
+                        : 'Sign In'}
             </button>
 
             <div className="flex justify-center pt-1 text-xs text-[#98a4b5]">
               {mode === 'signin' ? (
-                <button type="button" onClick={() => setMode('signup')} className="hover:text-[#f3f5f7]">
+                <button
+                  type="button"
+                  onClick={() => switchMode('signup')}
+                  className="hover:text-[#f3f5f7]"
+                >
                   Need an account? Sign up
                 </button>
               ) : (
-                <button type="button" onClick={() => setMode('signin')} className="hover:text-[#f3f5f7]">
-                  Already have an account? Sign in
+                <button
+                  type="button"
+                  onClick={() => switchMode('signin')}
+                  className="hover:text-[#f3f5f7]"
+                >
+                  Back to Sign In
                 </button>
               )}
             </div>
