@@ -43,6 +43,8 @@ export function WealthView() {
   const [editBalance, setEditBalance] = useState('')
 
   const [addOpen, setAddOpen] = useState(false)
+  const [savingAcc, setSavingAcc] = useState(false)
+  const [accError, setAccError] = useState<string | null>(null)
   const [newName, setNewName] = useState('')
   const [newInst, setNewInst] = useState('')
   const [newClassification, setNewClassification] = useState<'asset' | 'liability'>('asset')
@@ -71,19 +73,27 @@ export function WealthView() {
 
   const handleCreateAccount = async (e: FormEvent) => {
     e.preventDefault()
-    if (!newName.trim()) return
-    await createAccount({
-      name: newName,
-      institution: newInst,
-      classification: newClassification,
-      accountClass: newClass,
-      balance: Number(newBalance) || 0,
-      currency: newCurrency,
-    })
-    setNewName('')
-    setNewInst('')
-    setNewBalance('')
-    setAddOpen(false)
+    if (!newName.trim() || savingAcc) return
+    setSavingAcc(true)
+    setAccError(null)
+    try {
+      await createAccount({
+        name: newName,
+        institution: newInst,
+        classification: newClassification,
+        accountClass: newClass,
+        balance: Number(newBalance) || 0,
+        currency: newCurrency,
+      })
+      setNewName('')
+      setNewInst('')
+      setNewBalance('')
+      setAddOpen(false)
+    } catch (err: unknown) {
+      setAccError(err instanceof Error ? err.message : 'Failed to save account')
+    } finally {
+      setSavingAcc(false)
+    }
   }
 
   const handleSaveBalance = async (e: FormEvent) => {
@@ -372,11 +382,18 @@ export function WealthView() {
                 </div>
               </div>
 
+              {accError && (
+                <p role="alert" className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]">
+                  {accError}
+                </p>
+              )}
+
               <button
                 type="submit"
-                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e] transition hover:bg-[#1eb37d]"
+                disabled={savingAcc}
+                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e] transition hover:bg-[#1eb37d] disabled:opacity-60"
               >
-                Save Account
+                {savingAcc ? 'Saving...' : 'Save Account'}
               </button>
             </form>
           </div>

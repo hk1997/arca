@@ -403,8 +403,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   }
 
   const createAccount: ArcaContextValue['createAccount'] = async (input) => {
+    const tempId = `acc-${Date.now()}`
     const optimistic: AccountItem = {
-      id: `acc-${Date.now()}`,
+      id: tempId,
       name: input.name.trim(),
       institution: input.institution.trim() || input.name.trim(),
       classification: input.classification,
@@ -415,9 +416,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       ownerName: userName.split(/\s+/)[0] || 'You',
       updatedLabel: 'Just now',
     }
-    setAccounts((prev) => [optimistic, ...prev])
     if (mode === 'live') {
-      await apiFetch('/api/v1/accounts', {
+      const saved = await apiFetch<Record<string, unknown>>('/api/v1/accounts', {
         method: 'POST',
         body: JSON.stringify({
           name: input.name.trim(),
@@ -428,7 +428,16 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           currency: input.currency,
         }),
       })
-      await syncFromApi()
+      setAccounts((prev) => [
+        {
+          ...optimistic,
+          id: String(saved.id || tempId),
+          updatedLabel: 'Synced',
+        },
+        ...prev,
+      ])
+    } else {
+      setAccounts((prev) => [optimistic, ...prev])
     }
   }
 
@@ -444,7 +453,6 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         method: 'PATCH',
         body: JSON.stringify({ balance }),
       })
-      await syncFromApi()
     }
   }
 
@@ -452,7 +460,6 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setAccounts((prev) => prev.filter((a) => a.id !== accountId))
     if (mode === 'live') {
       await apiFetch(`/api/v1/accounts/${accountId}`, { method: 'DELETE' })
-      await syncFromApi()
     }
   }
 
@@ -477,30 +484,39 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   }
 
   const createPortfolio: ArcaContextValue['createPortfolio'] = async (input) => {
+    const tempId = `port-${Date.now()}`
     const optimistic: PortfolioSummary = {
-      id: `port-${Date.now()}`,
+      id: tempId,
       name: input.name.trim(),
-      broker: input.broker.trim() || 'Broker',
+      broker: input.broker.trim() || 'Manual',
       owner: 'me',
       ownerName: userName.split(/\s+/)[0] || 'You',
       realizedPnlGbp: 0,
       dividendsYtdGbp: 0,
     }
-    setPortfolios((prev) => [optimistic, ...prev])
     if (mode === 'live') {
-      await apiFetch('/api/v1/portfolios', {
+      const saved = await apiFetch<Record<string, unknown>>('/api/v1/portfolios', {
         method: 'POST',
         body: JSON.stringify({ name: input.name.trim(), broker: input.broker.trim() || 'Manual' }),
       })
-      await syncFromApi()
+      setPortfolios((prev) => [
+        {
+          ...optimistic,
+          id: String(saved.id || tempId),
+        },
+        ...prev,
+      ])
+    } else {
+      setPortfolios((prev) => [optimistic, ...prev])
     }
   }
 
   const createGoal: ArcaContextValue['createGoal'] = async (input) => {
+    const tempId = `goal-${Date.now()}`
     const targetGbp = convertCurrency(input.targetAmount, currency, 'GBP')
     const currentGbp = convertCurrency(input.currentAmount, currency, 'GBP')
     const optimistic: FinancialGoal = {
-      id: `goal-${Date.now()}`,
+      id: tempId,
       title: input.title.trim(),
       category: input.category,
       targetGbp,
@@ -510,9 +526,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       isShared: true,
       monthlyContributionGbp: 0,
     }
-    setGoals((prev) => [optimistic, ...prev])
     if (mode === 'live') {
-      await apiFetch('/api/v1/goals', {
+      const saved = await apiFetch<Record<string, unknown>>('/api/v1/goals', {
         method: 'POST',
         body: JSON.stringify({
           title: input.title.trim(),
@@ -525,7 +540,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           is_shared: true,
         }),
       })
-      await syncFromApi()
+      setGoals((prev) => [{ ...optimistic, id: String(saved.id || tempId) }, ...prev])
+    } else {
+      setGoals((prev) => [optimistic, ...prev])
     }
   }
 

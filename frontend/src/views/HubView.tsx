@@ -47,6 +47,8 @@ export function HubView() {
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [inviteCode, setInviteCode] = useState<string | null>(null)
   const [addGoalOpen, setAddGoalOpen] = useState(false)
+  const [savingGoal, setSavingGoal] = useState(false)
+  const [goalError, setGoalError] = useState<string | null>(null)
   const [goalTitle, setGoalTitle] = useState('')
   const [goalTarget, setGoalTarget] = useState('')
   const [goalCurrent, setGoalCurrent] = useState('')
@@ -54,19 +56,27 @@ export function HubView() {
 
   const handleCreateGoal = async (e: FormEvent) => {
     e.preventDefault()
-    if (!goalTitle.trim() || !Number(goalTarget)) return
-    await createGoal({
-      title: goalTitle,
-      category: 'Savings',
-      targetAmount: Number(goalTarget),
-      currentAmount: Number(goalCurrent) || 0,
-      targetDate: goalDate,
-      linkedLabel: 'Manual',
-    })
-    setGoalTitle('')
-    setGoalTarget('')
-    setGoalCurrent('')
-    setAddGoalOpen(false)
+    if (!goalTitle.trim() || !Number(goalTarget) || savingGoal) return
+    setSavingGoal(true)
+    setGoalError(null)
+    try {
+      await createGoal({
+        title: goalTitle,
+        category: 'Savings',
+        targetAmount: Number(goalTarget),
+        currentAmount: Number(goalCurrent) || 0,
+        targetDate: goalDate,
+        linkedLabel: 'Manual',
+      })
+      setGoalTitle('')
+      setGoalTarget('')
+      setGoalCurrent('')
+      setAddGoalOpen(false)
+    } catch (err: unknown) {
+      setGoalError(err instanceof Error ? err.message : 'Failed to create goal')
+    } finally {
+      setSavingGoal(false)
+    }
   }
 
   useEffect(() => {
@@ -357,11 +367,17 @@ export function HubView() {
                   className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7]"
                 />
               </div>
+              {goalError && (
+                <p role="alert" className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]">
+                  {goalError}
+                </p>
+              )}
               <button
                 type="submit"
-                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e]"
+                disabled={savingGoal}
+                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e] disabled:opacity-60"
               >
-                Create Goal
+                {savingGoal ? 'Creating...' : 'Create Goal'}
               </button>
             </form>
           </div>

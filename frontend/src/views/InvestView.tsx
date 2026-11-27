@@ -10,16 +10,26 @@ export function InvestView() {
   const [subTab, setSubTab] = useState<'holdings' | 'benchmarks' | 'realized'>('holdings')
   const [importStatus, setImportStatus] = useState<string | null>(null)
   const [addPortOpen, setAddPortOpen] = useState(false)
+  const [savingPort, setSavingPort] = useState(false)
+  const [portError, setPortError] = useState<string | null>(null)
   const [portName, setPortName] = useState('')
   const [portBroker, setPortBroker] = useState('')
 
   const handleCreatePortfolio = async (e: FormEvent) => {
     e.preventDefault()
-    if (!portName.trim()) return
-    await createPortfolio({ name: portName, broker: portBroker })
-    setPortName('')
-    setPortBroker('')
-    setAddPortOpen(false)
+    if (!portName.trim() || savingPort) return
+    setSavingPort(true)
+    setPortError(null)
+    try {
+      await createPortfolio({ name: portName, broker: portBroker })
+      setPortName('')
+      setPortBroker('')
+      setAddPortOpen(false)
+    } catch (err: unknown) {
+      setPortError(err instanceof Error ? err.message : 'Failed to create portfolio')
+    } finally {
+      setSavingPort(false)
+    }
   }
 
   const handleBrokerCsv = async (file: File | undefined) => {
@@ -338,11 +348,17 @@ export function InvestView() {
                   className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
                 />
               </div>
+              {portError && (
+                <p role="alert" className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]">
+                  {portError}
+                </p>
+              )}
               <button
                 type="submit"
-                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e]"
+                disabled={savingPort}
+                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e] disabled:opacity-60"
               >
-                Create Portfolio
+                {savingPort ? 'Creating...' : 'Create Portfolio'}
               </button>
             </form>
           </div>

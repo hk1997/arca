@@ -1,4 +1,5 @@
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -18,11 +19,28 @@ def _enrich_holdings(holdings: list[dict[str, Any]], target_currency: str) -> di
     total_value = 0.0
     total_cost = 0.0
 
+    # Fetch live quotes concurrently once per unique ticker (avoids 30s Lambda timeout)
+    unique_tickers: dict[str, float] = {}
+    for h in holdings:
+        tk = str(h["ticker"]).upper()
+        if tk not in unique_tickers:
+            unique_tickers[tk] = float(h["avg_cost"])
+
+    quotes: dict[str, dict[str, Any]] = {}
+    if unique_tickers:
+        with ThreadPoolExecutor(max_workers=min(12, len(unique_tickers))) as pool:
+            futures = {
+                tk: pool.submit(get_live_quote, tk, fallback)
+                for tk, fallback in unique_tickers.items()
+            }
+            for tk, fut in futures.items():
+                quotes[tk] = fut.result()
+
     for h in holdings:
         ticker = str(h["ticker"]).upper()
         shares = float(h["shares"])
         avg_cost = float(h["avg_cost"])
-        quote = get_live_quote(ticker, fallback_price=avg_cost)
+        quote = quotes.get(ticker) or get_live_quote(ticker, fallback_price=avg_cost)
         price = float(quote["price"] or avg_cost)
         h_curr = str(h.get("currency") or quote["currency"])
 
