@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   Activity,
   Bot,
@@ -11,6 +11,7 @@ import {
   Sparkles,
   Target,
   Users,
+  X,
 } from 'lucide-react'
 import { convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
@@ -41,9 +42,32 @@ export function HubView() {
     runAutomationNow,
     openQuickAdd,
     createInviteCode,
+    createGoal,
   } = useArca()
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [inviteCode, setInviteCode] = useState<string | null>(null)
+  const [addGoalOpen, setAddGoalOpen] = useState(false)
+  const [goalTitle, setGoalTitle] = useState('')
+  const [goalTarget, setGoalTarget] = useState('')
+  const [goalCurrent, setGoalCurrent] = useState('')
+  const [goalDate, setGoalDate] = useState('2028-01-01')
+
+  const handleCreateGoal = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!goalTitle.trim() || !Number(goalTarget)) return
+    await createGoal({
+      title: goalTitle,
+      category: 'Savings',
+      targetAmount: Number(goalTarget),
+      currentAmount: Number(goalCurrent) || 0,
+      targetDate: goalDate,
+      linkedLabel: 'Manual',
+    })
+    setGoalTitle('')
+    setGoalTarget('')
+    setGoalCurrent('')
+    setAddGoalOpen(false)
+  }
 
   useEffect(() => {
     let active = true
@@ -72,14 +96,23 @@ export function HubView() {
             <Target className="h-4 w-4 text-[#e5a54b]" />
             Financial Goals
           </h2>
-          <button
-            type="button"
-            onClick={() => openQuickAdd('goal')}
-            className="inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] hover:underline"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Contribute
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setAddGoalOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#22c58b] px-2.5 py-1 text-xs font-semibold text-[#06130e]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Goal
+            </button>
+            <button
+              type="button"
+              onClick={() => openQuickAdd('goal')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] hover:underline"
+            >
+              Contribute
+            </button>
+          </div>
         </div>
 
         {goals.length === 0 ? (
@@ -249,6 +282,91 @@ export function HubView() {
           </div>
         </section>
       </div>
+
+      {addGoalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create financial goal"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 sm:items-center sm:p-4"
+        >
+          <div className="w-full max-w-sm rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">New Financial Goal</h2>
+              <button
+                type="button"
+                onClick={() => setAddGoalOpen(false)}
+                aria-label="Close new goal"
+                className="rounded-lg p-1.5 text-[#98a4b5] hover:bg-[#171d26]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreateGoal(e)} className="mt-4 space-y-3.5">
+              <div>
+                <label htmlFor="goal-title" className="block text-xs font-medium text-[#98a4b5]">
+                  Goal Title
+                </label>
+                <input
+                  id="goal-title"
+                  required
+                  placeholder="e.g. Emergency Fund, New Car"
+                  value={goalTitle}
+                  onChange={(e) => setGoalTitle(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="goal-target" className="block text-xs font-medium text-[#98a4b5]">
+                    Target ({currency})
+                  </label>
+                  <input
+                    id="goal-target"
+                    type="number"
+                    required
+                    min="1"
+                    value={goalTarget}
+                    onChange={(e) => setGoalTarget(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm tabular-nums text-[#f3f5f7]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="goal-curr" className="block text-xs font-medium text-[#98a4b5]">
+                    Saved So Far
+                  </label>
+                  <input
+                    id="goal-curr"
+                    type="number"
+                    min="0"
+                    value={goalCurrent}
+                    onChange={(e) => setGoalCurrent(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm tabular-nums text-[#f3f5f7]"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="goal-date" className="block text-xs font-medium text-[#98a4b5]">
+                  Target Date
+                </label>
+                <input
+                  id="goal-date"
+                  type="date"
+                  value={goalDate}
+                  onChange={(e) => setGoalDate(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e]"
+              >
+                Create Goal
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

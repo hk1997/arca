@@ -1,14 +1,26 @@
-import { useMemo, useState } from 'react'
-import { ArrowDownRight, ArrowUpRight, Upload } from 'lucide-react'
+import { useMemo, useState, type FormEvent } from 'react'
+import { ArrowDownRight, ArrowUpRight, Plus, Upload, X } from 'lucide-react'
 import { SparklineChart } from '../components/SparklineChart'
 import { BENCHMARK_SERIES, convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
 export function InvestView() {
-  const { portfolios, holdings, currency, scope, uploadBrokerCsv } = useArca()
+  const { portfolios, holdings, currency, scope, uploadBrokerCsv, createPortfolio } = useArca()
   const [selectedPort, setSelectedPort] = useState<string>('all')
   const [subTab, setSubTab] = useState<'holdings' | 'benchmarks' | 'realized'>('holdings')
   const [importStatus, setImportStatus] = useState<string | null>(null)
+  const [addPortOpen, setAddPortOpen] = useState(false)
+  const [portName, setPortName] = useState('')
+  const [portBroker, setPortBroker] = useState('')
+
+  const handleCreatePortfolio = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!portName.trim()) return
+    await createPortfolio({ name: portName, broker: portBroker })
+    setPortName('')
+    setPortBroker('')
+    setAddPortOpen(false)
+  }
 
   const handleBrokerCsv = async (file: File | undefined) => {
     if (!file) return
@@ -66,16 +78,26 @@ export function InvestView() {
           <h1 className="text-xl font-semibold tracking-tight">Investments</h1>
           <p className="text-xs text-[#687588]">US, UK (GBp→GBP), and India holdings</p>
         </div>
-        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#11151b] px-3 py-1.5 text-xs font-medium text-[#f3f5f7] hover:border-[#2d3848]">
-          <Upload className="h-3.5 w-3.5 text-[#22c58b]" />
-          Broker CSV
-          <input
-            type="file"
-            accept=".csv,text/csv"
-            className="sr-only"
-            onChange={(e) => void handleBrokerCsv(e.target.files?.[0])}
-          />
-        </label>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAddPortOpen(true)}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#22c58b] px-3 py-1.5 text-xs font-semibold text-[#06130e] transition hover:bg-[#1eb37d]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Portfolio
+          </button>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#11151b] px-3 py-1.5 text-xs font-medium text-[#f3f5f7] hover:border-[#2d3848]">
+            <Upload className="h-3.5 w-3.5 text-[#22c58b]" />
+            Broker CSV
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              className="sr-only"
+              onChange={(e) => void handleBrokerCsv(e.target.files?.[0])}
+            />
+          </label>
+        </div>
       </div>
 
       {importStatus && (
@@ -267,6 +289,62 @@ export function InvestView() {
               {formatMoney(dividendTotal, currency)}
             </p>
             <p className="mt-1 text-xs text-[#687588]">Across all active brokerages</p>
+          </div>
+        </div>
+      )}
+
+      {addPortOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add portfolio"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 sm:items-center sm:p-4"
+        >
+          <div className="w-full max-w-sm rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">New Portfolio</h2>
+              <button
+                type="button"
+                onClick={() => setAddPortOpen(false)}
+                aria-label="Close new portfolio"
+                className="rounded-lg p-1.5 text-[#98a4b5] hover:bg-[#171d26]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreatePortfolio(e)} className="mt-4 space-y-3.5">
+              <div>
+                <label htmlFor="port-name" className="block text-xs font-medium text-[#98a4b5]">
+                  Portfolio Name
+                </label>
+                <input
+                  id="port-name"
+                  required
+                  placeholder="e.g. Vanguard SIPP, Robinhood"
+                  value={portName}
+                  onChange={(e) => setPortName(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+              <div>
+                <label htmlFor="port-broker" className="block text-xs font-medium text-[#98a4b5]">
+                  Broker
+                </label>
+                <input
+                  id="port-broker"
+                  placeholder="e.g. Trading 212, Schwab, Zerodha"
+                  value={portBroker}
+                  onChange={(e) => setPortBroker(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e]"
+              >
+                Create Portfolio
+              </button>
+            </form>
           </div>
         </div>
       )}

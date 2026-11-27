@@ -69,6 +69,26 @@ interface ArcaContextValue {
   categorizeExpense: (expenseId: string, category: string, saveRule?: boolean) => void
   uploadExpensesCsv: (file: File) => Promise<string>
   uploadBrokerCsv: (portfolioId: string, file: File) => Promise<string>
+  createAccount: (input: {
+    name: string
+    institution: string
+    classification: 'asset' | 'liability'
+    accountClass: AccountItem['accountClass']
+    balance: number
+    currency: CurrencyCode
+  }) => Promise<void>
+  updateAccountBalance: (accountId: string, balance: number) => Promise<void>
+  deleteAccount: (accountId: string) => Promise<void>
+  loadAccountTransactions: (accountId: string) => Promise<AccountTransaction[]>
+  createPortfolio: (input: { name: string; broker: string }) => Promise<void>
+  createGoal: (input: {
+    title: string
+    category: string
+    targetAmount: number
+    currentAmount: number
+    targetDate: string
+    linkedLabel: string
+  }) => Promise<void>
   addTransfer: (input: { fromId: string; toId: string; amount: number; note: string }) => void
   addGoalContribution: (goalId: string, amount: number) => void
   toggleAutomation: (id: string) => void
@@ -376,6 +396,133 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     return `Demo mode: "${file.name}" ready for Trading 212 / Schwab import when signed in.`
   }
 
+  const createAccount: ArcaContextValue['createAccount'] = async (input) => {
+    const optimistic: AccountItem = {
+      id: `acc-${Date.now()}`,
+      name: input.name.trim(),
+      institution: input.institution.trim() || input.name.trim(),
+      classification: input.classification,
+      accountClass: input.accountClass,
+      balance: input.balance,
+      currency: input.currency,
+      owner: 'me',
+      ownerName: userName.split(/\s+/)[0] || 'You',
+      updatedLabel: 'Just now',
+    }
+    setAccounts((prev) => [optimistic, ...prev])
+    if (mode === 'live') {
+      await apiFetch('/api/v1/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: input.name.trim(),
+          institution: input.institution.trim(),
+          classification: input.classification,
+          account_class: input.accountClass,
+          balance: input.balance,
+          currency: input.currency,
+        }),
+      })
+      await syncFromApi()
+    }
+  }
+
+  const updateAccountBalance: ArcaContextValue['updateAccountBalance'] = async (
+    accountId,
+    balance,
+  ) => {
+    setAccounts((prev) =>
+      prev.map((a) => (a.id === accountId ? { ...a, balance, updatedLabel: 'Just now' } : a)),
+    )
+    if (mode === 'live') {
+      await apiFetch(`/api/v1/accounts/${accountId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ balance }),
+      })
+      await syncFromApi()
+    }
+  }
+
+  const deleteAccount: ArcaContextValue['deleteAccount'] = async (accountId) => {
+    setAccounts((prev) => prev.filter((a) => a.id !== accountId))
+    if (mode === 'live') {
+      await apiFetch(`/api/v1/accounts/${accountId}`, { method: 'DELETE' })
+      await syncFromApi()
+    }
+  }
+
+  const loadAccountTransactions: ArcaContextValue['loadAccountTransactions'] = async (
+    accountId,
+  ) => {
+    if (mode === 'live') {
+      const rows = await apiFetch<Array<Record<string, unknown>>>(
+        `/api/v1/accounts/${accountId}/transactions`,
+      )
+      return rows.map((t) => ({
+        id: String(t.id),
+        accountId: String(t.account_id || accountId),
+        date: String(t.date || ''),
+        description: String(t.description || t.category || 'Entry'),
+        category: String(t.category || 'General'),
+        amount: Number(t.amount || 0),
+        type: (t.transaction_type as AccountTransaction['type']) || 'expense',
+      }))
+    }
+    return accountTxns.filter((t) => t.accountId === accountId)
+  }
+
+  const createPortfolio: ArcaContextValue['createPortfolio'] = async (input) => {
+    const optimistic: PortfolioSummary = {
+      id: `port-${Date.now()}`,
+      name: input.name.trim(),
+      broker: input.broker.trim() || 'Broker',
+      owner: 'me',
+      ownerName: userName.split(/\s+/)[0] || 'You',
+      realizedPnlGbp: 0,
+      dividendsYtdGbp: 0,
+    }
+    setPortfolios((prev) => [optimistic, ...prev])
+    if (mode === 'live') {
+      await apiFetch('/api/v1/portfolios', {
+        method: 'POST',
+        body: JSON.stringify({ name: input.name.trim(), broker: input.broker.trim() || 'Manual' }),
+      })
+      await syncFromApi()
+    }
+  }
+
+  const createGoal: ArcaContextValue['createGoal'] = async (input) => {
+    const targetGbp = convertCurrency(input.targetAmount, currency, 'GBP')
+    const currentGbp = convertCurrency(input.currentAmount, currency, 'GBP')
+    const optimistic: FinancialGoal = {
+      id: `goal-${Date.now()}`,
+      title: input.title.trim(),
+      category: input.category,
+      targetGbp,
+      currentGbp,
+      targetDate: input.targetDate,
+      linkedLabel: input.linkedLabel.trim() || 'Manual',
+      isShared: true,
+      monthlyContributionGbp: 0,
+    }
+    setGoals((prev) => [optimistic, ...prev])
+    if (mode === 'live') {
+      await apiFetch('/api/v1/goals', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: input.title.trim(),
+          category: input.category,
+          target_amount: input.targetAmount,
+          current_amount: input.currentAmount,
+          currency,
+          target_date: input.targetDate,
+          linked_label: input.linkedLabel.trim() || 'Manual',
+          is_shared: true,
+        }),
+      })
+      await syncFromApi()
+    }
+  }
+
   const addTransfer: ArcaContextValue['addTransfer'] = ({ fromId, toId, amount, note }) => {
     if (fromId === toId || amount <= 0) return
     const fromAcc = accounts.find((a) => a.id === fromId)
@@ -522,6 +669,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         categorizeExpense,
         uploadExpensesCsv,
         uploadBrokerCsv,
+        createAccount,
+        updateAccountBalance,
+        deleteAccount,
+        loadAccountTransactions,
+        createPortfolio,
+        createGoal,
         addTransfer,
         addGoalContribution,
         toggleAutomation,
