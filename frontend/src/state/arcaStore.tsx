@@ -125,7 +125,18 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
       const myId = me.user_id
       if (me.name) setUserName(me.name)
-      if (Array.isArray(me.members)) setHouseholdMembers(me.members)
+      const memberList = Array.isArray(me.members) ? me.members : []
+      if (memberList.length > 0) setHouseholdMembers(memberList)
+
+      const firstNameById = new Map<string, string>()
+      for (const m of memberList) {
+        const first = (m.name || m.email || '').trim().split(/\s+/)[0]
+        if (first) firstNameById.set(m.user_id, first)
+      }
+      const resolveOwnerName = (ownerId: unknown) => {
+        const oid = String(ownerId || myId)
+        return firstNameById.get(oid) || (oid === myId ? 'You' : 'Partner')
+      }
 
       setAccounts(
         accs.map((a) => ({
@@ -137,6 +148,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           balance: Number(a.balance || 0),
           currency: (a.currency as CurrencyCode) || 'GBP',
           owner: String(a.owner_id || myId) === myId ? 'me' : 'partner',
+          ownerName: resolveOwnerName(a.owner_id),
           updatedLabel: 'Synced',
         })),
       )
@@ -151,6 +163,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           amountGbp: Number(e.amount_gbp || e.amount || 0),
           isJoint: Boolean(e.is_joint),
           owner: String(e.owner_id || myId) === myId ? 'me' : 'partner',
+          ownerName: resolveOwnerName(e.owner_id),
           uncategorized: Boolean(e.uncategorized),
         })),
       )
@@ -171,6 +184,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
             name: String(p.name),
             broker: String(p.broker || 'Broker'),
             owner: String(p.owner_id || myId) === myId ? 'me' : 'partner',
+            ownerName: resolveOwnerName(p.owner_id),
             realizedPnlGbp: Number(p.realized_pnl_gbp || 0),
             dividendsYtdGbp: 0,
           })),

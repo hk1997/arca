@@ -105,13 +105,26 @@ export function InvestView() {
             key={p.id}
             type="button"
             onClick={() => setSelectedPort(p.id)}
-            className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
               selectedPort === p.id
                 ? 'bg-[#22c58b] text-[#06130e]'
                 : 'border border-[#1f2733] bg-[#11151b] text-[#98a4b5]'
             }`}
           >
-            {p.name}
+            <span>{p.name}</span>
+            {scope === 'household' && p.ownerName && (
+              <span
+                className={`rounded-full px-1.5 py-0.2 text-[10px] ${
+                  selectedPort === p.id
+                    ? 'bg-[#06130e]/20 text-[#06130e]'
+                    : p.owner === 'me'
+                      ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                      : 'bg-[#e5a54b]/15 text-[#e5a54b]'
+                }`}
+              >
+                {p.ownerName}
+              </span>
+            )}
           </button>
         ))}
       </div>

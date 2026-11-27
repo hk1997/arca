@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { ChevronLeft, ChevronRight, Search, Sparkles, Upload } from 'lucide-react'
+import { OwnerChip } from '../components/OwnerChip'
 import { convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
@@ -12,7 +13,7 @@ function formatMonthLabel(ym: string): string {
 }
 
 export function SpendView() {
-  const { expenses, currency, categorizeExpense, uploadExpensesCsv } = useArca()
+  const { expenses, currency, scope, categorizeExpense, uploadExpensesCsv } = useArca()
   const months = useMemo(() => {
     const set = new Set<string>(expenses.map((e) => e.month).filter(Boolean))
     if (set.size === 0) set.add(new Date().toISOString().slice(0, 7))
@@ -230,8 +231,11 @@ export function SpendView() {
             {filtered.map((item) => (
               <li key={item.id} className="flex items-center justify-between py-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <p className="text-sm font-medium text-[#f3f5f7]">{item.merchant}</p>
+                    {scope === 'household' && (
+                      <OwnerChip name={item.ownerName} isMe={item.owner === 'me'} />
+                    )}
                     {item.isJoint && (
                       <span className="rounded-full bg-[#171d26] px-2 py-0.5 text-[10px] font-medium text-[#98a4b5]">
                         Joint

@@ -50,6 +50,7 @@ export interface AccountItem {
   balance: number
   currency: CurrencyCode
   owner: 'me' | 'partner'
+  ownerName?: string
   updatedLabel: string
 }
 
@@ -72,6 +73,7 @@ export interface ExpenseItem {
   amountGbp: number
   isJoint: boolean
   owner: 'me' | 'partner'
+  ownerName?: string
   uncategorized?: boolean
 }
 
@@ -101,6 +103,7 @@ export interface PortfolioSummary {
   name: string
   broker: string
   owner: 'me' | 'partner'
+  ownerName?: string
   realizedPnlGbp: number
   dividendsYtdGbp: number
 }

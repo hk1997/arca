@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ArrowRightLeft, ChevronRight, X } from 'lucide-react'
+import { OwnerChip } from '../components/OwnerChip'
 import { SparklineChart } from '../components/SparklineChart'
 import {
   type AccountItem,
@@ -23,6 +24,7 @@ export function WealthView() {
     accounts,
     accountTxns,
     currency,
+    scope,
     assetsInCurrency,
     liabilitiesInCurrency,
     netWorthInCurrency,
@@ -133,7 +135,12 @@ export function WealthView() {
                         className="flex w-full items-center justify-between px-4 py-3 text-left transition hover:bg-[#171d26]/60"
                       >
                         <div>
-                          <p className="text-sm font-medium text-[#f3f5f7]">{acc.name}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-medium text-[#f3f5f7]">{acc.name}</p>
+                            {scope === 'household' && (
+                              <OwnerChip name={acc.ownerName} isMe={acc.owner === 'me'} />
+                            )}
+                          </div>
                           <p className="text-xs text-[#687588]">
                             {acc.institution} · {acc.updatedLabel}
                           </p>
