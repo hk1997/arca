@@ -144,19 +144,38 @@ export function AppShell({ children }: { children: ReactNode }) {
             </div>
 
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setScope(scope === 'household' ? 'solo' : 'household')}
-                aria-label={`Switch scope, currently ${scope}`}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#1f2733] bg-[#11151b] px-2.5 py-1 text-xs font-medium text-[#f3f5f7] transition hover:border-[#2d3848]"
+              <div
+                role="group"
+                aria-label="View scope"
+                className="inline-flex items-center rounded-full border border-[#1f2733] bg-[#11151b] p-0.5 text-xs font-medium"
               >
-                {scope === 'household' ? (
-                  <Users className="h-3.5 w-3.5 text-[#22c58b]" />
-                ) : (
-                  <User className="h-3.5 w-3.5 text-[#98a4b5]" />
-                )}
-                <span className="capitalize">{scope}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setScope('household')}
+                  aria-pressed={scope === 'household'}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
+                    scope === 'household'
+                      ? 'bg-[#22c58b] font-semibold text-[#06130e]'
+                      : 'text-[#98a4b5] hover:text-[#f3f5f7]'
+                  }`}
+                >
+                  <Users className="h-3 w-3" />
+                  <span>Household</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScope('solo')}
+                  aria-pressed={scope === 'solo'}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
+                    scope === 'solo'
+                      ? 'bg-[#22c58b] font-semibold text-[#06130e]'
+                      : 'text-[#98a4b5] hover:text-[#f3f5f7]'
+                  }`}
+                >
+                  <User className="h-3 w-3" />
+                  <span>Solo</span>
+                </button>
+              </div>
 
               <button
                 type="button"
