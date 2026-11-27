@@ -94,6 +94,74 @@ export async function confirmForgotPassword(
   })
 }
 
+export interface EmailOtpChallenge {
+  email: string
+  username: string
+  session: string
+}
+
+export async function startEmailOtpSignIn(email: string): Promise<EmailOtpChallenge> {
+  const resp = await cognitoRequest<{
+    ChallengeName?: string
+    Session?: string
+    ChallengeParameters?: Record<string, string>
+  }>('InitiateAuth', {
+    AuthFlow: 'USER_AUTH',
+    ClientId: CLIENT_ID,
+    AuthParameters: {
+      USERNAME: email,
+      PREFERRED_CHALLENGE: 'EMAIL_OTP',
+    },
+  })
+
+  if (!resp.Session) {
+    throw new Error('Could not start Email OTP sign-in. Make sure your account exists.')
+  }
+
+  return {
+    email,
+    username: resp.ChallengeParameters?.USERNAME || email,
+    session: resp.Session,
+  }
+}
+
+export async function verifyEmailOtpSignIn(
+  challenge: EmailOtpChallenge,
+  code: string,
+): Promise<CognitoSession> {
+  const resp = await cognitoRequest<{
+    AuthenticationResult?: {
+      IdToken: string
+      AccessToken: string
+      RefreshToken: string
+      ExpiresIn: number
+    }
+  }>('RespondToAuthChallenge', {
+    ClientId: CLIENT_ID,
+    ChallengeName: 'EMAIL_OTP',
+    Session: challenge.session,
+    ChallengeResponses: {
+      USERNAME: challenge.username,
+      EMAIL_OTP_CODE: code.trim(),
+    },
+  })
+
+  const auth = resp.AuthenticationResult
+  if (!auth?.IdToken) {
+    throw new Error('Invalid or expired OTP code')
+  }
+
+  const session: CognitoSession = {
+    email: challenge.email,
+    idToken: auth.IdToken,
+    accessToken: auth.AccessToken,
+    refreshToken: auth.RefreshToken,
+    expiresAt: Date.now() + auth.ExpiresIn * 1000 - 60_000,
+  }
+  saveSession(session)
+  return session
+}
+
 export async function signIn(email: string, password: string): Promise<CognitoSession> {
   const resp = await cognitoRequest<{
     AuthenticationResult?: {

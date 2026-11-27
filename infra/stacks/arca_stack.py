@@ -89,6 +89,27 @@ class ArcaStack(Stack):
             prevent_user_existence_errors=True,
         )
 
+        # Enable passwordless Email OTP (Cognito Essentials USER_AUTH choice flow)
+        cfn_pool = user_pool.node.default_child
+        if cfn_pool is not None:
+            cfn_pool.add_property_override("UserPoolTier", "ESSENTIALS")
+            cfn_pool.add_property_override(
+                "Policies.SignInPolicy",
+                {"AllowedFirstAuthFactors": ["PASSWORD", "EMAIL_OTP"]},
+            )
+
+        cfn_client = user_pool_client.node.default_child
+        if cfn_client is not None:
+            cfn_client.add_property_override(
+                "ExplicitAuthFlows",
+                [
+                    "ALLOW_USER_AUTH",
+                    "ALLOW_USER_PASSWORD_AUTH",
+                    "ALLOW_USER_SRP_AUTH",
+                    "ALLOW_REFRESH_TOKEN_AUTH",
+                ],
+            )
+
         # ── 3. Python 3.12 ARM64 Lambdas (API + Scheduled Automations) ─────────
         code_path = LAMBDA_BUNDLE_DIR if LAMBDA_BUNDLE_DIR.exists() else LAMBDA_FALLBACK_DIR
         shared_env = {
