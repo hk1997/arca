@@ -1,14 +1,16 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   Grid2x2,
   Home,
   Landmark,
   Layers,
+  LogOut,
   Plus,
   ReceiptText,
   TrendingUp,
-  Users,
   User,
+  Users,
+  X,
 } from 'lucide-react'
 import { CURRENCY_SYMBOL, type CurrencyCode, type TabId } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
@@ -23,9 +25,31 @@ const NAV_ITEMS: { id: TabId; label: string; icon: typeof Home }[] = [
 
 const CURRENCIES: CurrencyCode[] = ['GBP', 'USD', 'INR']
 
+function getInitials(name: string, email: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
+  if (parts.length === 1 && parts[0].length >= 2) return parts[0].slice(0, 2).toUpperCase()
+  return email.slice(0, 2).toUpperCase()
+}
+
 export function AppShell({ children }: { children: ReactNode }) {
-  const { activeTab, setActiveTab, currency, setCurrency, scope, setScope, openQuickAdd } =
-    useArca()
+  const {
+    mode,
+    userEmail,
+    userName,
+    householdMembers,
+    logout,
+    activeTab,
+    setActiveTab,
+    currency,
+    setCurrency,
+    scope,
+    setScope,
+    openQuickAdd,
+  } = useArca()
+
+  const [profileOpen, setProfileOpen] = useState(false)
+  const initials = getInitials(userName, userEmail)
 
   const cycleCurrency = () => {
     const idx = CURRENCIES.indexOf(currency)
@@ -77,11 +101,29 @@ export function AppShell({ children }: { children: ReactNode }) {
           })}
         </nav>
 
-        <div className="mt-auto rounded-xl border border-[#1f2733] bg-[#11151b] p-3 text-xs">
-          <p className="font-medium text-[#f3f5f7]">Interactive Mock</p>
-          <p className="mt-1 text-[#98a4b5]">
-            Live currency, household toggle &amp; Quick-Add mutations are active.
-          </p>
+        {/* Desktop Profile Footer */}
+        <div className="mt-auto space-y-2 border-t border-[#1f2733] pt-4">
+          <button
+            type="button"
+            onClick={() => setProfileOpen(true)}
+            className="flex w-full items-center gap-2.5 rounded-xl border border-[#1f2733] bg-[#11151b] p-2.5 text-left transition hover:border-[#2d3848]"
+          >
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#22c58b]/15 text-xs font-semibold text-[#22c58b] ring-1 ring-[#22c58b]/35">
+              {initials}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-[#f3f5f7]">{userName}</p>
+              <p className="truncate text-[11px] text-[#687588]">{userEmail}</p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={logout}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#1f2733] py-1.5 text-xs font-medium text-[#98a4b5] transition hover:border-[#f06464]/40 hover:text-[#f06464]"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sign Out
+          </button>
         </div>
       </aside>
 
@@ -124,6 +166,15 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 <span className="text-[#22c58b]">{CURRENCY_SYMBOL[currency]}</span>
                 <span>{currency}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setProfileOpen(true)}
+                aria-label={`Open profile for ${userName}`}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-[#22c58b]/15 text-xs font-semibold text-[#22c58b] ring-1 ring-[#22c58b]/35 transition hover:bg-[#22c58b]/25"
+              >
+                {initials}
               </button>
             </div>
           </div>
@@ -170,6 +221,74 @@ export function AppShell({ children }: { children: ReactNode }) {
           })}
         </div>
       </nav>
+
+      {/* Profile & Account Modal */}
+      {profileOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Account profile"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 sm:items-center sm:p-4"
+        >
+          <div className="w-full max-w-sm rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">Profile</h2>
+              <button
+                type="button"
+                onClick={() => setProfileOpen(false)}
+                aria-label="Close profile"
+                className="rounded-lg p-1.5 text-[#98a4b5] hover:bg-[#171d26]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 flex items-center gap-3 rounded-xl border border-[#1f2733] bg-[#090b0e] p-3.5">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#22c58b]/15 text-sm font-semibold text-[#22c58b] ring-1 ring-[#22c58b]/35">
+                {initials}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-semibold text-[#f3f5f7]">{userName}</p>
+                <p className="truncate text-xs text-[#98a4b5]">{userEmail}</p>
+                <span className="mt-1 inline-block rounded-full bg-[#22c58b]/15 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-[#22c58b]">
+                  {mode === 'live' ? 'AWS Live Sync' : 'Demo Mode'}
+                </span>
+              </div>
+            </div>
+
+            {householdMembers.length > 0 && (
+              <div className="mt-4">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#687588]">
+                  Linked Household ({householdMembers.length})
+                </p>
+                <ul className="mt-2 space-y-1.5">
+                  {householdMembers.map((m) => (
+                    <li
+                      key={m.user_id}
+                      className="flex items-center justify-between rounded-lg bg-[#090b0e] px-3 py-2 text-xs"
+                    >
+                      <span className="font-medium text-[#f3f5f7]">{m.name}</span>
+                      <span className="text-[#687588]">{m.email}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setProfileOpen(false)
+                logout()
+              }}
+              className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl border border-[#f06464]/40 bg-[#f06464]/10 py-2.5 text-sm font-semibold text-[#f06464] transition hover:bg-[#f06464]/20"
+            >
+              <LogOut className="h-4 w-4" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

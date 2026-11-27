@@ -29,10 +29,18 @@ import {
   loadSession,
 } from '../lib/cognito'
 
+interface HouseholdMember {
+  user_id: string
+  email: string
+  name: string
+}
+
 interface ArcaContextValue {
   mode: 'demo' | 'live'
   authenticated: boolean
   userEmail: string
+  userName: string
+  householdMembers: HouseholdMember[]
   signInSuccess: (session: CognitoSession) => void
   enterDemo: () => void
   logout: () => void
@@ -88,6 +96,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [quickAddMode, setQuickAddMode] = useState<'expense' | 'transfer' | 'goal'>('expense')
 
   const [accounts, setAccounts] = useState<AccountItem[]>(INITIAL_ACCOUNTS)
+  const [userName, setUserName] = useState<string>('Demo User')
+  const [householdMembers, setHouseholdMembers] = useState<HouseholdMember[]>([])
   const [accountTxns, setAccountTxns] = useState<AccountTransaction[]>(INITIAL_ACCOUNT_TXNS)
   const [expenses, setExpenses] = useState<ExpenseItem[]>(INITIAL_EXPENSES)
   const [rules, setRules] = useState<CategoryRule[]>(INITIAL_RULES)
@@ -99,7 +109,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const syncFromApi = useCallback(async () => {
     try {
       const [me, accs, exps, rls, unified, gls, autos] = await Promise.all([
-        apiFetch<{ user_id: string }>('/api/v1/me'),
+        apiFetch<{ user_id: string; name?: string; email?: string; members?: HouseholdMember[] }>(
+          '/api/v1/me',
+        ),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/accounts'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/expenses'),
         apiFetch<Array<Record<string, unknown>>>('/api/v1/category-rules'),
@@ -112,6 +124,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       ])
 
       const myId = me.user_id
+      if (me.name) setUserName(me.name)
+      if (Array.isArray(me.members)) setHouseholdMembers(me.members)
 
       setAccounts(
         accs.map((a) => ({
@@ -464,6 +478,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         mode,
         authenticated,
         userEmail: session?.email || 'demo@arca.app',
+        userName: mode === 'live' ? userName : 'Demo User',
+        householdMembers,
         signInSuccess,
         enterDemo,
         logout,
