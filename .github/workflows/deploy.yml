@@ -77,6 +77,7 @@ jobs:
       - name: Build Frontend
         working-directory: frontend
         env:
+          VITE_AWS_REGION: ${{ vars.AWS_REGION || 'eu-north-1' }}
           VITE_COGNITO_USER_POOL_ID: ${{ steps.outputs.outputs.UserPoolId }}
           VITE_COGNITO_CLIENT_ID: ${{ steps.outputs.outputs.UserPoolClientId }}
         run: |

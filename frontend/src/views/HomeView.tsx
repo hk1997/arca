@@ -1,0 +1,226 @@
+import { useState } from 'react'
+import { ArrowUpRight, Bot, CheckCircle2, ChevronRight, PauseCircle, Sparkles } from 'lucide-react'
+import { SparklineChart } from '../components/SparklineChart'
+import { NET_WORTH_SERIES, convertCurrency, formatMoney } from '../data/mockData'
+import { useArca } from '../state/arcaStore'
+
+type RangeKey = keyof typeof NET_WORTH_SERIES
+
+export function HomeView() {
+  const {
+    currency,
+    scope,
+    netWorthInCurrency,
+    assetsInCurrency,
+    liabilitiesInCurrency,
+    expenses,
+    goals,
+    automations,
+    setActiveTab,
+  } = useArca()
+
+  const [range, setRange] = useState<RangeKey>('3M')
+  const series = NET_WORTH_SERIES[range]
+  const scaleFactor = scope === 'household' ? 1 : 0.82
+  const convertedSeries = series.valuesGbp.map((v) =>
+    convertCurrency(v * scaleFactor, 'GBP', currency),
+  )
+
+  const delta = convertedSeries[convertedSeries.length - 1] - convertedSeries[0]
+  const deltaPct = (delta / convertedSeries[0]) * 100
+
+  const novExpenses = expenses.filter((e) => e.month === '2026-11')
+  const totalSpend = convertCurrency(
+    novExpenses.reduce((sum, e) => sum + e.amountGbp, 0),
+    'GBP',
+    currency,
+  )
+  const jointSpend = convertCurrency(
+    novExpenses.filter((e) => e.isJoint).reduce((sum, e) => sum + e.amountGbp, 0),
+    'GBP',
+    currency,
+  )
+  const jointPct = totalSpend > 0 ? Math.round((jointSpend / totalSpend) * 100) : 0
+  const uncategorizedCount = expenses.filter((e) => e.uncategorized).length
+  const topGoal = goals[0]
+  const topGoalPct = Math.min(100, Math.round((topGoal.currentGbp / topGoal.targetGbp) * 100))
+
+  return (
+    <div className="space-y-5">
+      {/* Hero Net Worth Card */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <p className="text-xs font-medium uppercase tracking-wider text-[#687588]">
+              {scope === 'household' ? 'Household Net Worth' : 'Personal Net Worth'}
+            </p>
+            <h1 className="mt-1 text-3xl font-semibold tracking-tight tabular-nums sm:text-4xl">
+              {formatMoney(netWorthInCurrency, currency)}
+            </h1>
+            <p className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] tabular-nums">
+              <ArrowUpRight className="h-3.5 w-3.5" />
+              {formatMoney(delta, currency, { signed: true })} (+{deltaPct.toFixed(1)}%) · {range}
+            </p>
+          </div>
+
+          <div className="flex gap-1 rounded-lg bg-[#090b0e] p-1">
+            {(['1M', '3M', '1Y', 'ALL'] as RangeKey[]).map((key) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setRange(key)}
+                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  range === key
+                    ? 'bg-[#171d26] text-[#f3f5f7]'
+                    : 'text-[#687588] hover:text-[#98a4b5]'
+                }`}
+              >
+                {key}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="mt-4">
+          <SparklineChart
+            labels={series.labels}
+            series={[{ label: 'Net Worth', values: convertedSeries, color: '#22c58b', fill: true }]}
+            ariaLabel={`Net worth trend over ${range}`}
+          />
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[#1f2733] pt-3.5 text-xs">
+          <div>
+            <span className="text-[#687588]">Total Assets</span>
+            <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f3f5f7]">
+              {formatMoney(assetsInCurrency, currency)}
+            </p>
+          </div>
+          <div className="text-right">
+            <span className="text-[#687588]">Liabilities</span>
+            <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f06464]">
+              {formatMoney(liabilitiesInCurrency, currency)}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Actionable Triage Banner if uncategorized items exist */}
+      {uncategorizedCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setActiveTab('spend')}
+          className="flex w-full items-center justify-between rounded-xl border border-[#e5a54b]/35 bg-[#e5a54b]/10 px-4 py-3 text-left transition hover:bg-[#e5a54b]/15"
+        >
+          <div className="flex items-center gap-3">
+            <Sparkles className="h-4 w-4 shrink-0 text-[#e5a54b]" />
+            <div>
+              <p className="text-sm font-medium text-[#f3f5f7]">
+                {uncategorizedCount} imported transactions need categorization
+              </p>
+              <p className="text-xs text-[#98a4b5]">Tap to triage &amp; auto-save regex rules</p>
+            </div>
+          </div>
+          <ChevronRight className="h-4 w-4 text-[#e5a54b]" />
+        </button>
+      )}
+
+      {/* Monthly Spend + Primary Goal Row */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold">November Spend</h2>
+            <button
+              type="button"
+              onClick={() => setActiveTab('spend')}
+              className="text-xs font-medium text-[#22c58b] hover:underline"
+            >
+              Details
+            </button>
+          </div>
+          <p className="mt-2 text-2xl font-semibold tabular-nums">
+            {formatMoney(totalSpend, currency)}
+          </p>
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+            <div className="h-full rounded-full bg-[#22c58b]" style={{ width: `${jointPct}%` }} />
+          </div>
+          <div className="mt-2 flex justify-between text-xs text-[#98a4b5]">
+            <span>Joint · {jointPct}%</span>
+            <span>Personal · {100 - jointPct}%</span>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold">{topGoal.title}</h2>
+            <button
+              type="button"
+              onClick={() => setActiveTab('hub')}
+              className="text-xs font-medium text-[#22c58b] hover:underline"
+            >
+              All Goals
+            </button>
+          </div>
+          <div className="mt-2 flex items-baseline justify-between">
+            <p className="text-2xl font-semibold tabular-nums">
+              {formatMoney(convertCurrency(topGoal.currentGbp, 'GBP', currency), currency)}
+            </p>
+            <span className="text-xs text-[#98a4b5] tabular-nums">
+              of {formatMoney(convertCurrency(topGoal.targetGbp, 'GBP', currency), currency)}
+            </span>
+          </div>
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+            <div className="h-full rounded-full bg-[#e5a54b]" style={{ width: `${topGoalPct}%` }} />
+          </div>
+          <p className="mt-2 text-xs text-[#98a4b5]">
+            {topGoalPct}% funded · Linked to {topGoal.linkedLabel}
+          </p>
+        </section>
+      </div>
+
+      {/* Daily Automations Pulse */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Bot className="h-4 w-4 text-[#22c58b]" />
+            <h2 className="text-sm font-semibold">Daily Automations</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('hub')}
+            className="text-xs font-medium text-[#22c58b] hover:underline"
+          >
+            Manage
+          </button>
+        </div>
+
+        <ul className="mt-3 divide-y divide-[#1f2733]">
+          {automations.slice(0, 3).map((job) => (
+            <li key={job.id} className="flex items-center justify-between py-2.5 first:pt-0 last:pb-0">
+              <div>
+                <p className="text-sm font-medium text-[#f3f5f7]">{job.name}</p>
+                <p className="text-xs text-[#687588]">
+                  {job.schedule} · Last run {job.lastRun}
+                </p>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  job.enabled
+                    ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                    : 'bg-[#171d26] text-[#98a4b5]'
+                }`}
+              >
+                {job.enabled ? (
+                  <CheckCircle2 className="h-3 w-3" />
+                ) : (
+                  <PauseCircle className="h-3 w-3" />
+                )}
+                {job.enabled ? 'Active' : 'Paused'}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  )
+}

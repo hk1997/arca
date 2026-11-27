@@ -1,0 +1,144 @@
+const CLIENT_ID = import.meta.env.VITE_COGNITO_CLIENT_ID || ''
+const REGION = import.meta.env.VITE_AWS_REGION || 'eu-north-1'
+const ENDPOINT = `https://cognito-idp.${REGION}.amazonaws.com/`
+const STORAGE_KEY = 'arca.auth.session'
+
+export interface CognitoSession {
+  email: string
+  idToken: string
+  accessToken: string
+  refreshToken: string
+  expiresAt: number
+}
+
+export function isCognitoConfigured(): boolean {
+  return Boolean(CLIENT_ID)
+}
+
+async function cognitoRequest<T>(target: string, body: Record<string, unknown>): Promise<T> {
+  const res = await fetch(ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-amz-json-1.1',
+      'X-Amz-Target': `AWSCognitoIdentityProviderService.${target}`,
+    },
+    body: JSON.stringify(body),
+  })
+  const data = (await res.json()) as Record<string, unknown>
+  if (!res.ok) {
+    const msg =
+      typeof data.message === 'string'
+        ? data.message
+        : typeof data.__type === 'string'
+          ? data.__type
+          : 'Authentication request failed'
+    throw new Error(msg)
+  }
+  return data as T
+}
+
+export function loadSession(): CognitoSession | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CognitoSession
+    if (!parsed.idToken) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function saveSession(session: CognitoSession): void {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(session))
+}
+
+export function clearSession(): void {
+  localStorage.removeItem(STORAGE_KEY)
+}
+
+export async function signUp(email: string, password: string): Promise<void> {
+  await cognitoRequest('SignUp', {
+    ClientId: CLIENT_ID,
+    Username: email,
+    Password: password,
+    UserAttributes: [{ Name: 'email', Value: email }],
+  })
+}
+
+export async function confirmSignUp(email: string, code: string): Promise<void> {
+  await cognitoRequest('ConfirmSignUp', {
+    ClientId: CLIENT_ID,
+    Username: email,
+    ConfirmationCode: code.trim(),
+  })
+}
+
+export async function signIn(email: string, password: string): Promise<CognitoSession> {
+  const resp = await cognitoRequest<{
+    AuthenticationResult?: {
+      IdToken: string
+      AccessToken: string
+      RefreshToken: string
+      ExpiresIn: number
+    }
+  }>('InitiateAuth', {
+    AuthFlow: 'USER_PASSWORD_AUTH',
+    ClientId: CLIENT_ID,
+    AuthParameters: {
+      USERNAME: email,
+      PASSWORD: password,
+    },
+  })
+
+  const auth = resp.AuthenticationResult
+  if (!auth?.IdToken) {
+    throw new Error('Sign in did not return a valid session token')
+  }
+
+  const session: CognitoSession = {
+    email,
+    idToken: auth.IdToken,
+    accessToken: auth.AccessToken,
+    refreshToken: auth.RefreshToken,
+    expiresAt: Date.now() + auth.ExpiresIn * 1000 - 60_000,
+  }
+  saveSession(session)
+  return session
+}
+
+export async function getValidToken(): Promise<string | null> {
+  const session = loadSession()
+  if (!session) return null
+  if (Date.now() < session.expiresAt) return session.idToken
+  if (!session.refreshToken || !CLIENT_ID) return null
+
+  try {
+    const resp = await cognitoRequest<{
+      AuthenticationResult?: {
+        IdToken: string
+        AccessToken: string
+        ExpiresIn: number
+      }
+    }>('InitiateAuth', {
+      AuthFlow: 'REFRESH_TOKEN_AUTH',
+      ClientId: CLIENT_ID,
+      AuthParameters: {
+        REFRESH_TOKEN: session.refreshToken,
+      },
+    })
+    const auth = resp.AuthenticationResult
+    if (!auth?.IdToken) return null
+    const updated: CognitoSession = {
+      ...session,
+      idToken: auth.IdToken,
+      accessToken: auth.AccessToken,
+      expiresAt: Date.now() + auth.ExpiresIn * 1000 - 60_000,
+    }
+    saveSession(updated)
+    return updated.idToken
+  } catch {
+    clearSession()
+    return null
+  }
+}

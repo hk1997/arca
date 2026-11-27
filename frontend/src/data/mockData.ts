@@ -1,0 +1,352 @@
+export type CurrencyCode = 'GBP' | 'USD' | 'INR'
+export type ViewScope = 'household' | 'solo'
+export type TabId = 'home' | 'wealth' | 'spend' | 'invest' | 'hub'
+
+export const CURRENCY_SYMBOL: Record<CurrencyCode, string> = {
+  GBP: '£',
+  USD: '$',
+  INR: '₹',
+}
+
+// Base rates relative to 1 GBP
+export const FX_FROM_GBP: Record<CurrencyCode, number> = {
+  GBP: 1,
+  USD: 1.27,
+  INR: 107.4,
+}
+
+export function convertCurrency(
+  amount: number,
+  from: CurrencyCode,
+  to: CurrencyCode,
+): number {
+  if (from === to) return amount
+  const inGbp = amount / FX_FROM_GBP[from]
+  return inGbp * FX_FROM_GBP[to]
+}
+
+export function formatMoney(
+  amount: number,
+  currency: CurrencyCode,
+  options?: { compact?: boolean; signed?: boolean },
+): string {
+  const abs = Math.abs(amount)
+  const sign = amount < 0 ? '-' : options?.signed && amount > 0 ? '+' : ''
+  const locale = currency === 'INR' ? 'en-IN' : 'en-GB'
+  const formatted = new Intl.NumberFormat(locale, {
+    notation: options?.compact ? 'compact' : 'standard',
+    maximumFractionDigits: options?.compact ? 1 : abs >= 1000 ? 0 : 2,
+    minimumFractionDigits: !options?.compact && abs < 1000 && abs % 1 !== 0 ? 2 : 0,
+  }).format(abs)
+  return `${sign}${CURRENCY_SYMBOL[currency]}${formatted}`
+}
+
+export interface AccountItem {
+  id: string
+  name: string
+  institution: string
+  classification: 'asset' | 'liability'
+  accountClass: 'cash' | 'brokerage' | 'pension' | 'property' | 'credit_card' | 'loan'
+  balance: number
+  currency: CurrencyCode
+  owner: 'me' | 'partner'
+  updatedLabel: string
+}
+
+export interface AccountTransaction {
+  id: string
+  accountId: string
+  date: string
+  description: string
+  category: string
+  amount: number
+  type: 'income' | 'expense' | 'transfer_in' | 'transfer_out'
+}
+
+export interface ExpenseItem {
+  id: string
+  date: string
+  month: string
+  merchant: string
+  category: string
+  amountGbp: number
+  isJoint: boolean
+  owner: 'me' | 'partner'
+  uncategorized?: boolean
+}
+
+export interface CategoryRule {
+  id: string
+  pattern: string
+  category: string
+  matches: number
+}
+
+export interface PortfolioHolding {
+  id: string
+  portfolioId: string
+  ticker: string
+  name: string
+  market: 'US' | 'UK' | 'IN'
+  shares: number
+  avgCost: number
+  price: number
+  currency: CurrencyCode
+  dayChangePct: number
+  sector: string
+}
+
+export interface PortfolioSummary {
+  id: string
+  name: string
+  broker: string
+  owner: 'me' | 'partner'
+  realizedPnlGbp: number
+  dividendsYtdGbp: number
+}
+
+export interface FinancialGoal {
+  id: string
+  title: string
+  category: string
+  targetGbp: number
+  currentGbp: number
+  targetDate: string
+  linkedLabel: string
+  isShared: boolean
+  monthlyContributionGbp: number
+}
+
+export interface AutomationJob {
+  id: string
+  name: string
+  schedule: string
+  description: string
+  enabled: boolean
+  lastRun: string
+  status: 'healthy' | 'paused'
+}
+
+export const NET_WORTH_SERIES: Record<'1M' | '3M' | '1Y' | 'ALL', { labels: string[]; valuesGbp: number[] }> = {
+  '1M': {
+    labels: ['1 Nov', '8 Nov', '15 Nov', '22 Nov', '27 Nov'],
+    valuesGbp: [140200, 141050, 140880, 142100, 143420],
+  },
+  '3M': {
+    labels: ['Sep', 'Mid Sep', 'Oct', 'Mid Oct', 'Nov', 'Now'],
+    valuesGbp: [134500, 136100, 137800, 139400, 141050, 143420],
+  },
+  '1Y': {
+    labels: ['Dec', 'Feb', 'Apr', 'Jun', 'Aug', 'Oct', 'Now'],
+    valuesGbp: [112400, 117900, 121300, 126800, 132100, 138400, 143420],
+  },
+  ALL: {
+    labels: ['2023', '2024', '2025', '2026'],
+    valuesGbp: [68000, 94500, 119200, 143420],
+  },
+}
+
+export const INITIAL_ACCOUNTS: AccountItem[] = [
+  {
+    id: 'acc-1',
+    name: 'Monzo Joint',
+    institution: 'Monzo',
+    classification: 'asset',
+    accountClass: 'cash',
+    balance: 6420,
+    currency: 'GBP',
+    owner: 'me',
+    updatedLabel: '2h ago',
+  },
+  {
+    id: 'acc-2',
+    name: 'HSBC Savings',
+    institution: 'HSBC UK',
+    classification: 'asset',
+    accountClass: 'cash',
+    balance: 18500,
+    currency: 'GBP',
+    owner: 'me',
+    updatedLabel: 'Today',
+  },
+  {
+    id: 'acc-3',
+    name: 'SBI NRE/NRO',
+    institution: 'State Bank of India',
+    classification: 'asset',
+    accountClass: 'cash',
+    balance: 1480000,
+    currency: 'INR',
+    owner: 'me',
+    updatedLabel: 'Yesterday',
+  },
+  {
+    id: 'acc-4',
+    name: 'Trading 212 ISA',
+    institution: 'Trading 212',
+    classification: 'asset',
+    accountClass: 'brokerage',
+    balance: 44850,
+    currency: 'GBP',
+    owner: 'me',
+    updatedLabel: 'Live',
+  },
+  {
+    id: 'acc-5',
+    name: 'Schwab Equity Awards',
+    institution: 'Charles Schwab',
+    classification: 'asset',
+    accountClass: 'brokerage',
+    balance: 48200,
+    currency: 'USD',
+    owner: 'me',
+    updatedLabel: 'Live',
+  },
+  {
+    id: 'acc-6',
+    name: 'Workplace Pension',
+    institution: 'Aviva',
+    classification: 'asset',
+    accountClass: 'pension',
+    balance: 26300,
+    currency: 'GBP',
+    owner: 'partner',
+    updatedLabel: '5d ago',
+  },
+  {
+    id: 'acc-7',
+    name: 'Amex Preferred',
+    institution: 'American Express',
+    classification: 'liability',
+    accountClass: 'credit_card',
+    balance: 1480,
+    currency: 'GBP',
+    owner: 'me',
+    updatedLabel: 'Today',
+  },
+]
+
+export const INITIAL_ACCOUNT_TXNS: AccountTransaction[] = [
+  { id: 'at-1', accountId: 'acc-1', date: '2026-11-26', description: 'Waitrose Groceries', category: 'Groceries', amount: -84.2, type: 'expense' },
+  { id: 'at-2', accountId: 'acc-1', date: '2026-11-25', description: 'Monthly Joint Top-Up', category: 'Transfer', amount: 1500, type: 'transfer_in' },
+  { id: 'at-3', accountId: 'acc-2', date: '2026-11-25', description: 'Transfer to Monzo Joint', category: 'Transfer', amount: -1500, type: 'transfer_out' },
+  { id: 'at-4', accountId: 'acc-2', date: '2026-11-24', description: 'Monthly Salary', category: 'Salary', amount: 5250, type: 'income' },
+  { id: 'at-5', accountId: 'acc-7', date: '2026-11-26', description: 'TfL Underground', category: 'Transport', amount: -14.8, type: 'expense' },
+]
+
+export const INITIAL_EXPENSES: ExpenseItem[] = [
+  { id: 'exp-1', date: '2026-11-27', month: '2026-11', merchant: 'Sainsbury’s Local', category: 'Groceries', amountGbp: 52.4, isJoint: true, owner: 'me' },
+  { id: 'exp-2', date: '2026-11-26', month: '2026-11', merchant: 'Octopus Energy', category: 'Utilities', amountGbp: 148.0, isJoint: true, owner: 'me' },
+  { id: 'exp-3', date: '2026-11-25', month: '2026-11', merchant: 'Dishoom Shoreditch', category: 'Dining', amountGbp: 76.5, isJoint: true, owner: 'partner' },
+  { id: 'exp-4', date: '2026-11-24', month: '2026-11', merchant: 'TfL Travel Cap', category: 'Transport', amountGbp: 38.4, isJoint: false, owner: 'me' },
+  { id: 'exp-5', date: '2026-11-22', month: '2026-11', merchant: 'Flat Rent — Canary Wharf', category: 'Housing', amountGbp: 1850.0, isJoint: true, owner: 'me' },
+  { id: 'exp-6', date: '2026-11-21', month: '2026-11', merchant: 'Third Space Gym', category: 'Health', amountGbp: 115.0, isJoint: false, owner: 'me' },
+  { id: 'exp-7', date: '2026-11-27', month: '2026-11', merchant: 'AMZN MKTP UK*8F21', category: 'Uncategorized', amountGbp: 41.99, isJoint: false, owner: 'me', uncategorized: true },
+  { id: 'exp-8', date: '2026-11-26', month: '2026-11', merchant: 'PRET A MANGER 402', category: 'Uncategorized', amountGbp: 9.45, isJoint: false, owner: 'me', uncategorized: true },
+  { id: 'exp-9', date: '2026-10-28', month: '2026-10', merchant: 'Flat Rent — Canary Wharf', category: 'Housing', amountGbp: 1850.0, isJoint: true, owner: 'me' },
+  { id: 'exp-10', date: '2026-10-19', month: '2026-10', merchant: 'Waitrose & Partners', category: 'Groceries', amountGbp: 312.8, isJoint: true, owner: 'partner' },
+]
+
+export const INITIAL_RULES: CategoryRule[] = [
+  { id: 'r-1', pattern: 'SAINSBURY|WAITROSE|TESCO', category: 'Groceries', matches: 42 },
+  { id: 'r-2', pattern: 'TFL|UBER|TRAINLINE', category: 'Transport', matches: 31 },
+  { id: 'r-3', pattern: 'OCTOPUS|THAMES WATER', category: 'Utilities', matches: 14 },
+  { id: 'r-4', pattern: 'DISHOOM|NANDO|PRET', category: 'Dining', matches: 19 },
+]
+
+export const PORTFOLIOS: PortfolioSummary[] = [
+  { id: 'port-t212', name: 'Trading 212 ISA', broker: 'Trading 212', owner: 'me', realizedPnlGbp: 3240, dividendsYtdGbp: 685 },
+  { id: 'port-schwab', name: 'Schwab Equity', broker: 'Charles Schwab', owner: 'me', realizedPnlGbp: 5120, dividendsYtdGbp: 420 },
+  { id: 'port-india', name: 'India Core', broker: 'Zerodha', owner: 'partner', realizedPnlGbp: 1180, dividendsYtdGbp: 210 },
+]
+
+export const INITIAL_HOLDINGS: PortfolioHolding[] = [
+  { id: 'h-1', portfolioId: 'port-t212', ticker: 'VUAG.L', name: 'Vanguard S&P 500 Acc', market: 'UK', shares: 310, avgCost: 78.4, price: 91.2, currency: 'GBP', dayChangePct: 0.74, sector: 'ETF' },
+  { id: 'h-2', portfolioId: 'port-t212', ticker: 'MSFT', name: 'Microsoft Corp', market: 'US', shares: 24, avgCost: 372.0, price: 438.5, currency: 'USD', dayChangePct: 1.32, sector: 'Tech' },
+  { id: 'h-3', portfolioId: 'port-t212', ticker: 'AZN.L', name: 'AstraZeneca PLC', market: 'UK', shares: 65, avgCost: 108.5, price: 116.8, currency: 'GBP', dayChangePct: -0.41, sector: 'Healthcare' },
+  { id: 'h-4', portfolioId: 'port-schwab', ticker: 'NVDA', name: 'NVIDIA Corp', market: 'US', shares: 165, avgCost: 92.0, price: 142.6, currency: 'USD', dayChangePct: 2.18, sector: 'Semiconductors' },
+  { id: 'h-5', portfolioId: 'port-schwab', ticker: 'GOOGL', name: 'Alphabet Inc', market: 'US', shares: 135, avgCost: 148.0, price: 183.4, currency: 'USD', dayChangePct: 0.56, sector: 'Tech' },
+  { id: 'h-6', portfolioId: 'port-india', ticker: 'HDFCBANK.NS', name: 'HDFC Bank Ltd', market: 'IN', shares: 420, avgCost: 1540, price: 1745, currency: 'INR', dayChangePct: 0.92, sector: 'Financials' },
+]
+
+export const BENCHMARK_SERIES = {
+  labels: ['Jan', 'Mar', 'May', 'Jul', 'Sep', 'Nov'],
+  arca: [100, 105.2, 109.8, 114.6, 118.4, 124.2],
+  sp500: [100, 104.0, 107.1, 111.5, 114.2, 119.1],
+  ftse100: [100, 101.8, 103.5, 104.2, 106.0, 108.4],
+}
+
+export const INITIAL_GOALS: FinancialGoal[] = [
+  {
+    id: 'g-1',
+    title: 'London Flat Deposit',
+    category: 'Housing',
+    targetGbp: 85000,
+    currentGbp: 56400,
+    targetDate: '2028-06-01',
+    linkedLabel: 'Trading 212 ISA + HSBC Savings',
+    isShared: true,
+    monthlyContributionGbp: 1600,
+  },
+  {
+    id: 'g-2',
+    title: '6-Month Emergency Buffer',
+    category: 'Safety Net',
+    targetGbp: 20000,
+    currentGbp: 18500,
+    targetDate: '2027-02-01',
+    linkedLabel: 'HSBC Savings',
+    isShared: true,
+    monthlyContributionGbp: 500,
+  },
+  {
+    id: 'g-3',
+    title: 'Japan Autumn Trip',
+    category: 'Travel',
+    targetGbp: 6500,
+    currentGbp: 3900,
+    targetDate: '2027-10-01',
+    linkedLabel: 'Monzo Joint',
+    isShared: true,
+    monthlyContributionGbp: 300,
+  },
+]
+
+export const INITIAL_AUTOMATIONS: AutomationJob[] = [
+  {
+    id: 'auto-1',
+    name: 'Nightly Net Worth Snapshot',
+    schedule: 'Daily · 23:59 UTC',
+    description: 'Captures all accounts & live portfolio valuations into DynamoDB time-series.',
+    enabled: true,
+    lastRun: 'Last night · 23:59',
+    status: 'healthy',
+  },
+  {
+    id: 'auto-2',
+    name: 'Live FX & Market Quote Cache',
+    schedule: 'On-demand · 15m TTL',
+    description: 'Caches GBP/USD/INR FX and ticker quotes in DynamoDB TTL without Redis.',
+    enabled: true,
+    lastRun: '4 mins ago',
+    status: 'healthy',
+  },
+  {
+    id: 'auto-3',
+    name: 'Monthly Wealth & Spend Digest',
+    schedule: '1st of month · 09:00 UTC',
+    description: 'Sends household cashflow, category deltas, and portfolio recap via AWS SES.',
+    enabled: true,
+    lastRun: '1 Nov · 09:00',
+    status: 'healthy',
+  },
+  {
+    id: 'auto-4',
+    name: 'Auto-Categorize Imported CSVs',
+    schedule: 'On upload',
+    description: 'Applies your regex rules automatically whenever bank statements are imported.',
+    enabled: true,
+    lastRun: 'Yesterday',
+    status: 'healthy',
+  },
+]

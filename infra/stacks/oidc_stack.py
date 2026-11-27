@@ -23,7 +23,10 @@ class ArcaOidcStack(Stack):
             client_ids=["sts.amazonaws.com"],
         )
 
-        sub_claim = f"repo:{github_repo}:ref:refs/heads/main"
+        sub_claims = [
+            f"repo:{github_repo}:ref:refs/heads/main",
+            "repo:hk1997@24357957/arca@1474734007:ref:refs/heads/main",
+        ]
         deploy_role = iam.Role(
             self,
             "ArcaGitHubDeployRole",
@@ -33,7 +36,7 @@ class ArcaOidcStack(Stack):
                 conditions={
                     "StringEquals": {
                         "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-                        "token.actions.githubusercontent.com:sub": sub_claim,
+                        "token.actions.githubusercontent.com:sub": sub_claims,
                     }
                 },
                 assume_role_action="sts:AssumeRoleWithWebIdentity",
@@ -49,11 +52,12 @@ class ArcaOidcStack(Stack):
             )
         )
 
-        # Allow reading ArcaStack outputs, syncing S3 frontend assets, and invalidating CloudFront
+        # Allow reading stack outputs, CDK bootstrap version, S3 sync, and CloudFront invalidation
         deploy_role.add_to_policy(
             iam.PolicyStatement(
                 actions=[
                     "cloudformation:DescribeStacks",
+                    "ssm:GetParameter",
                     "s3:ListBucket",
                     "s3:PutObject",
                     "s3:DeleteObject",

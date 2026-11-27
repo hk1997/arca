@@ -1,0 +1,158 @@
+from fastapi.testclient import TestClient
+
+
+def test_household_invite_and_partner_join(client: TestClient) -> None:
+    user_a = {"x-dev-user-id": "user-a", "x-dev-user-email": "alice@arca.dev"}
+    user_b = {"x-dev-user-id": "user-b", "x-dev-user-email": "bob@arca.dev"}
+
+    me_a = client.get("/api/v1/me", headers=user_a).json()
+    invite = client.post("/api/v1/household/invite", headers=user_a).json()
+    assert len(invite["invite_code"]) == 8
+
+    joined = client.post(
+        "/api/v1/household/join",
+        json={"invite_code": invite["invite_code"]},
+        headers=user_b,
+    )
+    assert joined.status_code == 200
+    assert joined.json()["household_id"] == me_a["household_id"]
+    assert len(joined.json()["members"]) == 2
+
+
+def test_accounts_transfer_and_net_worth_snapshot(client: TestClient) -> None:
+    acc1 = client.post(
+        "/api/v1/accounts",
+        json={"name": "Monzo", "balance": 2000, "currency": "GBP", "account_class": "cash"},
+    ).json()
+    acc2 = client.post(
+        "/api/v1/accounts",
+        json={"name": "Savings", "balance": 5000, "currency": "GBP", "account_class": "cash"},
+    ).json()
+    card = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "Amex",
+            "balance": 500,
+            "currency": "GBP",
+            "classification": "liability",
+            "account_class": "credit_card",
+        },
+    ).json()
+    assert card["classification"] == "liability"
+
+    tx = client.post(
+        "/api/v1/accounts/transfer",
+        json={
+            "from_account_id": acc1["id"],
+            "to_account_id": acc2["id"],
+            "amount": 500,
+            "currency": "GBP",
+            "note": "Monthly save",
+        },
+    )
+    assert tx.status_code == 200
+    assert tx.json()["from_account"]["balance"] == 1500
+    assert tx.json()["to_account"]["balance"] == 5500
+
+    history = client.get("/api/v1/net-worth/history").json()
+    assert len(history) >= 1
+    assert history[-1]["net_worth_gbp"] == 6500.0
+
+
+def test_expenses_csv_upload_and_regex_rules(client: TestClient) -> None:
+    rule = client.post(
+        "/api/v1/category-rules",
+        json={"pattern": "WAITROSE|SAINSBURY", "category": "Groceries"},
+    )
+    assert rule.status_code == 200
+
+    csv_body = (
+        "Date,Description,Amount,Currency\n"
+        "2026-11-26,WAITROSE CANARY WHARF,-64.50,GBP\n"
+        "2026-11-27,AMZN MKTP UK,-29.99,GBP\n"
+    )
+    upload = client.post(
+        "/api/v1/expenses/upload",
+        files={"file": ("bank.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert upload.status_code == 200
+    assert upload.json() == {"imported": 2, "uncategorized": 1}
+
+    expenses = client.get("/api/v1/expenses", params={"month": "2026-11"}).json()
+    assert len(expenses) == 2
+    by_merchant = {e["merchant"]: e for e in expenses}
+    assert by_merchant["WAITROSE CANARY WHARF"]["category"] == "Groceries"
+    assert by_merchant["AMZN MKTP UK"]["uncategorized"] is True
+
+    # Categorize via triage and save a rule
+    amzn_id = by_merchant["AMZN MKTP UK"]["id"]
+    patched = client.patch(
+        f"/api/v1/expenses/{amzn_id}",
+        json={"category": "Shopping", "save_rule": True},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["uncategorized"] is False
+
+    rules = client.get("/api/v1/category-rules").json()
+    assert any(r["pattern"] == "AMZN" and r["category"] == "Shopping" for r in rules)
+
+
+def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
+    port = client.post(
+        "/api/v1/portfolios",
+        json={"name": "Trading 212 ISA", "broker": "Trading 212"},
+    ).json()
+
+    t212_csv = (
+        "Action,Time,Ticker,Name,No. of shares,Price / share,Currency (Price / share),ID,Result\n"
+        "Market buy,2026-10-01 10:00:00,VUAG.L,Vanguard S&P 500,10,8000,GBX,T1,0\n"
+        "Market buy,2026-11-01 10:00:00,MSFT_US_EQ,Microsoft,2,400,USD,T2,0\n"
+    )
+    first = client.post(
+        f"/api/v1/portfolios/{port['id']}/import/csv",
+        files={"file": ("t212.csv", t212_csv.encode("utf-8"), "text/csv")},
+    )
+    assert first.status_code == 200
+    assert first.json()["imported_transactions"] == 2
+    assert first.json()["holdings_count"] == 2
+
+    # Re-importing same CSV should deduplicate by ID
+    second = client.post(
+        f"/api/v1/portfolios/{port['id']}/import/csv",
+        files={"file": ("t212.csv", t212_csv.encode("utf-8"), "text/csv")},
+    )
+    assert second.status_code == 200
+    assert second.json()["imported_transactions"] == 0
+
+    unified = client.get("/api/v1/portfolios/unified", params={"currency": "GBP"}).json()
+    assert len(unified["holdings"]) == 2
+    vuag = next(h for h in unified["holdings"] if h["ticker"] == "VUAG.L")
+    # 8000 GBX -> 80 GBP normalized!
+    assert vuag["avg_cost"] == 80.0
+
+
+def test_goals_and_automations_end_to_end(client: TestClient) -> None:
+    goal = client.post(
+        "/api/v1/goals",
+        json={
+            "title": "House Deposit",
+            "target_amount": 50000,
+            "current_amount": 10000,
+            "currency": "GBP",
+            "target_date": "2028-06-01",
+        },
+    ).json()
+
+    contrib = client.post(
+        f"/api/v1/goals/{goal['id']}/contributions",
+        json={"amount": 1500, "currency": "GBP", "note": "Nov save"},
+    )
+    assert contrib.status_code == 200
+    assert contrib.json()["goal"]["current_gbp"] == 11500.0
+
+    autos = client.get("/api/v1/automations").json()
+    assert len(autos) == 3
+
+    run = client.post("/api/v1/automations/nightly_snapshot/run")
+    assert run.status_code == 200
+    assert "net_worth_gbp" in run.json()["result"]

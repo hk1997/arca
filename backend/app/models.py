@@ -1,0 +1,139 @@
+from datetime import UTC, datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+CurrencyCode = Literal["GBP", "USD", "INR", "EUR"]
+AccountClass = Literal[
+    "cash", "brokerage", "pension", "property", "gold", "credit_card", "loan", "other"
+]
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+# ── Auth & Household ──────────────────────────────────────────────────────────
+class UserProfile(BaseModel):
+    user_id: str
+    email: str
+    name: str
+    household_id: str
+    default_currency: CurrencyCode = "GBP"
+
+
+class UpdateProfileRequest(BaseModel):
+    name: str | None = None
+    default_currency: CurrencyCode | None = None
+
+
+class JoinHouseholdRequest(BaseModel):
+    invite_code: str = Field(min_length=4, max_length=32)
+
+
+# ── Accounts & Ledger ─────────────────────────────────────────────────────────
+class AccountCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    institution: str = Field(default="", max_length=120)
+    classification: Literal["asset", "liability"] = "asset"
+    account_class: AccountClass = "cash"
+    balance: float = 0.0
+    currency: CurrencyCode = "GBP"
+
+
+class AccountUpdate(BaseModel):
+    name: str | None = None
+    institution: str | None = None
+    balance: float | None = None
+    currency: CurrencyCode | None = None
+    account_class: AccountClass | None = None
+
+
+class AccountTransactionCreate(BaseModel):
+    amount: float
+    transaction_type: Literal["income", "expense", "transfer_in", "transfer_out"] = "expense"
+    category: str = "General"
+    description: str = ""
+    date: str | None = None
+
+
+class TransferCreate(BaseModel):
+    from_account_id: str
+    to_account_id: str
+    amount: float = Field(gt=0)
+    currency: CurrencyCode = "GBP"
+    note: str = ""
+    date: str | None = None
+
+
+# ── Expenses & Rules ──────────────────────────────────────────────────────────
+class ExpenseCreate(BaseModel):
+    merchant: str = Field(min_length=1, max_length=200)
+    category: str = Field(default="Uncategorized", max_length=100)
+    amount: float = Field(gt=0)
+    currency: CurrencyCode = "GBP"
+    date: str | None = None
+    is_joint: bool = False
+
+
+class ExpenseUpdate(BaseModel):
+    merchant: str | None = None
+    category: str | None = None
+    amount: float | None = None
+    is_joint: bool | None = None
+    uncategorized: bool | None = None
+    save_rule: bool = False
+
+
+class CategoryRuleCreate(BaseModel):
+    pattern: str = Field(min_length=1, max_length=200)
+    category: str = Field(min_length=1, max_length=100)
+
+
+# ── Portfolio & Holdings ──────────────────────────────────────────────────────
+class PortfolioCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    broker: str = Field(default="Manual", max_length=120)
+
+
+class HoldingUpsert(BaseModel):
+    ticker: str = Field(min_length=1, max_length=24)
+    name: str = ""
+    shares: float = Field(gt=0)
+    avg_cost: float = Field(ge=0)
+    currency: CurrencyCode = "USD"
+    market: Literal["US", "UK", "IN", "EU"] = "US"
+    sector: str = "Equity"
+
+
+# ── Goals & Automations ───────────────────────────────────────────────────────
+class GoalCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    category: str = "Savings"
+    target_amount: float = Field(gt=0)
+    current_amount: float = Field(default=0.0, ge=0)
+    currency: CurrencyCode = "GBP"
+    target_date: str
+    linked_label: str = "Manual"
+    is_shared: bool = True
+    monthly_contribution: float = Field(default=0.0, ge=0)
+
+
+class GoalUpdate(BaseModel):
+    title: str | None = None
+    target_amount: float | None = None
+    current_amount: float | None = None
+    target_date: str | None = None
+    linked_label: str | None = None
+    monthly_contribution: float | None = None
+
+
+class GoalContributionCreate(BaseModel):
+    amount: float = Field(gt=0)
+    currency: CurrencyCode = "GBP"
+    note: str = ""
+    date: str | None = None
+
+
+class AutomationToggle(BaseModel):
+    enabled: bool

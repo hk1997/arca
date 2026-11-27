@@ -1,0 +1,259 @@
+import uuid
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+
+from app.db import delete_item, get_item, put_item, query_prefix
+from app.deps import AuthContext, get_auth_context
+from app.models import HoldingUpsert, PortfolioCreate, utc_now_iso
+from app.services.csv_parser import compute_holdings_from_txns, parse_broker_csv
+from app.services.market import convert_amount, get_fx_rates, get_live_quote
+
+router = APIRouter(prefix="/api/v1", tags=["portfolio"])
+
+
+def _enrich_holdings(holdings: list[dict[str, Any]], target_currency: str) -> dict[str, Any]:
+    rates = get_fx_rates()
+    enriched: list[dict[str, Any]] = []
+    total_value = 0.0
+    total_cost = 0.0
+
+    for h in holdings:
+        ticker = str(h["ticker"]).upper()
+        shares = float(h["shares"])
+        avg_cost = float(h["avg_cost"])
+        quote = get_live_quote(ticker, fallback_price=avg_cost)
+        price = float(quote["price"] or avg_cost)
+        h_curr = str(h.get("currency") or quote["currency"])
+
+        val_target = convert_amount(shares * price, h_curr, target_currency, rates)
+        cost_target = convert_amount(shares * avg_cost, h_curr, target_currency, rates)
+        total_value += val_target
+        total_cost += cost_target
+
+        enriched.append(
+            {
+                "id": h.get("id", ticker),
+                "portfolio_id": h.get("portfolio_id", ""),
+                "ticker": ticker,
+                "name": h.get("name", ticker),
+                "market": h.get("market", "US"),
+                "sector": h.get("sector", "Equity"),
+                "shares": shares,
+                "avg_cost": avg_cost,
+                "price": price,
+                "currency": h_curr,
+                "day_change_pct": quote["day_change_pct"],
+                "value": round(val_target, 2),
+                "cost_basis": round(cost_target, 2),
+                "unrealized_pnl": round(val_target - cost_target, 2),
+                "unrealized_pnl_pct": round(((val_target - cost_target) / cost_target * 100), 2)
+                if cost_target > 0
+                else 0.0,
+            }
+        )
+
+    for item in enriched:
+        weight = (item["value"] / total_value * 100) if total_value > 0 else 0.0
+        item["weight_pct"] = round(weight, 2)
+
+    pnl = total_value - total_cost
+    return {
+        "currency": target_currency,
+        "total_value": round(total_value, 2),
+        "total_cost": round(total_cost, 2),
+        "total_pnl": round(pnl, 2),
+        "total_pnl_pct": round((pnl / total_cost * 100), 2) if total_cost > 0 else 0.0,
+        "holdings": sorted(enriched, key=lambda x: x["value"], reverse=True),
+    }
+
+
+@router.get("/portfolios")
+def list_portfolios(
+    scope: str = "household",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> list[dict[str, Any]]:
+    items = query_prefix(f"HH#{ctx.household_id}", "PORT#")
+    # Only return portfolio metadata items (not sub-holdings)
+    portfolios = [i for i in items if i["sk"].count("#") == 1]
+    if scope == "solo":
+        portfolios = [p for p in portfolios if p.get("owner_id") == ctx.user_id]
+    return portfolios
+
+
+@router.post("/portfolios")
+def create_portfolio(
+    payload: PortfolioCreate,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    port_id = f"port_{uuid.uuid4().hex[:8]}"
+    now = utc_now_iso()
+    return put_item(
+        {
+            "pk": f"HH#{ctx.household_id}",
+            "sk": f"PORT#{port_id}",
+            "id": port_id,
+            "owner_id": ctx.user_id,
+            "name": payload.name.strip(),
+            "broker": payload.broker.strip(),
+            "realized_pnl_gbp": 0.0,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+
+
+@router.delete("/portfolios/{portfolio_id}")
+def delete_portfolio(
+    portfolio_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, str]:
+    delete_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
+        delete_item(str(h["pk"]), str(h["sk"]))
+    return {"status": "deleted", "id": portfolio_id}
+
+
+@router.get("/portfolios/unified")
+def unified_portfolio(
+    currency: str = "GBP",
+    scope: str = "household",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    portfolios = list_portfolios(scope=scope, ctx=ctx)
+    all_holdings: list[dict[str, Any]] = []
+    realized_gbp = 0.0
+    for port in portfolios:
+        realized_gbp += float(port.get("realized_pnl_gbp", 0.0))
+        all_holdings.extend(query_prefix(f"PORT#{port['id']}", "HOLDING#"))
+
+    summary = _enrich_holdings(all_holdings, currency)
+    summary["realized_pnl"] = round(convert_amount(realized_gbp, "GBP", currency), 2)
+    summary["portfolios"] = portfolios
+    return summary
+
+
+@router.get("/portfolios/{portfolio_id}")
+def get_portfolio_detail(
+    portfolio_id: str,
+    currency: str = "GBP",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+    holdings = query_prefix(f"PORT#{portfolio_id}", "HOLDING#")
+    summary = _enrich_holdings(holdings, currency)
+    summary["id"] = portfolio_id
+    summary["name"] = port["name"]
+    summary["broker"] = port.get("broker", "Manual")
+    summary["realized_pnl"] = round(
+        convert_amount(float(port.get("realized_pnl_gbp", 0.0)), "GBP", currency), 2
+    )
+    return summary
+
+
+@router.post("/portfolios/{portfolio_id}/holdings")
+def upsert_holding(
+    portfolio_id: str,
+    payload: HoldingUpsert,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    ticker = payload.ticker.strip().upper()
+    return put_item(
+        {
+            "pk": f"PORT#{portfolio_id}",
+            "sk": f"HOLDING#{ticker}",
+            "id": f"{portfolio_id}_{ticker}",
+            "portfolio_id": portfolio_id,
+            "ticker": ticker,
+            "name": payload.name.strip() or ticker,
+            "shares": payload.shares,
+            "avg_cost": payload.avg_cost,
+            "currency": payload.currency,
+            "market": payload.market,
+            "sector": payload.sector,
+            "updated_at": utc_now_iso(),
+        }
+    )
+
+
+@router.delete("/portfolios/{portfolio_id}/holdings/{ticker}")
+def delete_holding(
+    portfolio_id: str,
+    ticker: str,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, str]:
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+    delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker.upper()}")
+    return {"status": "deleted", "ticker": ticker.upper()}
+
+
+@router.post("/portfolios/{portfolio_id}/import/csv")
+async def import_broker_csv(
+    portfolio_id: str,
+    file: UploadFile = File(...),
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    raw_bytes = await file.read()
+    parsed = parse_broker_csv(raw_bytes.decode("utf-8", errors="ignore"))
+
+    existing_txns = query_prefix(f"PORT#{portfolio_id}", "TX#")
+    seen_ext_ids = {t.get("external_id") for t in existing_txns if t.get("external_id")}
+
+    new_count = 0
+    for tx in parsed:
+        ext_id = tx.get("external_id")
+        if ext_id and ext_id in seen_ext_ids:
+            continue
+        tx_id = ext_id or f"tx_{uuid.uuid4().hex[:10]}"
+        item = {
+            "pk": f"PORT#{portfolio_id}",
+            "sk": f"TX#{tx['executed_at']}#{tx_id}",
+            "id": tx_id,
+            **tx,
+            "imported_at": utc_now_iso(),
+        }
+        put_item(item)
+        existing_txns.append(item)
+        if ext_id:
+            seen_ext_ids.add(ext_id)
+        new_count += 1
+
+    holdings, realized_pnl = compute_holdings_from_txns(existing_txns)
+
+    # Refresh materialized holdings
+    for old_h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
+        delete_item(str(old_h["pk"]), str(old_h["sk"]))
+
+    for h in holdings:
+        put_item(
+            {
+                "pk": f"PORT#{portfolio_id}",
+                "sk": f"HOLDING#{h['ticker']}",
+                "id": f"{portfolio_id}_{h['ticker']}",
+                "portfolio_id": portfolio_id,
+                **h,
+                "updated_at": utc_now_iso(),
+            }
+        )
+
+    port["realized_pnl_gbp"] = realized_pnl
+    port["updated_at"] = utc_now_iso()
+    put_item(port)
+
+    return {
+        "imported_transactions": new_count,
+        "holdings_count": len(holdings),
+        "realized_pnl_gbp": realized_pnl,
+    }

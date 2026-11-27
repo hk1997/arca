@@ -1,0 +1,128 @@
+import time
+from typing import Any
+
+import httpx
+
+from app.db import get_item, put_item
+
+# Safe fallback rates relative to 1 GBP when offline/rate-limited
+DEFAULT_FX_FROM_GBP: dict[str, float] = {
+    "GBP": 1.0,
+    "USD": 1.27,
+    "INR": 107.4,
+    "EUR": 1.19,
+}
+
+FX_TTL_SECONDS = 3600
+QUOTE_TTL_SECONDS = 900
+
+
+def get_fx_rates() -> dict[str, float]:
+    """Fetch GBP-based FX rates using DynamoDB TTL cache (no Redis required)."""
+    now = int(time.time())
+    cached = get_item("CACHE#FX", "GBP")
+    if cached and int(cached.get("ttl", 0)) > now and isinstance(cached.get("rates"), dict):
+        return {k: float(v) for k, v in cached["rates"].items()}
+
+    rates = dict(DEFAULT_FX_FROM_GBP)
+    try:
+        resp = httpx.get(
+            "https://api.frankfurter.app/latest",
+            params={"from": "GBP", "to": "USD,INR,EUR"},
+            timeout=4.0,
+        )
+        if resp.status_code == 200:
+            payload = resp.json().get("rates", {})
+            for code in ("USD", "INR", "EUR"):
+                if code in payload:
+                    rates[code] = float(payload[code])
+            put_item(
+                {
+                    "pk": "CACHE#FX",
+                    "sk": "GBP",
+                    "rates": rates,
+                    "ttl": now + FX_TTL_SECONDS,
+                }
+            )
+    except Exception:
+        pass
+
+    return rates
+
+
+def convert_amount(
+    amount: float,
+    from_currency: str,
+    to_currency: str,
+    rates: dict[str, float] | None = None,
+) -> float:
+    if from_currency == to_currency:
+        return float(amount)
+    fx = rates or get_fx_rates()
+    from_rate = fx.get(from_currency, 1.0)
+    to_rate = fx.get(to_currency, 1.0)
+    in_gbp = amount / from_rate
+    return round(in_gbp * to_rate, 4)
+
+
+def get_live_quote(ticker: str, fallback_price: float = 0.0) -> dict[str, Any]:
+    """
+    Lightweight Yahoo Finance chart JSON fetch (zero pandas/yfinance),
+    with automatic GBp/GBX -> GBP pence normalization and DynamoDB TTL cache.
+    """
+    sym = ticker.strip().upper()
+    now = int(time.time())
+    cached = get_item("CACHE#QUOTE", sym)
+    if cached and int(cached.get("ttl", 0)) > now:
+        return {
+            "ticker": sym,
+            "price": float(cached.get("price", fallback_price)),
+            "currency": str(cached.get("currency", "USD")),
+            "day_change_pct": float(cached.get("day_change_pct", 0.0)),
+        }
+
+    result = {
+        "ticker": sym,
+        "price": float(fallback_price),
+        "currency": "GBP" if sym.endswith(".L") else "INR" if sym.endswith(".NS") else "USD",
+        "day_change_pct": 0.0,
+    }
+
+    try:
+        resp = httpx.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+            params={"interval": "1d", "range": "5d"},
+            headers={"User-Agent": "ArcaFinance/1.0"},
+            timeout=4.0,
+        )
+        if resp.status_code == 200:
+            meta = resp.json()["chart"]["result"][0]["meta"]
+            raw_price = float(meta.get("regularMarketPrice") or fallback_price)
+            prev_close = float(meta.get("chartPreviousClose") or raw_price or 1.0)
+            raw_currency = str(meta.get("currency") or result["currency"])
+
+            # Normalize UK pence (GBp / GBX) to pounds (GBP)
+            if raw_currency in ("GBp", "GBX"):
+                raw_price = raw_price / 100.0
+                prev_close = prev_close / 100.0
+                raw_currency = "GBP"
+
+            day_pct = ((raw_price - prev_close) / prev_close * 100.0) if prev_close else 0.0
+            result = {
+                "ticker": sym,
+                "price": round(raw_price, 4),
+                "currency": raw_currency if raw_currency in ("GBP", "USD", "INR", "EUR") else "USD",
+                "day_change_pct": round(day_pct, 2),
+            }
+            put_item(
+                {
+                    "pk": "CACHE#QUOTE",
+                    "sk": sym,
+                    **result,
+                    "ttl": now + QUOTE_TTL_SECONDS,
+                }
+            )
+    except Exception:
+        pass
+
+    return result
