@@ -159,6 +159,8 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert "beta" in body["metrics"]
     assert "beta_nasdaq" in body["metrics"]
     assert "nasdaq_return_1y_pct" in body["metrics"]
+    assert "xirr_pct" in body["metrics"]
+    assert body["methodology"]["mode"] == "twr_cashflow_adjusted"
     assert "nasdaq" in body["series"]
     assert "net_total_pnl" in body["actual_return"]
     assert "all_time_pnl" in body["realized"]

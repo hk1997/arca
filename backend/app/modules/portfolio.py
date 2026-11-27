@@ -163,7 +163,9 @@ def unified_portfolio_analytics(
 
     enriched = _enrich_holdings(all_holdings, currency)
     rates = get_fx_rates()
-    analytics = compute_portfolio_analytics(enriched["holdings"], currency=currency, rates=rates)
+    analytics = compute_portfolio_analytics(
+        enriched["holdings"], txns=all_txns, currency=currency, rates=rates
+    )
 
     # Compute All-Time + YTD realized P&L, dividends, win rate, and complete closed trades log
     current_year = str(datetime.now(UTC).year)

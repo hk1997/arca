@@ -39,6 +39,7 @@ interface PortfolioAnalyticsResponse {
   has_data: boolean
   metrics: {
     return_1y_pct: number
+    xirr_pct?: number | null
     sp500_return_1y_pct: number
     nasdaq_return_1y_pct: number
     ftse100_return_1y_pct: number
@@ -59,6 +60,7 @@ interface PortfolioAnalyticsResponse {
     ftse100: number[]
   }
   methodology?: {
+    mode?: string
     start_date: string
     end_date: string
     trading_days: number
@@ -429,6 +431,7 @@ export function InvestView() {
     ? analytics.metrics
     : {
         return_1y_pct: 24.2,
+        xirr_pct: 18.6,
         sp500_return_1y_pct: 19.1,
         nasdaq_return_1y_pct: 22.8,
         ftse100_return_1y_pct: 8.4,
@@ -868,14 +871,14 @@ export function InvestView() {
             </div>
           ) : (
             <>
-              {/* Actual Net Profit Hero */}
+              {/* Actual Net Profit Hero + Per-Deposit XIRR */}
               <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="text-[11px] font-medium uppercase tracking-wider text-[#687588]">
-                      Your Actual Net Profit (All-Time)
+                      Actual Net Profit · Money-Weighted
                     </p>
-                    <div className="mt-1 flex items-baseline gap-2">
+                    <div className="mt-1 flex flex-wrap items-baseline gap-2">
                       <p
                         className={`text-2xl font-semibold tabular-nums ${
                           actualNetPnl >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
@@ -887,6 +890,12 @@ export function InvestView() {
                         label={`${actualNetPct >= 0 ? '+' : ''}${actualNetPct.toFixed(1)}% on cost`}
                         tone={actualNetPnl >= 0 ? 'good' : 'bad'}
                       />
+                      {metrics.xirr_pct !== null && metrics.xirr_pct !== undefined && (
+                        <StatusPill
+                          label={`XIRR ${metrics.xirr_pct >= 0 ? '+' : ''}${metrics.xirr_pct.toFixed(1)}% p.a.`}
+                          tone={metrics.xirr_pct >= 10 ? 'good' : metrics.xirr_pct >= 0 ? 'warn' : 'bad'}
+                        />
+                      )}
                     </div>
                   </div>
                   <div className="grid grid-cols-3 gap-3 text-xs tabular-nums">
@@ -920,15 +929,15 @@ export function InvestView() {
                 </div>
               </section>
 
-              {/* 1Y Benchmark Comparison Chart */}
+              {/* Time-Weighted Performance Comparison Chart */}
               <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-semibold">
-                      1-Year Holdings Backtest vs Indices
+                      Time-Weighted Return (TWR) vs Indices
                     </h2>
                     <p className="text-[11px] text-[#687588]">
-                      Hover or tap the chart to inspect values · Base = 100
+                      Cash-flow adjusted from your actual trade dates · Hover or tap to inspect
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2.5 text-[11px] font-medium tabular-nums">
@@ -1079,21 +1088,46 @@ export function InvestView() {
 
                 <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
                   <div className="flex items-center justify-between gap-1">
-                    <p className="text-[11px] text-[#687588]">1Y Backtest</p>
+                    <p className="text-[11px] text-[#687588]">XIRR (Per-Deposit)</p>
                     <StatusPill
-                      label={metrics.return_1y_pct >= 0 ? 'Positive' : 'Drawdown'}
-                      tone={metrics.return_1y_pct >= 0 ? 'good' : 'bad'}
+                      label={
+                        metrics.xirr_pct === null || metrics.xirr_pct === undefined
+                          ? '<90d'
+                          : metrics.xirr_pct >= 12
+                            ? 'Strong'
+                            : metrics.xirr_pct >= 0
+                              ? 'Positive'
+                              : 'Negative'
+                      }
+                      tone={
+                        metrics.xirr_pct === null || metrics.xirr_pct === undefined
+                          ? 'neutral'
+                          : metrics.xirr_pct >= 12
+                            ? 'good'
+                            : metrics.xirr_pct >= 0
+                              ? 'warn'
+                              : 'bad'
+                      }
                     />
                   </div>
                   <p
                     className={`mt-1.5 text-xl font-semibold tabular-nums ${
-                      metrics.return_1y_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                      metrics.xirr_pct === null || metrics.xirr_pct === undefined
+                        ? 'text-[#98a4b5]'
+                        : metrics.xirr_pct >= 0
+                          ? 'text-[#22c58b]'
+                          : 'text-[#f06464]'
                     }`}
                   >
-                    {metrics.return_1y_pct >= 0 ? '+' : ''}
-                    {metrics.return_1y_pct.toFixed(1)}%
+                    {metrics.xirr_pct === null || metrics.xirr_pct === undefined
+                      ? 'N/A'
+                      : `${metrics.xirr_pct >= 0 ? '+' : ''}${metrics.xirr_pct.toFixed(1)}%`}
                   </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Current shares held 1Y</p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">
+                    {metrics.xirr_pct === null || metrics.xirr_pct === undefined
+                      ? 'Needs ≥90d trade history'
+                      : 'Annualized money-weighted'}
+                  </p>
                 </div>
 
                 <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
@@ -1109,12 +1143,13 @@ export function InvestView() {
               </div>
 
               <p className="px-1 text-[11px] leading-relaxed text-[#687588]">
-                1Y risk metrics simulate holding today&apos;s exact share quantities over{' '}
+                Time-Weighted Return (TWR) &amp; risk metrics reconstruct your actual daily
+                positions backwards from today&apos;s verified holdings across{' '}
                 {analytics?.methodology?.start_date
                   ? `${analytics.methodology.start_date} → ${analytics.methodology.end_date} (${analytics.methodology.trading_days} trading days)`
-                  : 'the trailing 252 trading days'}{' '}
-                using split &amp; dividend-adjusted Yahoo closes (Rf = 4.5%). Your actual total
-                profit above reflects real cost basis and closed sells.
+                  : 'your active trading window'}
+                , so each buy counts from its purchase date and closed trades count while held
+                (Rf = 4.5%). XIRR weights every deposit/withdrawal by exact days invested.
               </p>
             </>
           )}
