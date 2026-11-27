@@ -92,6 +92,7 @@ interface ArcaContextValue {
   deleteAccount: (accountId: string) => Promise<void>
   loadAccountTransactions: (accountId: string) => Promise<AccountTransaction[]>
   createPortfolio: (input: { name: string; broker: string }) => Promise<void>
+  deletePortfolio: (portfolioId: string) => Promise<void>
   createGoal: (input: {
     title: string
     category: string
@@ -633,6 +634,22 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const deletePortfolio: ArcaContextValue['deletePortfolio'] = async (portfolioId) => {
+    setPortfolios((prev) => prev.filter((p) => p.id !== portfolioId))
+    setHoldings((prev) => prev.filter((h) => h.portfolioId !== portfolioId))
+    if (mode === 'live') {
+      await trackAction(
+        'Deleting portfolio...',
+        async () => {
+          await apiFetch(`/api/v1/portfolios/${portfolioId}`, { method: 'DELETE' })
+        },
+        'Portfolio deleted',
+      )
+    } else {
+      showToast('info', 'Portfolio deleted')
+    }
+  }
+
   const createGoal: ArcaContextValue['createGoal'] = async (input) => {
     const tempId = `goal-${Date.now()}`
     const targetGbp = convertCurrency(input.targetAmount, currency, 'GBP')
@@ -866,6 +883,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         deleteAccount,
         loadAccountTransactions,
         createPortfolio,
+        deletePortfolio,
         createGoal,
         addTransfer,
         addGoalContribution,

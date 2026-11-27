@@ -1,7 +1,22 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { ArrowDownRight, ArrowUpRight, Loader2, Plus, Upload, X } from 'lucide-react'
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
 import { SparklineChart } from '../components/SparklineChart'
-import { BENCHMARK_SERIES, convertCurrency, formatMoney } from '../data/mockData'
+import {
+  BENCHMARK_SERIES,
+  type CurrencyCode,
+  convertCurrency,
+  formatMoney,
+} from '../data/mockData'
 import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
 
@@ -46,14 +61,24 @@ interface PortfolioAnalyticsResponse {
 }
 
 export function InvestView() {
-  const { mode, portfolios, holdings, currency, scope, uploadBrokerCsv, createPortfolio } =
-    useArca()
+  const {
+    mode,
+    portfolios,
+    holdings,
+    currency,
+    scope,
+    uploadBrokerCsv,
+    createPortfolio,
+    deletePortfolio,
+  } = useArca()
   const [selectedPort, setSelectedPort] = useState<string>('all')
   const [subTab, setSubTab] = useState<'holdings' | 'analytics' | 'realized'>('holdings')
   const [importStatus, setImportStatus] = useState<string | null>(null)
   const [importingCsv, setImportingCsv] = useState(false)
   const [addPortOpen, setAddPortOpen] = useState(false)
   const [savingPort, setSavingPort] = useState(false)
+  const [deletingPort, setDeletingPort] = useState(false)
+  const [expandedTicker, setExpandedTicker] = useState<string | null>(null)
   const [portError, setPortError] = useState<string | null>(null)
   const [portName, setPortName] = useState('')
   const [portBroker, setPortBroker] = useState('')
@@ -122,6 +147,32 @@ export function InvestView() {
     [visiblePortfolios],
   )
 
+  const portfolioNameById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of visiblePortfolios) map.set(p.id, p.name)
+    return map
+  }, [visiblePortfolios])
+
+  const selectedPortfolioObj = useMemo(
+    () => (selectedPort === 'all' ? null : visiblePortfolios.find((p) => p.id === selectedPort) ?? null),
+    [visiblePortfolios, selectedPort],
+  )
+
+  const handleDeleteSelectedPortfolio = async () => {
+    if (!selectedPortfolioObj || deletingPort) return
+    const ok = window.confirm(
+      `Delete "${selectedPortfolioObj.name}" and its holdings? This cannot be undone.`,
+    )
+    if (!ok) return
+    setDeletingPort(true)
+    try {
+      await deletePortfolio(selectedPortfolioObj.id)
+      setSelectedPort('all')
+    } finally {
+      setDeletingPort(false)
+    }
+  }
+
   const activeHoldings = useMemo(
     () =>
       holdings.filter((h) => {
@@ -131,17 +182,111 @@ export function InvestView() {
     [holdings, visiblePortIds, selectedPort],
   )
 
+  const displayHoldings = useMemo(() => {
+    interface LotBreakdown {
+      portfolioId: string
+      portfolioName: string
+      shares: number
+      value: number
+      cost: number
+    }
+    interface ConsolidatedRow {
+      key: string
+      ticker: string
+      name: string
+      market: string
+      shares: number
+      price: number
+      priceCurrency: CurrencyCode
+      value: number
+      cost: number
+      lots: LotBreakdown[]
+    }
+
+    if (selectedPort !== 'all') {
+      return activeHoldings
+        .map((h): ConsolidatedRow => {
+          const val = convertCurrency(h.shares * h.price, h.currency, currency)
+          const cost = convertCurrency(h.shares * h.avgCost, h.currency, currency)
+          return {
+            key: h.id,
+            ticker: h.ticker,
+            name: h.name,
+            market: h.market,
+            shares: h.shares,
+            price: h.price,
+            priceCurrency: h.currency,
+            value: val,
+            cost,
+            lots: [
+              {
+                portfolioId: h.portfolioId,
+                portfolioName: portfolioNameById.get(h.portfolioId) ?? 'Portfolio',
+                shares: h.shares,
+                value: val,
+                cost,
+              },
+            ],
+          }
+        })
+        .sort((a, b) => b.value - a.value)
+    }
+
+    const merged = new Map<string, ConsolidatedRow>()
+    for (const h of activeHoldings) {
+      const tk = h.ticker.toUpperCase()
+      const val = convertCurrency(h.shares * h.price, h.currency, currency)
+      const cost = convertCurrency(h.shares * h.avgCost, h.currency, currency)
+      const lot: LotBreakdown = {
+        portfolioId: h.portfolioId,
+        portfolioName: portfolioNameById.get(h.portfolioId) ?? 'Portfolio',
+        shares: h.shares,
+        value: val,
+        cost,
+      }
+      const existing = merged.get(tk)
+      if (existing) {
+        existing.shares += h.shares
+        existing.value += val
+        existing.cost += cost
+        existing.lots.push(lot)
+      } else {
+        merged.set(tk, {
+          key: `unified-${tk}`,
+          ticker: tk,
+          name: h.name,
+          market: h.market,
+          shares: h.shares,
+          price: h.price,
+          priceCurrency: h.currency,
+          value: val,
+          cost,
+          lots: [lot],
+        })
+      }
+    }
+
+    const rows = Array.from(merged.values())
+    for (const r of rows) r.lots.sort((a, b) => b.value - a.value)
+    return rows.sort((a, b) => b.value - a.value)
+  }, [activeHoldings, selectedPort, currency, portfolioNameById])
+
+  const activePortfolioCount = useMemo(
+    () => new Set(activeHoldings.map((h) => h.portfolioId)).size,
+    [activeHoldings],
+  )
+
   const totals = useMemo(() => {
     let value = 0
     let cost = 0
-    for (const h of activeHoldings) {
-      value += convertCurrency(h.shares * h.price, h.currency, currency)
-      cost += convertCurrency(h.shares * h.avgCost, h.currency, currency)
+    for (const h of displayHoldings) {
+      value += h.value
+      cost += h.cost
     }
     const pnl = value - cost
     const pnlPct = cost > 0 ? (pnl / cost) * 100 : 0
     return { value, cost, pnl, pnlPct }
-  }, [activeHoldings, currency])
+  }, [displayHoldings])
 
   const fallbackRealized = visiblePortfolios
     .filter((p) => selectedPort === 'all' || p.id === selectedPort)
@@ -268,10 +413,34 @@ export function InvestView() {
 
       {/* Valuation Hero */}
       <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
-        <p className="text-xs text-[#687588]">Current Market Value</p>
-        <p className="mt-1 text-3xl font-semibold tabular-nums">
-          {formatMoney(totals.value, currency)}
-        </p>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <p className="text-xs text-[#687588]">
+              {selectedPort === 'all'
+                ? `Unified Market Value · ${activePortfolioCount} portfolios · ${displayHoldings.length} stocks`
+                : `${selectedPortfolioObj?.name ?? 'Portfolio'} · ${selectedPortfolioObj?.broker ?? ''}`}
+            </p>
+            <p className="mt-1 text-3xl font-semibold tabular-nums">
+              {formatMoney(totals.value, currency)}
+            </p>
+          </div>
+          {selectedPortfolioObj && (
+            <button
+              type="button"
+              disabled={deletingPort}
+              onClick={() => void handleDeleteSelectedPortfolio()}
+              aria-label={`Delete ${selectedPortfolioObj.name}`}
+              title="Delete portfolio"
+              className="rounded-lg border border-[#1f2733] p-2 text-[#687588] transition hover:border-[#f06464]/50 hover:text-[#f06464] disabled:opacity-50"
+            >
+              {deletingPort ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+        </div>
         <div className="mt-2 flex flex-wrap items-center gap-4 text-xs tabular-nums">
           <span
             className={`inline-flex items-center gap-1 font-medium ${
@@ -315,47 +484,106 @@ export function InvestView() {
 
       {subTab === 'holdings' && (
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
-          {activeHoldings.length === 0 ? (
+          {displayHoldings.length === 0 ? (
             <p className="p-8 text-center text-xs text-[#687588]">
               No holdings yet. Click &ldquo;Broker CSV&rdquo; above to import Trading 212 or Schwab
               trades.
             </p>
           ) : (
             <ul className="divide-y divide-[#1f2733]">
-              {activeHoldings.map((h) => {
-                const val = convertCurrency(h.shares * h.price, h.currency, currency)
-                const cost = convertCurrency(h.shares * h.avgCost, h.currency, currency)
-                const gainPct = cost > 0 ? ((val - cost) / cost) * 100 : 0
-                const weight = totals.value > 0 ? (val / totals.value) * 100 : 0
+              {displayHoldings.map((h) => {
+                const gainPct = h.cost > 0 ? ((h.value - h.cost) / h.cost) * 100 : 0
+                const weight = totals.value > 0 ? (h.value / totals.value) * 100 : 0
+                const isMulti = h.lots.length > 1
+                const isExpanded = isMulti && expandedTicker === h.ticker
                 return (
-                  <li key={h.id} className="flex items-center justify-between px-4 py-3.5">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-[#f3f5f7]">{h.ticker}</span>
-                        <span className="rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] font-medium text-[#98a4b5]">
-                          {h.market}
-                        </span>
-                        <span className="text-[11px] tabular-nums text-[#687588]">
-                          {weight.toFixed(1)}%
-                        </span>
+                  <li key={h.key} className="px-4 py-3.5">
+                    <div
+                      role={isMulti ? 'button' : undefined}
+                      tabIndex={isMulti ? 0 : undefined}
+                      onClick={() =>
+                        isMulti && setExpandedTicker((prev) => (prev === h.ticker ? null : h.ticker))
+                      }
+                      onKeyDown={(e) => {
+                        if (isMulti && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault()
+                          setExpandedTicker((prev) => (prev === h.ticker ? null : h.ticker))
+                        }
+                      }}
+                      className={`flex items-center justify-between ${isMulti ? 'cursor-pointer' : ''}`}
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-semibold text-[#f3f5f7]">{h.ticker}</span>
+                          <span className="rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] font-medium text-[#98a4b5]">
+                            {h.market}
+                          </span>
+                          {isMulti && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-[#22c58b]/12 px-1.5 py-0.5 text-[10px] font-medium text-[#22c58b]">
+                              {h.lots.length} portfolios
+                              {isExpanded ? (
+                                <ChevronUp className="h-2.5 w-2.5" />
+                              ) : (
+                                <ChevronDown className="h-2.5 w-2.5" />
+                              )}
+                            </span>
+                          )}
+                          <span className="text-[11px] tabular-nums text-[#687588]">
+                            {weight.toFixed(1)}%
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#687588]">
+                          {h.name} · {Number(h.shares.toFixed(4))} sh @{' '}
+                          {formatMoney(h.price, h.priceCurrency)}
+                        </p>
                       </div>
-                      <p className="mt-0.5 text-xs text-[#687588]">
-                        {h.name} · {h.shares} sh @ {formatMoney(h.price, h.currency)}
-                      </p>
+                      <div className="text-right tabular-nums">
+                        <p className="text-sm font-semibold text-[#f3f5f7]">
+                          {formatMoney(h.value, currency)}
+                        </p>
+                        <p
+                          className={`text-xs font-medium ${
+                            gainPct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                          }`}
+                        >
+                          {gainPct >= 0 ? '+' : ''}
+                          {gainPct.toFixed(1)}%
+                        </p>
+                      </div>
                     </div>
-                    <div className="text-right tabular-nums">
-                      <p className="text-sm font-semibold text-[#f3f5f7]">
-                        {formatMoney(val, currency)}
-                      </p>
-                      <p
-                        className={`text-xs font-medium ${
-                          gainPct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
-                        }`}
-                      >
-                        {gainPct >= 0 ? '+' : ''}
-                        {gainPct.toFixed(1)}%
-                      </p>
-                    </div>
+
+                    {isExpanded && (
+                      <div className="mt-2.5 space-y-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs">
+                        {h.lots.map((lot) => {
+                          const lotGainPct =
+                            lot.cost > 0 ? ((lot.value - lot.cost) / lot.cost) * 100 : 0
+                          return (
+                            <div
+                              key={`${h.ticker}-${lot.portfolioId}`}
+                              className="flex items-center justify-between gap-2 tabular-nums"
+                            >
+                              <span className="truncate text-[#98a4b5]">
+                                {lot.portfolioName}{' '}
+                                <span className="text-[#687588]">
+                                  ({Number(lot.shares.toFixed(4))} sh)
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-medium text-[#f3f5f7]">
+                                {formatMoney(lot.value, currency)}{' '}
+                                <span
+                                  className={
+                                    lotGainPct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                                  }
+                                >
+                                  ({lotGainPct >= 0 ? '+' : ''}
+                                  {lotGainPct.toFixed(1)}%)
+                                </span>
+                              </span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
                   </li>
                 )
               })}
