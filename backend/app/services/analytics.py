@@ -397,6 +397,7 @@ def compute_portfolio_analytics(
 
     # 7. Compute Money-Weighted Annualized Return (XIRR) from all historical cash flows
     cfs: list[tuple[date, float]] = []
+    tickers_with_buys: set[str] = set()
     for tx in tx_list:
         d_str = str(tx.get("executed_at") or "")[:10]
         if len(d_str) != 10:
@@ -406,6 +407,7 @@ def compute_portfolio_analytics(
         except ValueError:
             continue
         act = str(tx.get("action") or "").lower()
+        tk = str(tx.get("ticker") or "").upper()
         tot = float(tx.get("total") or 0.0)
         if tot > 0:
             amt_conv = convert_amount(tot, "GBP", currency, fx)
@@ -422,6 +424,21 @@ def compute_portfolio_analytics(
             cfs.append((d_obj, abs(amt_conv)))
         elif "buy" in act or "vest" in act:
             cfs.append((d_obj, -abs(amt_conv)))
+            if tk:
+                tickers_with_buys.add(tk)
+
+    # For holdings migrated without historical buy TX# rows (e.g. legacy RSU lots),
+    # seed their cost basis at the start of the window so XIRR never counts them as free inflows.
+    try:
+        start_date_obj = date.fromisoformat(twr_dates[0])
+    except ValueError:
+        start_date_obj = date.today()
+    for h in holdings:
+        tk = str(h["ticker"]).upper()
+        if tk not in tickers_with_buys:
+            cost_val = float(h.get("cost_basis") or 0.0)
+            if cost_val > 0:
+                cfs.append((start_date_obj, -cost_val))
 
     xirr_val: float | None = None
     if cfs:
