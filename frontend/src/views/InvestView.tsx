@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from 'react'
-import { ArrowDownRight, ArrowUpRight, Plus, Upload, X } from 'lucide-react'
+import { ArrowDownRight, ArrowUpRight, Loader2, Plus, Upload, X } from 'lucide-react'
 import { SparklineChart } from '../components/SparklineChart'
 import { BENCHMARK_SERIES, convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
@@ -9,6 +9,7 @@ export function InvestView() {
   const [selectedPort, setSelectedPort] = useState<string>('all')
   const [subTab, setSubTab] = useState<'holdings' | 'benchmarks' | 'realized'>('holdings')
   const [importStatus, setImportStatus] = useState<string | null>(null)
+  const [importingCsv, setImportingCsv] = useState(false)
   const [addPortOpen, setAddPortOpen] = useState(false)
   const [savingPort, setSavingPort] = useState(false)
   const [portError, setPortError] = useState<string | null>(null)
@@ -33,12 +34,15 @@ export function InvestView() {
   }
 
   const handleBrokerCsv = async (file: File | undefined) => {
-    if (!file) return
+    if (!file || importingCsv) return
+    setImportingCsv(true)
     try {
       const msg = await uploadBrokerCsv(selectedPort, file)
       setImportStatus(msg)
     } catch (err: unknown) {
       setImportStatus(err instanceof Error ? err.message : 'Broker CSV upload failed')
+    } finally {
+      setImportingCsv(false)
     }
   }
 
@@ -98,13 +102,21 @@ export function InvestView() {
             Portfolio
           </button>
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#11151b] px-3 py-1.5 text-xs font-medium text-[#f3f5f7] hover:border-[#2d3848]">
-            <Upload className="h-3.5 w-3.5 text-[#22c58b]" />
-            Broker CSV
+            {importingCsv ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#22c58b]" />
+            ) : (
+              <Upload className="h-3.5 w-3.5 text-[#22c58b]" />
+            )}
+            {importingCsv ? 'Merging...' : 'Broker CSV'}
             <input
               type="file"
               accept=".csv,text/csv"
+              disabled={importingCsv}
               className="sr-only"
-              onChange={(e) => void handleBrokerCsv(e.target.files?.[0])}
+              onChange={(e) => {
+                void handleBrokerCsv(e.target.files?.[0])
+                e.target.value = ''
+              }}
             />
           </label>
         </div>

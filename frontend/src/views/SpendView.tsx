@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { ChevronLeft, ChevronRight, Search, Sparkles, Upload } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Loader2, Search, Sparkles, Upload } from 'lucide-react'
 import { OwnerChip } from '../components/OwnerChip'
 import { convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
@@ -28,14 +28,18 @@ export function SpendView() {
   const [filter, setFilter] = useState<'all' | 'joint' | 'personal'>('all')
   const [query, setQuery] = useState('')
   const [csvStatus, setCsvStatus] = useState<string | null>(null)
+  const [uploadingCsv, setUploadingCsv] = useState(false)
 
   const handleCsvChange = async (file: File | undefined) => {
-    if (!file) return
+    if (!file || uploadingCsv) return
+    setUploadingCsv(true)
     try {
       const msg = await uploadExpensesCsv(file)
       setCsvStatus(msg)
     } catch (err: unknown) {
       setCsvStatus(err instanceof Error ? err.message : 'Upload failed')
+    } finally {
+      setUploadingCsv(false)
     }
   }
 
@@ -75,13 +79,21 @@ export function SpendView() {
           <p className="text-xs text-[#687588]">Household &amp; personal cashflow with regex rules</p>
         </div>
         <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#11151b] px-3 py-1.5 text-xs font-medium text-[#f3f5f7] hover:border-[#2d3848]">
-          <Upload className="h-3.5 w-3.5 text-[#22c58b]" />
-          Import CSV
+          {uploadingCsv ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#22c58b]" />
+          ) : (
+            <Upload className="h-3.5 w-3.5 text-[#22c58b]" />
+          )}
+          {uploadingCsv ? 'Importing...' : 'Import CSV'}
           <input
             type="file"
             accept=".csv,text/csv"
+            disabled={uploadingCsv}
             className="sr-only"
-            onChange={(e) => void handleCsvChange(e.target.files?.[0])}
+            onChange={(e) => {
+              void handleCsvChange(e.target.files?.[0])
+              e.target.value = ''
+            }}
           />
         </label>
       </div>

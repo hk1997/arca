@@ -36,12 +36,22 @@ interface HouseholdMember {
   name: string
 }
 
+export interface ToastMessage {
+  id: number
+  type: 'success' | 'error' | 'info'
+  message: string
+}
+
 interface ArcaContextValue {
   mode: 'demo' | 'live'
   authenticated: boolean
   userEmail: string
   userName: string
   householdMembers: HouseholdMember[]
+  isBusy: boolean
+  busyLabel: string | null
+  toast: ToastMessage | null
+  dismissToast: () => void
   signInSuccess: (session: CognitoSession) => void
   enterDemo: () => void
   logout: () => void
@@ -119,7 +129,42 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [accounts, setAccounts] = useState<AccountItem[]>(INITIAL_ACCOUNTS)
   const [userName, setUserName] = useState<string>('Demo User')
   const [householdMembers, setHouseholdMembers] = useState<HouseholdMember[]>([])
+  const [busyCount, setBusyCount] = useState(0)
+  const [busyLabel, setBusyLabel] = useState<string | null>(null)
+  const [toast, setToast] = useState<ToastMessage | null>(null)
   const [accountTxns, setAccountTxns] = useState<AccountTransaction[]>(INITIAL_ACCOUNT_TXNS)
+
+  const showToast = useCallback((type: ToastMessage['type'], message: string) => {
+    const id = Date.now()
+    setToast({ id, type, message })
+    window.setTimeout(() => {
+      setToast((curr) => (curr?.id === id ? null : curr))
+    }, 3500)
+  }, [])
+
+  const dismissToast = useCallback(() => setToast(null), [])
+
+  const trackAction = useCallback(
+    async <T,>(label: string, fn: () => Promise<T>, successMessage?: string): Promise<T> => {
+      setBusyCount((c) => c + 1)
+      setBusyLabel(label)
+      try {
+        const result = await fn()
+        if (successMessage) showToast('success', successMessage)
+        return result
+      } catch (err: unknown) {
+        showToast('error', err instanceof Error ? err.message : `${label} failed`)
+        throw err
+      } finally {
+        setBusyCount((c) => {
+          const next = Math.max(0, c - 1)
+          if (next === 0) setBusyLabel(null)
+          return next
+        })
+      }
+    },
+    [showToast],
+  )
   const [expenses, setExpenses] = useState<ExpenseItem[]>(INITIAL_EXPENSES)
   const [rules, setRules] = useState<CategoryRule[]>(INITIAL_RULES)
   const [portfolios, setPortfolios] = useState<PortfolioSummary[]>(PORTFOLIOS)
@@ -128,6 +173,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [automations, setAutomations] = useState<AutomationJob[]>(INITIAL_AUTOMATIONS)
 
   const syncFromApi = useCallback(async () => {
+    setBusyCount((c) => c + 1)
+    setBusyLabel('Syncing live data...')
     try {
       const [me, fxResp, accs, exps, rls, unified, gls, autos] = await Promise.all([
         apiFetch<{ user_id: string; name?: string; email?: string; members?: HouseholdMember[] }>(
@@ -262,6 +309,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       )
     } catch {
       // Fall back quietly if backend is offline during local UI work
+    } finally {
+      setBusyCount((c) => {
+        const next = Math.max(0, c - 1)
+        if (next === 0) setBusyLabel(null)
+        return next
+      })
     }
   }, [currency])
 
@@ -330,13 +383,29 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       amountGbp,
       isJoint,
       owner: 'me',
+      ownerName: userName.split(/\s+/)[0] || 'You',
     }
     setExpenses((prev) => [newItem, ...prev])
     if (mode === 'live') {
-      void apiFetch('/api/v1/expenses', {
-        method: 'POST',
-        body: JSON.stringify({ merchant: newItem.merchant, category, amount, currency, is_joint: isJoint }),
-      }).then(() => syncFromApi())
+      void trackAction(
+        'Saving expense...',
+        async () => {
+          await apiFetch('/api/v1/expenses', {
+            method: 'POST',
+            body: JSON.stringify({
+              merchant: newItem.merchant,
+              category,
+              amount,
+              currency,
+              is_joint: isJoint,
+            }),
+          })
+          await syncFromApi()
+        },
+        'Expense saved',
+      )
+    } else {
+      showToast('success', 'Expense saved (demo)')
     }
   }
 
@@ -359,47 +428,67 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       }
     }
     if (mode === 'live') {
-      void apiFetch(`/api/v1/expenses/${expenseId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ category, save_rule: saveRule }),
-      }).then(() => syncFromApi())
+      void trackAction(
+        'Categorizing...',
+        async () => {
+          await apiFetch(`/api/v1/expenses/${expenseId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ category, save_rule: saveRule }),
+          })
+        },
+        `Categorized as ${category}`,
+      )
+    } else {
+      showToast('success', `Categorized as ${category}`)
     }
   }
 
   const uploadExpensesCsv = async (file: File): Promise<string> => {
     if (mode === 'live') {
-      const res = await apiUploadCsv<{ imported: number; uncategorized: number }>(
-        '/api/v1/expenses/upload',
-        file,
-      )
-      await syncFromApi()
-      return `Imported ${res.imported} expenses (${res.uncategorized} need triage).`
+      return trackAction('Importing bank CSV...', async () => {
+        const res = await apiUploadCsv<{ imported: number; uncategorized: number }>(
+          '/api/v1/expenses/upload',
+          file,
+        )
+        await syncFromApi()
+        const msg = `Imported ${res.imported} expenses (${res.uncategorized} need triage).`
+        showToast('success', msg)
+        return msg
+      })
     }
-    return `Demo mode: "${file.name}" parsed locally. Sign in on AWS to persist to DynamoDB.`
+    const msg = `Demo mode: "${file.name}" parsed locally. Sign in on AWS to persist to DynamoDB.`
+    showToast('info', msg)
+    return msg
   }
 
   const uploadBrokerCsv = async (portfolioId: string, file: File): Promise<string> => {
     if (mode === 'live') {
-      let targetId = portfolioId
-      if (targetId === 'all') {
-        if (portfolios[0]) {
-          targetId = portfolios[0].id
-        } else {
-          const created = await apiFetch<{ id: string }>('/api/v1/portfolios', {
-            method: 'POST',
-            body: JSON.stringify({ name: 'Main Portfolio', broker: 'CSV Import' }),
-          })
-          targetId = created.id
+      return trackAction('Merging broker CSV...', async () => {
+        let targetId = portfolioId
+        if (targetId === 'all') {
+          if (portfolios[0]) {
+            targetId = portfolios[0].id
+          } else {
+            const created = await apiFetch<{ id: string }>('/api/v1/portfolios', {
+              method: 'POST',
+              body: JSON.stringify({ name: 'Main Portfolio', broker: 'CSV Import' }),
+            })
+            targetId = created.id
+          }
         }
-      }
-      const res = await apiUploadCsv<{ imported_transactions: number; holdings_count: number }>(
-        `/api/v1/portfolios/${targetId}/import/csv`,
-        file,
-      )
-      await syncFromApi()
-      return `Imported ${res.imported_transactions} trades → ${res.holdings_count} active holdings.`
+        const res = await apiUploadCsv<{ imported_transactions: number; holdings_count: number }>(
+          `/api/v1/portfolios/${targetId}/import/csv`,
+          file,
+        )
+        await syncFromApi()
+        const msg = `Merged ${res.imported_transactions} trades → ${res.holdings_count} active holdings.`
+        showToast('success', msg)
+        return msg
+      })
     }
-    return `Demo mode: "${file.name}" ready for Trading 212 / Schwab import when signed in.`
+    const msg = `Demo mode: "${file.name}" ready for Trading 212 / Schwab import when signed in.`
+    showToast('info', msg)
+    return msg
   }
 
   const createAccount: ArcaContextValue['createAccount'] = async (input) => {
@@ -417,27 +506,34 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       updatedLabel: 'Just now',
     }
     if (mode === 'live') {
-      const saved = await apiFetch<Record<string, unknown>>('/api/v1/accounts', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: input.name.trim(),
-          institution: input.institution.trim(),
-          classification: input.classification,
-          account_class: input.accountClass,
-          balance: input.balance,
-          currency: input.currency,
-        }),
-      })
-      setAccounts((prev) => [
-        {
-          ...optimistic,
-          id: String(saved.id || tempId),
-          updatedLabel: 'Synced',
+      await trackAction(
+        'Creating account...',
+        async () => {
+          const saved = await apiFetch<Record<string, unknown>>('/api/v1/accounts', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: input.name.trim(),
+              institution: input.institution.trim(),
+              classification: input.classification,
+              account_class: input.accountClass,
+              balance: input.balance,
+              currency: input.currency,
+            }),
+          })
+          setAccounts((prev) => [
+            {
+              ...optimistic,
+              id: String(saved.id || tempId),
+              updatedLabel: 'Synced',
+            },
+            ...prev,
+          ])
         },
-        ...prev,
-      ])
+        `Added ${optimistic.name}`,
+      )
     } else {
       setAccounts((prev) => [optimistic, ...prev])
+      showToast('success', `Added ${optimistic.name}`)
     }
   }
 
@@ -449,17 +545,33 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       prev.map((a) => (a.id === accountId ? { ...a, balance, updatedLabel: 'Just now' } : a)),
     )
     if (mode === 'live') {
-      await apiFetch(`/api/v1/accounts/${accountId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ balance }),
-      })
+      await trackAction(
+        'Updating balance...',
+        async () => {
+          await apiFetch(`/api/v1/accounts/${accountId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ balance }),
+          })
+        },
+        'Balance updated',
+      )
+    } else {
+      showToast('success', 'Balance updated')
     }
   }
 
   const deleteAccount: ArcaContextValue['deleteAccount'] = async (accountId) => {
     setAccounts((prev) => prev.filter((a) => a.id !== accountId))
     if (mode === 'live') {
-      await apiFetch(`/api/v1/accounts/${accountId}`, { method: 'DELETE' })
+      await trackAction(
+        'Deleting account...',
+        async () => {
+          await apiFetch(`/api/v1/accounts/${accountId}`, { method: 'DELETE' })
+        },
+        'Account deleted',
+      )
+    } else {
+      showToast('info', 'Account deleted')
     }
   }
 
@@ -495,19 +607,29 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       dividendsYtdGbp: 0,
     }
     if (mode === 'live') {
-      const saved = await apiFetch<Record<string, unknown>>('/api/v1/portfolios', {
-        method: 'POST',
-        body: JSON.stringify({ name: input.name.trim(), broker: input.broker.trim() || 'Manual' }),
-      })
-      setPortfolios((prev) => [
-        {
-          ...optimistic,
-          id: String(saved.id || tempId),
+      await trackAction(
+        'Creating portfolio...',
+        async () => {
+          const saved = await apiFetch<Record<string, unknown>>('/api/v1/portfolios', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: input.name.trim(),
+              broker: input.broker.trim() || 'Manual',
+            }),
+          })
+          setPortfolios((prev) => [
+            {
+              ...optimistic,
+              id: String(saved.id || tempId),
+            },
+            ...prev,
+          ])
         },
-        ...prev,
-      ])
+        `Created ${optimistic.name}`,
+      )
     } else {
       setPortfolios((prev) => [optimistic, ...prev])
+      showToast('success', `Created ${optimistic.name}`)
     }
   }
 
@@ -527,22 +649,29 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       monthlyContributionGbp: 0,
     }
     if (mode === 'live') {
-      const saved = await apiFetch<Record<string, unknown>>('/api/v1/goals', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: input.title.trim(),
-          category: input.category,
-          target_amount: input.targetAmount,
-          current_amount: input.currentAmount,
-          currency,
-          target_date: input.targetDate,
-          linked_label: input.linkedLabel.trim() || 'Manual',
-          is_shared: true,
-        }),
-      })
-      setGoals((prev) => [{ ...optimistic, id: String(saved.id || tempId) }, ...prev])
+      await trackAction(
+        'Creating goal...',
+        async () => {
+          const saved = await apiFetch<Record<string, unknown>>('/api/v1/goals', {
+            method: 'POST',
+            body: JSON.stringify({
+              title: input.title.trim(),
+              category: input.category,
+              target_amount: input.targetAmount,
+              current_amount: input.currentAmount,
+              currency,
+              target_date: input.targetDate,
+              linked_label: input.linkedLabel.trim() || 'Manual',
+              is_shared: true,
+            }),
+          })
+          setGoals((prev) => [{ ...optimistic, id: String(saved.id || tempId) }, ...prev])
+        },
+        `Created goal "${optimistic.title}"`,
+      )
     } else {
       setGoals((prev) => [optimistic, ...prev])
+      showToast('success', `Created goal "${optimistic.title}"`)
     }
   }
 
@@ -591,16 +720,24 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     ])
 
     if (mode === 'live') {
-      void apiFetch('/api/v1/accounts/transfer', {
-        method: 'POST',
-        body: JSON.stringify({
-          from_account_id: fromId,
-          to_account_id: toId,
-          amount,
-          currency,
-          note,
-        }),
-      }).then(() => syncFromApi())
+      void trackAction(
+        'Logging transfer...',
+        async () => {
+          await apiFetch('/api/v1/accounts/transfer', {
+            method: 'POST',
+            body: JSON.stringify({
+              from_account_id: fromId,
+              to_account_id: toId,
+              amount,
+              currency,
+              note,
+            }),
+          })
+        },
+        'Transfer logged',
+      )
+    } else {
+      showToast('success', 'Transfer logged')
     }
   }
 
@@ -610,10 +747,18 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       prev.map((g) => (g.id === goalId ? { ...g, currentGbp: g.currentGbp + amountGbp } : g)),
     )
     if (mode === 'live') {
-      void apiFetch(`/api/v1/goals/${goalId}/contributions`, {
-        method: 'POST',
-        body: JSON.stringify({ amount, currency }),
-      }).then(() => syncFromApi())
+      void trackAction(
+        'Adding contribution...',
+        async () => {
+          await apiFetch(`/api/v1/goals/${goalId}/contributions`, {
+            method: 'POST',
+            body: JSON.stringify({ amount, currency }),
+          })
+        },
+        'Contribution added',
+      )
+    } else {
+      showToast('success', 'Contribution added')
     }
   }
 
@@ -628,10 +773,16 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       ),
     )
     if (mode === 'live') {
-      void apiFetch(`/api/v1/automations/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ enabled: nextEnabled }),
-      })
+      void trackAction(
+        'Updating automation...',
+        async () => {
+          await apiFetch(`/api/v1/automations/${id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ enabled: nextEnabled }),
+          })
+        },
+        nextEnabled ? 'Automation enabled' : 'Automation paused',
+      )
     }
   }
 
@@ -642,16 +793,30 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       ),
     )
     if (mode === 'live') {
-      void apiFetch(`/api/v1/automations/${id}/run`, { method: 'POST' }).then(() => syncFromApi())
+      void trackAction(
+        'Running automation...',
+        async () => {
+          await apiFetch(`/api/v1/automations/${id}/run`, { method: 'POST' })
+        },
+        'Automation completed',
+      )
+    } else {
+      showToast('success', 'Automation ran (demo)')
     }
   }
 
   const createInviteCode = async (): Promise<string> => {
     if (mode === 'live') {
-      const res = await apiFetch<{ invite_code: string }>('/api/v1/household/invite', {
-        method: 'POST',
-      })
-      return res.invite_code
+      return trackAction(
+        'Generating invite code...',
+        async () => {
+          const res = await apiFetch<{ invite_code: string }>('/api/v1/household/invite', {
+            method: 'POST',
+          })
+          return res.invite_code
+        },
+        'Partner invite code ready',
+      )
     }
     return 'ARCA-DEMO'
   }
@@ -664,6 +829,10 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         userEmail: session?.email || 'demo@arca.app',
         userName: mode === 'live' ? userName : 'Demo User',
         householdMembers,
+        isBusy: busyCount > 0,
+        busyLabel,
+        toast,
+        dismissToast,
         signInSuccess,
         enterDemo,
         logout,

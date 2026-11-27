@@ -1,9 +1,12 @@
 import { useState, type ReactNode } from 'react'
 import {
+  AlertCircle,
+  CheckCircle2,
   Grid2x2,
   Home,
   Landmark,
   Layers,
+  Loader2,
   LogOut,
   Plus,
   ReceiptText,
@@ -38,6 +41,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     userEmail,
     userName,
     householdMembers,
+    isBusy,
+    busyLabel,
+    toast,
+    dismissToast,
     logout,
     activeTab,
     setActiveTab,
@@ -197,7 +204,58 @@ export function AppShell({ children }: { children: ReactNode }) {
               </button>
             </div>
           </div>
+          {isBusy && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="border-t border-[#1f2733] bg-[#0d1015]/95"
+            >
+              <div className="h-0.5 w-full overflow-hidden bg-[#171d26]">
+                <div className="h-full w-1/2 animate-pulse bg-[#22c58b]" />
+              </div>
+              {busyLabel && (
+                <div className="mx-auto flex max-w-4xl items-center gap-1.5 px-4 py-1 text-[11px] text-[#98a4b5]">
+                  <Loader2 className="h-3 w-3 animate-spin text-[#22c58b]" />
+                  <span>{busyLabel}</span>
+                </div>
+              )}
+            </div>
+          )}
         </header>
+
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-24 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-xl shadow-black/50 md:bottom-6"
+            style={{
+              backgroundColor: '#11151b',
+              borderColor:
+                toast.type === 'error'
+                  ? 'rgba(240,100,100,0.45)'
+                  : toast.type === 'success'
+                    ? 'rgba(34,197,139,0.4)'
+                    : '#2d3848',
+            }}
+          >
+            <div className="flex items-center gap-2">
+              {toast.type === 'error' ? (
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#f06464]" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22c58b]" />
+              )}
+              <span className="text-[#f3f5f7]">{toast.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissToast}
+              aria-label="Dismiss notification"
+              className="rounded p-0.5 text-[#687588] hover:text-[#f3f5f7]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Scrollable Content */}
         <main className="mx-auto w-full max-w-4xl flex-1 px-4 pb-28 pt-5 md:pb-10">
