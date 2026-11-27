@@ -130,6 +130,22 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     # 8000 GBX -> 80 GBP normalized!
     assert vuag["avg_cost"] == 80.0
 
+    # Incremental merge must preserve existing manual holdings not present in a new CSV
+    client.post(
+        f"/api/v1/portfolios/{port['id']}/holdings",
+        json={"ticker": "NVDA", "name": "NVIDIA", "shares": 10, "avg_cost": 100, "currency": "USD"},
+    )
+    inc_csv = (
+        "Action,Time,Ticker,Name,No. of shares,Price / share,Currency (Price / share),ID,Result\n"
+        "Market buy,2026-11-15 10:00:00,AAPL,Apple,5,200,USD,T3,0\n"
+    )
+    inc = client.post(
+        f"/api/v1/portfolios/{port['id']}/import/csv",
+        files={"file": ("inc.csv", inc_csv.encode("utf-8"), "text/csv")},
+    )
+    assert inc.status_code == 200
+    assert inc.json()["holdings_count"] == 4  # VUAG.L, MSFT, NVDA (preserved!), AAPL (added!)
+
 
 def test_goals_and_automations_end_to_end(client: TestClient) -> None:
     goal = client.post(

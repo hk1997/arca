@@ -199,6 +199,7 @@ def delete_holding(
 async def import_broker_csv(
     portfolio_id: str,
     file: UploadFile = File(...),
+    mode: str = "merge",
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
@@ -211,7 +212,7 @@ async def import_broker_csv(
     existing_txns = query_prefix(f"PORT#{portfolio_id}", "TX#")
     seen_ext_ids = {t.get("external_id") for t in existing_txns if t.get("external_id")}
 
-    new_count = 0
+    new_txns: list[dict[str, Any]] = []
     for tx in parsed:
         ext_id = tx.get("external_id")
         if ext_id and ext_id in seen_ext_ids:
@@ -226,34 +227,111 @@ async def import_broker_csv(
         }
         put_item(item)
         existing_txns.append(item)
+        new_txns.append(item)
         if ext_id:
             seen_ext_ids.add(ext_id)
-        new_count += 1
 
-    holdings, realized_pnl = compute_holdings_from_txns(existing_txns)
+    if mode == "replace":
+        holdings, realized_pnl = compute_holdings_from_txns(existing_txns)
+        for old_h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
+            delete_item(str(old_h["pk"]), str(old_h["sk"]))
+        for h in holdings:
+            put_item(
+                {
+                    "pk": f"PORT#{portfolio_id}",
+                    "sk": f"HOLDING#{h['ticker']}",
+                    "id": f"{portfolio_id}_{h['ticker']}",
+                    "portfolio_id": portfolio_id,
+                    **h,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+        port["realized_pnl_gbp"] = realized_pnl
+    else:
+        # Incremental merge (default): preserve existing holdings and only apply new trades
+        # after holdings_as_of (if set on a migrated baseline portfolio)
+        cutoff = str(port.get("holdings_as_of") or "")
+        current_map: dict[str, dict[str, Any]] = {
+            str(h["ticker"]).upper(): h for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#")
+        }
+        realized_pnl = float(port.get("realized_pnl_gbp", 0.0))
 
-    # Refresh materialized holdings
-    for old_h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
-        delete_item(str(old_h["pk"]), str(old_h["sk"]))
+        for tx in sorted(new_txns, key=lambda x: str(x.get("executed_at", ""))):
+            if cutoff and str(tx.get("executed_at", "")) <= cutoff:
+                continue
+            ticker = str(tx["ticker"]).upper()
+            action = str(tx.get("action", "")).lower()
+            shares = float(tx["shares"])
+            price = float(tx["price"])
 
-    for h in holdings:
-        put_item(
-            {
-                "pk": f"PORT#{portfolio_id}",
-                "sk": f"HOLDING#{h['ticker']}",
-                "id": f"{portfolio_id}_{h['ticker']}",
-                "portfolio_id": portfolio_id,
-                **h,
-                "updated_at": utc_now_iso(),
-            }
-        )
+            if "dividend" in action:
+                realized_pnl += float(tx.get("result") or 0.0)
+                continue
 
-    port["realized_pnl_gbp"] = realized_pnl
+            if "sell" in action:
+                existing = current_map.get(ticker)
+                if existing:
+                    old_shares = float(existing["shares"])
+                    old_avg = float(existing["avg_cost"])
+                    sold = min(shares, old_shares)
+                    pnl = float(tx.get("result") or 0.0) or (price - old_avg) * sold
+                    realized_pnl += pnl
+                    remaining = round(old_shares - sold, 6)
+                    if remaining <= 1e-4:
+                        delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
+                        current_map.pop(ticker, None)
+                    else:
+                        existing["shares"] = remaining
+                        existing["updated_at"] = utc_now_iso()
+                        put_item(existing)
+                continue
+
+            # Buy / Vest / Deposit
+            existing = current_map.get(ticker)
+            if existing:
+                old_shares = float(existing["shares"])
+                old_avg = float(existing["avg_cost"])
+                total_shares = round(old_shares + shares, 6)
+                new_avg = round((old_shares * old_avg + shares * price) / total_shares, 4)
+                existing["shares"] = total_shares
+                existing["avg_cost"] = new_avg
+                existing["updated_at"] = utc_now_iso()
+                put_item(existing)
+            else:
+                market = (
+                    "UK" if ticker.endswith(".L") else "IN" if ticker.endswith(".NS") else "US"
+                )
+                created = put_item(
+                    {
+                        "pk": f"PORT#{portfolio_id}",
+                        "sk": f"HOLDING#{ticker}",
+                        "id": f"{portfolio_id}_{ticker}",
+                        "portfolio_id": portfolio_id,
+                        "ticker": ticker,
+                        "name": str(tx.get("name") or ticker),
+                        "shares": round(shares, 6),
+                        "avg_cost": round(price, 4),
+                        "currency": str(tx.get("currency") or "USD"),
+                        "market": market,
+                        "sector": "Equity",
+                        "updated_at": utc_now_iso(),
+                    }
+                )
+                current_map[ticker] = created
+
+        holdings = list(current_map.values())
+        port["realized_pnl_gbp"] = round(realized_pnl, 2)
+
+    if new_txns:
+        latest_tx_date = max(str(t.get("executed_at", "")) for t in new_txns)
+        if latest_tx_date > str(port.get("holdings_as_of") or ""):
+            port["holdings_as_of"] = latest_tx_date
+
     port["updated_at"] = utc_now_iso()
     put_item(port)
 
     return {
-        "imported_transactions": new_count,
+        "imported_transactions": len(new_txns),
         "holdings_count": len(holdings),
-        "realized_pnl_gbp": realized_pnl,
+        "realized_pnl_gbp": port["realized_pnl_gbp"],
     }
