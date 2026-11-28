@@ -107,6 +107,7 @@ def compute_portfolio_analytics(
     txns: list[dict[str, Any]] | None = None,
     currency: str = "GBP",
     rates: dict[str, float] | None = None,
+    horizon: str = "1y",
 ) -> dict[str, Any]:
     """
     Compute Cash-Flow-Adjusted Time-Weighted Return (TWR), Money-Weighted Return (XIRR),
@@ -144,6 +145,7 @@ def compute_portfolio_analytics(
     }
     empty_meth = {
         "mode": "twr_cashflow_adjusted",
+        "horizon": horizon,
         "start_date": "",
         "end_date": "",
         "trading_days": 0,
@@ -200,17 +202,32 @@ def compute_portfolio_analytics(
     nasdaq_full = bench_5y.get("^IXIC", {})
     ftse_full = bench_5y.get("^FTSE", {})
 
-    # Slice trailing ~252 trading days for 1Y TWR calendar & curves
+    # Slice calendar window: trailing ~252 trading days for "1y", or inception-to-date for "all"
     sp_dates_full = sorted(sp_full.keys())
-    if len(sp_dates_full) >= 252:
-        cutoff_1y = sp_dates_full[-252]
+    if horizon == "all":
+        tx_dates = [
+            str(t.get("executed_at") or "")[:10]
+            for t in tx_list
+            if len(str(t.get("executed_at") or "")[:10]) == 10
+        ]
+        earliest_tx = min(tx_dates) if tx_dates else ""
+        if earliest_tx and sp_dates_full:
+            cutoff_date = max(sp_dates_full[0], earliest_tx)
+        else:
+            cutoff_date = sp_dates_full[0] if sp_dates_full else ""
     else:
-        cutoff_1y = sp_dates_full[0] if sp_dates_full else ""
-    sp_map = {d: v for d, v in sp_full.items() if d >= cutoff_1y} if cutoff_1y else sp_full
+        if len(sp_dates_full) >= 252:
+            cutoff_date = sp_dates_full[-252]
+        else:
+            cutoff_date = sp_dates_full[0] if sp_dates_full else ""
+
+    sp_map = {d: v for d, v in sp_full.items() if d >= cutoff_date} if cutoff_date else sp_full
     nasdaq_map = (
-        {d: v for d, v in nasdaq_full.items() if d >= cutoff_1y} if cutoff_1y else nasdaq_full
+        {d: v for d, v in nasdaq_full.items() if d >= cutoff_date} if cutoff_date else nasdaq_full
     )
-    ftse_map = {d: v for d, v in ftse_full.items() if d >= cutoff_1y} if cutoff_1y else ftse_full
+    ftse_map = (
+        {d: v for d, v in ftse_full.items() if d >= cutoff_date} if cutoff_date else ftse_full
+    )
     calendar_dates = sorted(sp_map.keys()) if len(sp_map) >= 10 else []
 
     if len(calendar_dates) < 10:
@@ -296,9 +313,10 @@ def compute_portfolio_analytics(
     )[:55]
 
     to_fetch = [tk for tk in priority_tickers if tk not in hist_map]
+    hist_fetcher = get_5y_daily_closes if horizon == "all" else get_1y_daily_closes
     if to_fetch:
         with ThreadPoolExecutor(max_workers=min(12, len(to_fetch))) as pool:
-            futs = {tk: pool.submit(get_1y_daily_closes, tk) for tk in to_fetch}
+            futs = {tk: pool.submit(hist_fetcher, tk) for tk in to_fetch}
             for tk, fut in futs.items():
                 hist_map[tk] = fut.result()
 
@@ -447,10 +465,14 @@ def compute_portfolio_analytics(
                 tickers_with_buys.add(tk)
 
     # For holdings migrated without historical buy TX# rows (e.g. legacy RSU lots),
-    # seed their cost basis at the start of the 1Y window so XIRR/PME stay honest.
-    start_str = twr_dates[0]
+    # seed cost basis 1Y ago (invariant across 1Y / All-Time toggle) so PME & XIRR stay consistent.
+    seed_1y_str = (
+        sp_dates_full[-252]
+        if len(sp_dates_full) >= 252
+        else (sp_dates_full[0] if sp_dates_full else twr_dates[0])
+    )
     try:
-        start_date_obj = date.fromisoformat(start_str)
+        start_date_obj = date.fromisoformat(seed_1y_str)
     except ValueError:
         start_date_obj = date.today()
     for h in holdings:
@@ -458,7 +480,7 @@ def compute_portfolio_analytics(
         if tk not in tickers_with_buys:
             cost_val = float(h.get("cost_basis") or 0.0)
             if cost_val > 0:
-                cfs_dated.append((start_str, start_date_obj, -cost_val))
+                cfs_dated.append((seed_1y_str, start_date_obj, -cost_val))
 
     end_str = twr_dates[-1]
     try:
@@ -576,6 +598,7 @@ def compute_portfolio_analytics(
         "pme": pme_block,
         "methodology": {
             "mode": "twr_cashflow_adjusted",
+            "horizon": horizon,
             "start_date": twr_dates[0],
             "end_date": twr_dates[-1],
             "trading_days": n,

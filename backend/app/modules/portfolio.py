@@ -139,6 +139,7 @@ def unified_portfolio_analytics(
     portfolio_id: str = "all",
     currency: str = "GBP",
     scope: str = "household",
+    horizon: str = "1y",
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     portfolios = list_portfolios(scope=scope, ctx=ctx)
@@ -163,8 +164,13 @@ def unified_portfolio_analytics(
 
     enriched = _enrich_holdings(all_holdings, currency)
     rates = get_fx_rates()
+    clean_horizon = "all" if horizon.lower() == "all" else "1y"
     analytics = compute_portfolio_analytics(
-        enriched["holdings"], txns=all_txns, currency=currency, rates=rates
+        enriched["holdings"],
+        txns=all_txns,
+        currency=currency,
+        rates=rates,
+        horizon=clean_horizon,
     )
 
     # Compute All-Time + YTD realized P&L, dividends, win rate, and complete closed trades log

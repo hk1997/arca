@@ -162,6 +162,7 @@ export function InvestView() {
   const [portBroker, setPortBroker] = useState('')
   const [analytics, setAnalytics] = useState<PortfolioAnalyticsResponse | null>(null)
   const [loadingAnalytics, setLoadingAnalytics] = useState(false)
+  const [analyticsHorizon, setAnalyticsHorizon] = useState<'all' | '1y'>('all')
   const [tradeFilter, setTradeFilter] = useState<'all' | 'ytd' | 'wins' | 'losses'>('all')
   const [tradeSearch, setTradeSearch] = useState('')
 
@@ -185,7 +186,7 @@ export function InvestView() {
     setLoadingAnalytics(true)
     setAnalytics(null)
     apiFetch<PortfolioAnalyticsResponse>(
-      `/api/v1/portfolios/unified/analytics?portfolio_id=${encodeURIComponent(effectivePort)}&currency=${currency}&scope=${scope}`,
+      `/api/v1/portfolios/unified/analytics?portfolio_id=${encodeURIComponent(effectivePort)}&currency=${currency}&scope=${scope}&horizon=${analyticsHorizon}`,
     )
       .then((data) => {
         if (active) setAnalytics(data)
@@ -199,7 +200,7 @@ export function InvestView() {
     return () => {
       active = false
     }
-  }, [mode, subTab, effectivePort, currency, scope])
+  }, [mode, subTab, effectivePort, currency, scope, analyticsHorizon])
 
   const handleCreatePortfolio = async (e: FormEvent) => {
     e.preventDefault()
@@ -1067,33 +1068,56 @@ export function InvestView() {
 
               {/* Time-Weighted Performance Comparison Chart */}
               <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-semibold">
                       Time-Weighted Return (TWR) vs Indices
                     </h2>
                     <p className="text-[11px] text-[#687588]">
-                      Cash-flow adjusted from your actual trade dates · Hover or tap to inspect
+                      {analyticsHorizon === 'all' ? 'All-Time since first trade' : 'Trailing 12 months'}{' '}
+                      · Cash-flow adjusted · Hover or tap to inspect
                     </p>
                   </div>
-                  <div className="flex flex-wrap gap-2.5 text-[11px] font-medium tabular-nums">
-                    <span className="text-[#22c58b]">
-                      ● Portfolio ({metrics.return_1y_pct >= 0 ? '+' : ''}
-                      {metrics.return_1y_pct.toFixed(1)}%)
-                    </span>
-                    <span className="text-[#e5a54b]">
-                      ● S&amp;P 500 ({metrics.sp500_return_1y_pct >= 0 ? '+' : ''}
-                      {metrics.sp500_return_1y_pct.toFixed(1)}%)
-                    </span>
-                    <span className="text-[#38bdf8]">
-                      ● NASDAQ ({metrics.nasdaq_return_1y_pct >= 0 ? '+' : ''}
-                      {metrics.nasdaq_return_1y_pct.toFixed(1)}%)
-                    </span>
-                    <span className="text-[#98a4b5]">
-                      ● FTSE 100 ({metrics.ftse100_return_1y_pct >= 0 ? '+' : ''}
-                      {metrics.ftse100_return_1y_pct.toFixed(1)}%)
-                    </span>
+                  <div className="flex items-center gap-1 rounded-lg bg-[#090b0e] p-1">
+                    {(
+                      [
+                        { id: '1y', label: '1Y' },
+                        { id: 'all', label: 'All-Time' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAnalyticsHorizon(opt.id)}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                          analyticsHorizon === opt.id
+                            ? 'bg-[#171d26] text-[#f3f5f7]'
+                            : 'text-[#687588] hover:text-[#98a4b5]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
+                </div>
+
+                <div className="mt-3 flex flex-wrap gap-2.5 text-[11px] font-medium tabular-nums">
+                  <span className="text-[#22c58b]">
+                    ● Portfolio ({metrics.return_1y_pct >= 0 ? '+' : ''}
+                    {metrics.return_1y_pct.toFixed(1)}%)
+                  </span>
+                  <span className="text-[#e5a54b]">
+                    ● S&amp;P 500 ({metrics.sp500_return_1y_pct >= 0 ? '+' : ''}
+                    {metrics.sp500_return_1y_pct.toFixed(1)}%)
+                  </span>
+                  <span className="text-[#38bdf8]">
+                    ● NASDAQ ({metrics.nasdaq_return_1y_pct >= 0 ? '+' : ''}
+                    {metrics.nasdaq_return_1y_pct.toFixed(1)}%)
+                  </span>
+                  <span className="text-[#98a4b5]">
+                    ● FTSE 100 ({metrics.ftse100_return_1y_pct >= 0 ? '+' : ''}
+                    {metrics.ftse100_return_1y_pct.toFixed(1)}%)
+                  </span>
                 </div>
 
                 <div className="mt-4">
@@ -1175,7 +1199,9 @@ export function InvestView() {
                   <p className="mt-1.5 text-xl font-semibold tabular-nums text-[#f06464]">
                     {metrics.max_drawdown_pct.toFixed(1)}%
                   </p>
-                  <p className="mt-0.5 text-[10px] text-[#687588]">Worst 1Y peak-to-trough</p>
+                  <p className="mt-0.5 text-[10px] text-[#687588]">
+                    Worst {analyticsHorizon === 'all' ? 'All-Time' : '1Y'} peak-to-trough
+                  </p>
                 </div>
 
                 <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">

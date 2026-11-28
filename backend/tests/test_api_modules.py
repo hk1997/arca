@@ -164,6 +164,13 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert "nasdaq" in body["series"]
     assert body["pme"]["has_data"] is True
     assert len(body["pme"]["benchmarks"]) == 3
+
+    analytics_all = client.get(
+        "/api/v1/portfolios/unified/analytics",
+        params={"portfolio_id": port["id"], "currency": "GBP", "horizon": "all"},
+    )
+    assert analytics_all.status_code == 200
+    assert analytics_all.json()["methodology"]["horizon"] == "all"
     assert "net_total_pnl" in body["actual_return"]
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]
