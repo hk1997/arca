@@ -329,7 +329,14 @@ def compute_portfolio_analytics(
             act = str(tx.get("action") or "").lower()
             sh = float(tx.get("shares") or 0.0)
             tx_px = float(tx.get("price") or 0.0)
-            if "dividend" in act or sh <= 0 or not tk:
+            if (
+                "dividend" in act
+                or "deposit" in act
+                or "withdraw" in act
+                or "split" in act
+                or sh <= 0
+                or not tk
+            ):
                 continue
             adj_px = px_lookup.get(tk, {}).get(d, 0.0)
             if adj_px > 0 and tx_px > 0:

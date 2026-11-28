@@ -155,8 +155,10 @@ def unified_portfolio_trades(
     buy_count = 0
     sell_count = 0
     div_count = 0
+    deposit_count = 0
     total_bought_gbp = 0.0
     total_sold_gbp = 0.0
+    total_deposited_gbp = 0.0
 
     for port in portfolios:
         pid = str(port["id"])
@@ -164,7 +166,11 @@ def unified_portfolio_trades(
         for tx in query_prefix(f"PORT#{pid}", "TX#"):
             raw_act = str(tx.get("action") or "")
             low_act = raw_act.lower()
-            if "sell" in low_act:
+            if "split" in low_act:
+                continue
+            if "deposit" in low_act or "withdraw" in low_act:
+                kind = "deposit"
+            elif "sell" in low_act:
                 kind = "sell"
             elif "dividend" in low_act:
                 kind = "dividend"
@@ -174,8 +180,12 @@ def unified_portfolio_trades(
             sh = float(tx.get("shares") or 0.0)
             px = float(tx.get("price") or 0.0)
             tx_curr = str(tx.get("currency") or "USD")
-            tot_gbp = float(tx.get("total") or 0.0)
-            if tot_gbp <= 0:
+            tot_raw = float(tx.get("total") or 0.0)
+            if kind == "deposit":
+                tot_gbp = convert_amount(abs(tot_raw), tx_curr, "GBP", rates)
+            elif tot_raw > 0:
+                tot_gbp = tot_raw
+            else:
                 tot_gbp = convert_amount(sh * px, tx_curr, "GBP", rates)
             res_gbp = float(tx.get("result") or 0.0)
 
@@ -185,6 +195,12 @@ def unified_portfolio_trades(
             elif kind == "sell":
                 sell_count += 1
                 total_sold_gbp += abs(tot_gbp)
+            elif kind == "deposit":
+                deposit_count += 1
+                if "withdraw" in low_act:
+                    total_deposited_gbp -= abs(tot_gbp)
+                else:
+                    total_deposited_gbp += abs(tot_gbp)
             else:
                 div_count += 1
 
@@ -194,8 +210,10 @@ def unified_portfolio_trades(
                     "date": str(tx.get("executed_at") or "")[:10],
                     "action": raw_act or kind.upper(),
                     "kind": kind,
-                    "ticker": str(tx.get("ticker") or "").upper(),
-                    "name": str(tx.get("name") or tx.get("ticker") or ""),
+                    "ticker": str(
+                        tx.get("ticker") or ("CASH" if kind == "deposit" else "")
+                    ).upper(),
+                    "name": str(tx.get("name") or tx.get("ticker") or raw_act),
                     "portfolio_id": pid,
                     "portfolio_name": pname,
                     "shares": round(sh, 6),
@@ -209,7 +227,7 @@ def unified_portfolio_trades(
     all_rows.sort(key=lambda r: (r["date"], r["id"]), reverse=True)
 
     act_filter = action.strip().lower()
-    if act_filter in ("buy", "sell", "dividend"):
+    if act_filter in ("buy", "sell", "dividend", "deposit"):
         filtered = [r for r in all_rows if r["kind"] == act_filter]
     else:
         filtered = all_rows
@@ -242,8 +260,12 @@ def unified_portfolio_trades(
             "buy_count": buy_count,
             "sell_count": sell_count,
             "dividend_count": div_count,
+            "deposit_count": deposit_count,
             "total_bought": round(convert_amount(total_bought_gbp, "GBP", currency, rates), 2),
             "total_sold": round(convert_amount(total_sold_gbp, "GBP", currency, rates), 2),
+            "total_deposited": round(
+                convert_amount(total_deposited_gbp, "GBP", currency, rates), 2
+            ),
         },
         "items": page_items,
     }
@@ -554,6 +576,9 @@ async def import_broker_csv(
             action = str(tx.get("action", "")).lower()
             shares = float(tx["shares"])
             price = float(tx["price"])
+
+            if "deposit" in action or "withdraw" in action or "split" in action:
+                continue
 
             if "dividend" in action:
                 realized_pnl += float(tx.get("result") or 0.0)

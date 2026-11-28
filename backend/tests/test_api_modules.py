@@ -136,8 +136,10 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
         json={"ticker": "NVDA", "name": "NVIDIA", "shares": 10, "avg_cost": 100, "currency": "USD"},
     )
     inc_csv = (
-        "Action,Time,Ticker,Name,No. of shares,Price / share,Currency (Price / share),ID,Result\n"
-        "Market buy,2026-11-15 10:00:00,AAPL,Apple,5,200,USD,T3,0\n"
+        "Action,Time,Ticker,Name,No. of shares,Price / share,Currency (Price / share),"
+        "ID,Result,Total,Currency (Total)\n"
+        "Deposit,2026-11-14 09:00:00,,,,,,D1,0,5000,GBP\n"
+        "Market buy,2026-11-15 10:00:00,AAPL,Apple,5,200,USD,T3,0,800,GBP\n"
     )
     inc = client.post(
         f"/api/v1/portfolios/{port['id']}/import/csv",
@@ -181,6 +183,14 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert tdata["total"] >= 3
     assert tdata["page"] == 1
     assert all(item["kind"] == "buy" for item in tdata["items"])
+
+    dep_resp = client.get(
+        "/api/v1/portfolios/unified/trades",
+        params={"portfolio_id": port["id"], "currency": "GBP", "action": "deposit"},
+    )
+    assert dep_resp.status_code == 200
+    assert dep_resp.json()["total"] == 1
+    assert dep_resp.json()["items"][0]["total"] == 5000.0
     assert "net_total_pnl" in body["actual_return"]
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]

@@ -47,14 +47,16 @@ interface PaginatedTradesResponse {
     buy_count: number
     sell_count: number
     dividend_count: number
+    deposit_count?: number
     total_bought: number
     total_sold: number
+    total_deposited?: number
   }
   items: Array<{
     id: string
     date: string
     action: string
-    kind: 'buy' | 'sell' | 'dividend'
+    kind: 'buy' | 'sell' | 'dividend' | 'deposit'
     ticker: string
     name: string
     portfolio_id: string
@@ -199,7 +201,9 @@ export function InvestView() {
   const [tradeSearch, setTradeSearch] = useState('')
   const [tradesData, setTradesData] = useState<PaginatedTradesResponse | null>(null)
   const [loadingTrades, setLoadingTrades] = useState(false)
-  const [tradesAction, setTradesAction] = useState<'all' | 'buy' | 'sell' | 'dividend'>('all')
+  const [tradesAction, setTradesAction] = useState<'all' | 'buy' | 'sell' | 'deposit' | 'dividend'>(
+    'all',
+  )
   const [tradesSearch, setTradesSearch] = useState('')
   const [tradesPage, setTradesPage] = useState(1)
 
@@ -1618,7 +1622,7 @@ export function InvestView() {
             <>
               {/* Trade Activity Summary */}
               {tradesData && (
-                <div className="grid grid-cols-3 gap-2.5 tabular-nums">
+                <div className="grid grid-cols-2 gap-2.5 tabular-nums sm:grid-cols-4">
                   <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
                     <p className="text-[11px] text-[#687588]">Buys ({tradesData.summary.buy_count})</p>
                     <p className="mt-1 text-base font-semibold text-[#38bdf8]">
@@ -1631,6 +1635,16 @@ export function InvestView() {
                     </p>
                     <p className="mt-1 text-base font-semibold text-[#e5a54b]">
                       {formatMoney(tradesData.summary.total_sold, currency, { compact: true })}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                    <p className="text-[11px] text-[#687588]">
+                      Deposits ({tradesData.summary.deposit_count ?? 0})
+                    </p>
+                    <p className="mt-1 text-base font-semibold text-[#22c58b]">
+                      {formatMoney(tradesData.summary.total_deposited ?? 0, currency, {
+                        compact: true,
+                      })}
                     </p>
                   </div>
                   <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
@@ -1675,6 +1689,7 @@ export function InvestView() {
                           { id: 'all', label: 'All' },
                           { id: 'buy', label: 'Buys' },
                           { id: 'sell', label: 'Sells' },
+                          { id: 'deposit', label: 'Deposits' },
                           { id: 'dividend', label: 'Divs' },
                         ] as const
                       ).map((f) => (
@@ -1705,12 +1720,26 @@ export function InvestView() {
                   <>
                     <ul className="divide-y divide-[#1f2733]">
                       {tradesData.items.map((t, idx) => {
+                        const isWithdraw =
+                          t.kind === 'deposit' && t.action.toLowerCase().includes('withdraw')
                         const badgeCls =
                           t.kind === 'buy'
                             ? 'bg-[#38bdf8]/15 text-[#38bdf8]'
                             : t.kind === 'sell'
                               ? 'bg-[#e5a54b]/15 text-[#e5a54b]'
-                              : 'bg-[#a78bfa]/15 text-[#a78bfa]'
+                              : t.kind === 'deposit'
+                                ? isWithdraw
+                                  ? 'bg-[#f06464]/15 text-[#f06464]'
+                                  : 'bg-[#22c58b]/15 text-[#22c58b]'
+                                : 'bg-[#a78bfa]/15 text-[#a78bfa]'
+                        const badgeText =
+                          t.kind === 'dividend'
+                            ? 'DIV'
+                            : t.kind === 'deposit'
+                              ? isWithdraw
+                                ? 'WITHDRAW'
+                                : 'DEPOSIT'
+                              : t.kind
                         const nativeCurr: CurrencyCode =
                           t.price_currency === 'GBP' ||
                           t.price_currency === 'USD' ||
@@ -1727,9 +1756,11 @@ export function InvestView() {
                                 <span
                                   className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${badgeCls}`}
                                 >
-                                  {t.kind === 'dividend' ? 'DIV' : t.kind}
+                                  {badgeText}
                                 </span>
-                                <span className="font-semibold text-[#f3f5f7]">{t.ticker}</span>
+                                <span className="font-semibold text-[#f3f5f7]">
+                                  {t.kind === 'deposit' ? t.name || 'Cash Transfer' : t.ticker}
+                                </span>
                                 {effectivePort === 'all' && t.portfolio_name && (
                                   <span className="truncate rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] text-[#98a4b5]">
                                     {t.portfolio_name}
@@ -1737,8 +1768,9 @@ export function InvestView() {
                                 )}
                               </div>
                               <p className="mt-0.5 truncate text-xs tabular-nums text-[#687588]">
-                                {t.date} · {Number(t.shares.toFixed(4))} sh @{' '}
-                                {formatMoney(t.price, nativeCurr)}
+                                {t.kind === 'deposit'
+                                  ? `${t.date} · Cash funding`
+                                  : `${t.date} · ${Number(t.shares.toFixed(4))} sh @ ${formatMoney(t.price, nativeCurr)}`}
                               </p>
                             </div>
                             <div className="shrink-0 text-right tabular-nums">

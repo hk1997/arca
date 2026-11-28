@@ -119,6 +119,8 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
             fmap.setdefault("name", col)
         elif low in ("currency (price / share)", "currency"):
             fmap.setdefault("currency", col)
+        elif low in ("currency (total)",):
+            fmap.setdefault("total_currency", col)
         elif low in ("result", "realized p&l"):
             fmap.setdefault("result", col)
         elif low in ("total", "net amount", "amount"):
@@ -128,11 +130,39 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
 
     txns: list[dict[str, Any]] = []
     for row in reader:
+        action = (row.get(fmap.get("action", "")) or "Market buy").strip()
+        low_act = action.lower()
+        total_val = _parse_float(row.get(fmap.get("total", "")))
+
+        # Capture cash deposits & withdrawals (Trading 212 rows have empty Ticker & Shares)
+        if "deposit" in low_act or "withdraw" in low_act:
+            if abs(total_val) <= 0:
+                continue
+            tot_curr = (
+                row.get(fmap.get("total_currency", ""))
+                or row.get(fmap.get("currency", ""))
+                or "GBP"
+            ).strip().upper()
+            txns.append(
+                {
+                    "external_id": (row.get(fmap.get("external_id", "")) or "").strip(),
+                    "action": action,
+                    "ticker": "CASH",
+                    "name": action,
+                    "shares": 0.0,
+                    "price": 0.0,
+                    "currency": tot_curr if tot_curr in ("GBP", "USD", "INR", "EUR") else "GBP",
+                    "result": 0.0,
+                    "total": abs(total_val),
+                    "executed_at": _parse_iso_date(row.get(fmap.get("date", "")) or ""),
+                }
+            )
+            continue
+
         ticker = clean_ticker(row.get(fmap.get("ticker", "")) or "")
         shares = abs(_parse_float(row.get(fmap.get("shares", ""))))
         if not ticker or shares <= 0:
             continue
-        action = (row.get(fmap.get("action", "")) or "Market buy").strip()
         price = _parse_float(row.get(fmap.get("price", "")))
         raw_curr = (row.get(fmap.get("currency", "")) or "USD").strip()
         if raw_curr in ("GBX", "GBp"):
@@ -149,7 +179,7 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
                 "price": price,
                 "currency": norm_curr if norm_curr in ("GBP", "USD", "INR", "EUR") else "USD",
                 "result": _parse_float(row.get(fmap.get("result", ""))),
-                "total": _parse_float(row.get(fmap.get("total", ""))),
+                "total": total_val,
                 "executed_at": _parse_iso_date(row.get(fmap.get("date", "")) or ""),
             }
         )
@@ -163,6 +193,8 @@ def compute_holdings_from_txns(txns: list[dict[str, Any]]) -> tuple[list[dict[st
 
     for tx in sorted(txns, key=lambda x: x.get("executed_at", "")):
         action = str(tx.get("action", "")).lower()
+        if "deposit" in action or "withdraw" in action or "split" in action:
+            continue
         ticker = str(tx["ticker"]).upper()
         shares = float(tx["shares"])
         price = float(tx["price"])
