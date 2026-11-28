@@ -332,6 +332,39 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     bf = client.post("/api/v1/net-worth/backfill", params={"months": 6})
     assert bf.status_code == 200
     assert bf.json()["created_snapshots"] >= 1
+
+    # Schwab Equity Awards Center 2-row parent/child RSU Lapse CSV (NetSharesDeposited + FMV)
+    schwab_port = client.post(
+        "/api/v1/portfolios",
+        json={"name": "Meta Schwab RSU", "broker": "Charles Schwab"},
+    ).json()
+    schwab_csv = (
+        '"Date","Action","Symbol","Description","Quantity","FeesAndCommissions",'
+        '"DisbursementElection","Amount","AwardDate","AwardId","FairMarketValuePrice",'
+        '"SalePrice","SharesSoldWithheldForTaxes","NetSharesDeposited","Taxes"\n'
+        '"11/15/2026","Lapse","META","Restricted Stock Lapse","4","","","","","","","","","",""\n'
+        '"","","","","","","","","03/20/2026","201915467","$641.69","","2","2","$1,206.38"\n'
+        '"11/15/2026","Lapse","META","Restricted Stock Lapse","18","","","","","","","","","",""\n'
+        '"","","","","","","","","07/21/2025","201846995","$641.69","","9","9","$5,428.70"\n'
+    )
+    sw = client.post(
+        f"/api/v1/portfolios/{schwab_port['id']}/import/csv",
+        files={"file": ("schwab.csv", schwab_csv.encode("utf-8"), "text/csv")},
+    )
+    assert sw.status_code == 200
+    assert sw.json()["imported_transactions"] == 2
+    detail = client.get(f"/api/v1/portfolios/{schwab_port['id']}").json()
+    meta_h = next(h for h in detail["holdings"] if h["ticker"] == "META")
+    assert meta_h["shares"] == 11.0  # NetSharesDeposited (2+9), NOT gross 22!
+    assert meta_h["avg_cost"] == 641.69  # FairMarketValuePrice from child row!
+
+    # Re-importing same Schwab CSV must deduplicate 100% by AwardId
+    sw_dup = client.post(
+        f"/api/v1/portfolios/{schwab_port['id']}/import/csv",
+        files={"file": ("schwab.csv", schwab_csv.encode("utf-8"), "text/csv")},
+    )
+    assert sw_dup.status_code == 200
+    assert sw_dup.json()["imported_transactions"] == 0
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]
 

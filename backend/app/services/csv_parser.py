@@ -343,7 +343,7 @@ def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
 
 
 def parse_broker_csv(content: str) -> list[dict[str, Any]]:
-    """Parse Trading 212, Schwab RSU, or generic broker transaction CSVs."""
+    """Parse Trading 212, Schwab Equity Awards Center (2-row RSU), or generic broker CSVs."""
     if not content.strip():
         return []
 
@@ -366,11 +366,20 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
             fmap.setdefault("action", col)
         elif low in ("ticker", "symbol", "instrument"):
             fmap.setdefault("ticker", col)
-        elif low in ("no. of shares", "quantity", "shares", "net shares", "release quantity"):
-            if "shares" not in fmap or low == "net shares":
-                fmap["shares"] = col
-        elif low in ("price / share", "price", "fairmarketvalueprice", "fmv"):
+        elif low in ("no. of shares", "quantity", "shares", "release quantity"):
+            fmap.setdefault("shares", col)
+        elif low in ("net shares", "netsharesdeposited"):
+            fmap["net_shares"] = col
+        elif low in (
+            "price / share",
+            "price",
+            "fairmarketvalueprice",
+            "vestfairmarketvalue",
+            "fmv",
+        ):
             fmap.setdefault("price", col)
+        elif low in ("saleprice",):
+            fmap.setdefault("sale_price", col)
         elif low in ("time", "time (utc)", "date", "release date", "transaction date"):
             fmap.setdefault("date", col)
         elif low in ("name", "description"):
@@ -385,15 +394,42 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
             fmap.setdefault("total", col)
         elif low in ("id", "transaction id", "reference"):
             fmap.setdefault("external_id", col)
+        elif low in ("awardid",):
+            fmap.setdefault("award_id", col)
+
+    # Schwab Equity Awards Center splits each RSU Lapse / Deposit across a parent row
+    # (Date, Action, Symbol, Quantity) followed by a child detail row (blank Date/Symbol,
+    # carrying AwardId, FairMarketValuePrice / VestFairMarketValue, NetSharesDeposited).
+    raw_rows = list(reader)
+    merged_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        has_date = bool((row.get(fmap.get("date", "")) or "").strip())
+        has_sym = bool((row.get(fmap.get("ticker", "")) or "").strip())
+        has_act = bool((row.get(fmap.get("action", "")) or "").strip())
+        if not has_date and not has_sym and not has_act and merged_rows:
+            parent = merged_rows[-1]
+            for k, v in row.items():
+                if k and v and str(v).strip() and not str(parent.get(k) or "").strip():
+                    parent[k] = v
+        else:
+            merged_rows.append(dict(row))
 
     txns: list[dict[str, Any]] = []
-    for row in reader:
+    for row in merged_rows:
         action = (row.get(fmap.get("action", "")) or "Market buy").strip()
         low_act = action.lower()
+        if "tax withholding" in low_act:
+            continue
+
+        ticker = clean_ticker(row.get(fmap.get("ticker", "")) or "")
+        gross_shares = abs(_parse_float(row.get(fmap.get("shares", ""))))
+        net_shares = abs(_parse_float(row.get(fmap.get("net_shares", ""))))
+        shares = net_shares if net_shares > 0 else gross_shares
         total_val = _parse_float(row.get(fmap.get("total", "")))
 
-        # Capture cash deposits & withdrawals (Trading 212 rows have empty Ticker & Shares)
-        if "deposit" in low_act or "withdraw" in low_act:
+        # Capture cash deposits & withdrawals ONLY when there is no stock ticker/shares
+        # (Trading 212 cash rows have empty Ticker & Shares; Schwab RSU "Deposit" has Ticker+Shares)
+        if ("deposit" in low_act or "withdraw" in low_act) and not ticker and shares <= 0:
             if abs(total_val) <= 0:
                 continue
             tot_curr = (
@@ -417,28 +453,67 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
             )
             continue
 
-        ticker = clean_ticker(row.get(fmap.get("ticker", "")) or "")
-        shares = abs(_parse_float(row.get(fmap.get("shares", ""))))
+        # Capture stock cash dividends even when shares == 0 (e.g. Schwab Dividend rows)
+        if "dividend" in low_act and ticker and shares <= 0 and abs(total_val) > 0:
+            exec_date = _parse_iso_date(row.get(fmap.get("date", "")) or "")
+            raw_curr = (row.get(fmap.get("currency", "")) or "USD").strip().upper()
+            ext_id = (row.get(fmap.get("external_id", "")) or "").strip()
+            if not ext_id:
+                ext_id = f"div_{exec_date}_{ticker}_{abs(total_val):.2f}"
+            txns.append(
+                {
+                    "external_id": ext_id,
+                    "action": action,
+                    "ticker": ticker,
+                    "name": (row.get(fmap.get("name", "")) or ticker).strip(),
+                    "shares": 0.0,
+                    "price": 0.0,
+                    "currency": raw_curr if raw_curr in ("GBP", "USD", "INR", "EUR") else "USD",
+                    "result": 0.0,
+                    "total": abs(total_val),
+                    "executed_at": exec_date,
+                }
+            )
+            continue
+
         if not ticker or shares <= 0:
             continue
+
         price = _parse_float(row.get(fmap.get("price", "")))
+        if price <= 0 and "sale_price" in fmap:
+            price = _parse_float(row.get(fmap["sale_price"]))
+
         raw_curr = (row.get(fmap.get("currency", "")) or "USD").strip()
         if raw_curr in ("GBX", "GBp"):
             price = price / 100.0
             raw_curr = "GBP"
         norm_curr = raw_curr.upper()
+        exec_date = _parse_iso_date(row.get(fmap.get("date", "")) or "")
+
+        ext_id = (row.get(fmap.get("external_id", "")) or "").strip()
+        award_id = (row.get(fmap.get("award_id", "")) or "").strip()
+        if not ext_id and award_id:
+            ext_id = f"schwab_{exec_date}_{ticker}_{award_id}_{shares:.4f}"
+
+        computed_total = abs(total_val) if abs(total_val) > 0 else round(shares * price, 2)
+        # Normalize Schwab RSU "Deposit" / "Lapse" action labels so merge/trades treat them as buys
+        norm_action = (
+            "RSU Vest"
+            if ("lapse" in low_act or ("deposit" in low_act and ticker and shares > 0))
+            else action
+        )
         txns.append(
             {
-                "external_id": (row.get(fmap.get("external_id", "")) or "").strip(),
-                "action": action,
+                "external_id": ext_id,
+                "action": norm_action,
                 "ticker": ticker,
                 "name": (row.get(fmap.get("name", "")) or ticker).strip(),
                 "shares": shares,
                 "price": price,
                 "currency": norm_curr if norm_curr in ("GBP", "USD", "INR", "EUR") else "USD",
                 "result": _parse_float(row.get(fmap.get("result", ""))),
-                "total": total_val,
-                "executed_at": _parse_iso_date(row.get(fmap.get("date", "")) or ""),
+                "total": computed_total,
+                "executed_at": exec_date,
             }
         )
     return txns
