@@ -3,7 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Any
 
-from app.services.market import convert_amount, get_1y_daily_closes, get_fx_rates
+from app.services.market import (
+    convert_amount,
+    get_1y_daily_closes,
+    get_5y_daily_closes,
+    get_fx_rates,
+)
 
 TRADING_DAYS = 252
 RISK_FREE_RATE = 0.045  # 4.5% annualized risk-free benchmark
@@ -182,17 +187,30 @@ def compute_portfolio_analytics(
     weights = {tk: v / total_val for tk, v in ticker_val.items()}
     top3_weight_pct = round(sum(sorted(weights.values(), reverse=True)[:3]) * 100.0, 1)
 
-    # 2. Fetch benchmarks first (3 calls in parallel) to get authoritative trading calendar
+    # 2. Fetch 5Y benchmarks first (3 calls in parallel) for both 1Y TWR calendar and multi-year PME
     bench_syms = ["^GSPC", "^IXIC", "^FTSE"]
-    hist_map: dict[str, dict[str, float]] = {}
+    bench_5y: dict[str, dict[str, float]] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futs = {sym: pool.submit(get_1y_daily_closes, sym) for sym in bench_syms}
+        futs = {sym: pool.submit(get_5y_daily_closes, sym) for sym in bench_syms}
         for sym, fut in futs.items():
-            hist_map[sym] = fut.result()
+            bench_5y[sym] = fut.result()
 
-    sp_map = hist_map.get("^GSPC", {})
-    nasdaq_map = hist_map.get("^IXIC", {})
-    ftse_map = hist_map.get("^FTSE", {})
+    hist_map: dict[str, dict[str, float]] = {}
+    sp_full = bench_5y.get("^GSPC", {})
+    nasdaq_full = bench_5y.get("^IXIC", {})
+    ftse_full = bench_5y.get("^FTSE", {})
+
+    # Slice trailing ~252 trading days for 1Y TWR calendar & curves
+    sp_dates_full = sorted(sp_full.keys())
+    if len(sp_dates_full) >= 252:
+        cutoff_1y = sp_dates_full[-252]
+    else:
+        cutoff_1y = sp_dates_full[0] if sp_dates_full else ""
+    sp_map = {d: v for d, v in sp_full.items() if d >= cutoff_1y} if cutoff_1y else sp_full
+    nasdaq_map = (
+        {d: v for d, v in nasdaq_full.items() if d >= cutoff_1y} if cutoff_1y else nasdaq_full
+    )
+    ftse_map = {d: v for d, v in ftse_full.items() if d >= cutoff_1y} if cutoff_1y else ftse_full
     calendar_dates = sorted(sp_map.keys()) if len(sp_map) >= 10 else []
 
     if len(calendar_dates) < 10:
@@ -395,8 +413,9 @@ def compute_portfolio_analytics(
     beta_nasdaq = _beta(port_rets, nasdaq_rets)
     alpha = ann_return - (RISK_FREE_RATE + beta_sp * (sp_ann - RISK_FREE_RATE))
 
-    # 7. Compute Money-Weighted Annualized Return (XIRR) from all historical cash flows
-    cfs: list[tuple[date, float]] = []
+    # 7. Compute Money-Weighted Annualized Return (XIRR) & Public Market Equivalent (PME)
+    # "What if every exact buy/sell cash flow had been invested in S&P 500 / NASDAQ / FTSE 100?"
+    cfs_dated: list[tuple[str, date, float]] = []
     tickers_with_buys: set[str] = set()
     for tx in tx_list:
         d_str = str(tx.get("executed_at") or "")[:10]
@@ -421,16 +440,17 @@ def compute_portfolio_analytics(
         if amt_conv <= 0:
             continue
         if "dividend" in act or "sell" in act:
-            cfs.append((d_obj, abs(amt_conv)))
+            cfs_dated.append((d_str, d_obj, abs(amt_conv)))
         elif "buy" in act or "vest" in act:
-            cfs.append((d_obj, -abs(amt_conv)))
+            cfs_dated.append((d_str, d_obj, -abs(amt_conv)))
             if tk:
                 tickers_with_buys.add(tk)
 
     # For holdings migrated without historical buy TX# rows (e.g. legacy RSU lots),
-    # seed their cost basis at the start of the window so XIRR never counts them as free inflows.
+    # seed their cost basis at the start of the 1Y window so XIRR/PME stay honest.
+    start_str = twr_dates[0]
     try:
-        start_date_obj = date.fromisoformat(twr_dates[0])
+        start_date_obj = date.fromisoformat(start_str)
     except ValueError:
         start_date_obj = date.today()
     for h in holdings:
@@ -438,18 +458,83 @@ def compute_portfolio_analytics(
         if tk not in tickers_with_buys:
             cost_val = float(h.get("cost_basis") or 0.0)
             if cost_val > 0:
-                cfs.append((start_date_obj, -cost_val))
+                cfs_dated.append((start_str, start_date_obj, -cost_val))
 
+    end_str = twr_dates[-1]
+    try:
+        end_date_obj = date.fromisoformat(end_str)
+    except ValueError:
+        end_date_obj = date.today()
+
+    cfs_only = [(d_obj, amt) for _, d_obj, amt in cfs_dated]
     xirr_val: float | None = None
-    if cfs:
-        try:
-            end_date_obj = date.fromisoformat(twr_dates[-1])
-        except ValueError:
-            end_date_obj = date.today()
-        cfs.append((end_date_obj, total_val))
-        raw_xirr = _compute_xirr(cfs)
+    if cfs_only:
+        raw_xirr = _compute_xirr([*cfs_only, (end_date_obj, total_val)])
         if raw_xirr is not None:
             xirr_val = round(raw_xirr, 2)
+
+    def _bench_px_on(bmap: dict[str, float], target_d: str) -> float:
+        if not bmap:
+            return 0.0
+        if target_d in bmap:
+            return bmap[target_d]
+        prior = [k for k in bmap if k <= target_d]
+        return bmap[max(prior)] if prior else bmap[min(bmap.keys())]
+
+    net_deployed = round(sum(-amt for _, _, amt in cfs_dated), 2)
+    first_cf_date = min((d for d, _, _ in cfs_dated), default="")
+    pme_benchmarks: list[dict[str, Any]] = []
+    if cfs_dated:
+        for b_id, b_name, b_map in (
+            ("sp500", "S&P 500", sp_full),
+            ("nasdaq", "NASDAQ", nasdaq_full),
+            ("ftse100", "FTSE 100", ftse_full),
+        ):
+            if len(b_map) < 10:
+                continue
+            end_px = _bench_px_on(b_map, end_str)
+            if end_px <= 0:
+                continue
+            units = 0.0
+            for d_str, _, amt in sorted(cfs_dated, key=lambda x: x[0]):
+                px = _bench_px_on(b_map, d_str)
+                if px > 0:
+                    units += (-amt) / px
+            sim_val = round(units * end_px, 2)
+            sim_profit = round(sim_val - net_deployed, 2)
+            wealth_diff = round(total_val - sim_val, 2)
+            b_xirr: float | None = None
+            if sim_val > 0:
+                raw_b_xirr = _compute_xirr([*cfs_only, (end_date_obj, sim_val)])
+                if raw_b_xirr is not None:
+                    b_xirr = round(raw_b_xirr, 2)
+            xirr_diff = (
+                round(xirr_val - b_xirr, 2)
+                if (xirr_val is not None and b_xirr is not None)
+                else None
+            )
+            pme_benchmarks.append(
+                {
+                    "id": b_id,
+                    "name": b_name,
+                    "simulated_value": sim_val,
+                    "simulated_profit": sim_profit,
+                    "wealth_diff": wealth_diff,
+                    "xirr_pct": b_xirr,
+                    "xirr_diff_pct": xirr_diff,
+                }
+            )
+
+    pme_block: dict[str, Any] = {
+        "currency": currency,
+        "has_data": bool(pme_benchmarks),
+        "first_cashflow_date": first_cf_date,
+        "net_deployed": net_deployed,
+        "portfolio_value": round(total_val, 2),
+        "portfolio_profit": round(total_val - net_deployed, 2),
+        "portfolio_xirr_pct": xirr_val,
+        "benchmarks": pme_benchmarks,
+    }
 
     # Downsample chart series to ~12 crisp evenly spaced points for mobile readability
     step = max(1, len(twr_dates) // 12)
@@ -488,6 +573,7 @@ def compute_portfolio_analytics(
             "nasdaq": [round(nasdaq_index[i], 2) for i in sample_idx],
             "ftse100": [round(ftse_index[i], 2) for i in sample_idx],
         },
+        "pme": pme_block,
         "methodology": {
             "mode": "twr_cashflow_adjusted",
             "start_date": twr_dates[0],

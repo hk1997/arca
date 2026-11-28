@@ -162,13 +162,13 @@ def get_live_quote(ticker: str, fallback_price: float = 0.0) -> dict[str, Any]:
     return result
 
 
-def get_1y_daily_closes(ticker: str) -> dict[str, float]:
-    """Fetch 1-year daily closing prices {YYYY-MM-DD: close} with 6h DynamoDB TTL cache."""
+def _fetch_daily_closes(ticker: str, range_str: str, cache_pk: str) -> dict[str, float]:
+    """Fetch daily adjusted closing prices {YYYY-MM-DD: close} with 6h DynamoDB TTL cache."""
     from datetime import UTC, datetime
 
     sym = ticker.strip().upper()
     now = int(time.time())
-    cached = get_item("CACHE#HIST1Y", sym)
+    cached = get_item(cache_pk, sym)
     if cached and int(cached.get("ttl", 0)) > now and isinstance(cached.get("closes"), dict):
         return {str(k): float(v) for k, v in cached["closes"].items()}
 
@@ -177,9 +177,9 @@ def get_1y_daily_closes(ticker: str) -> dict[str, float]:
         try:
             resp = httpx.get(
                 f"https://query1.finance.yahoo.com/v8/finance/chart/{candidate}",
-                params={"interval": "1d", "range": "1y"},
+                params={"interval": "1d", "range": range_str},
                 headers={"User-Agent": "ArcaFinance/1.0"},
-                timeout=5.0,
+                timeout=6.0,
             )
             if resp.status_code != 200:
                 continue
@@ -208,7 +208,7 @@ def get_1y_daily_closes(ticker: str) -> dict[str, float]:
             if len(closes) >= 20:
                 put_item(
                     {
-                        "pk": "CACHE#HIST1Y",
+                        "pk": cache_pk,
                         "sk": sym,
                         "closes": closes,
                         "ttl": now + HIST_TTL_SECONDS,
@@ -219,3 +219,13 @@ def get_1y_daily_closes(ticker: str) -> dict[str, float]:
             continue
 
     return {}
+
+
+def get_1y_daily_closes(ticker: str) -> dict[str, float]:
+    """Fetch 1-year daily adjusted closing prices {YYYY-MM-DD: close}."""
+    return _fetch_daily_closes(ticker, "1y", "CACHE#HIST1Y")
+
+
+def get_5y_daily_closes(ticker: str) -> dict[str, float]:
+    """Fetch 5-year daily adjusted closing prices {YYYY-MM-DD: close} for PME benchmarks."""
+    return _fetch_daily_closes(ticker, "5y", "CACHE#HIST5Y")

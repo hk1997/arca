@@ -59,6 +59,24 @@ interface PortfolioAnalyticsResponse {
     nasdaq: number[]
     ftse100: number[]
   }
+  pme?: {
+    currency: string
+    has_data: boolean
+    first_cashflow_date: string
+    net_deployed: number
+    portfolio_value: number
+    portfolio_profit: number
+    portfolio_xirr_pct: number | null
+    benchmarks: Array<{
+      id: string
+      name: string
+      simulated_value: number
+      simulated_profit: number
+      wealth_diff: number
+      xirr_pct: number | null
+      xirr_diff_pct: number | null
+    }>
+  }
   methodology?: {
     mode?: string
     start_date: string
@@ -928,6 +946,124 @@ export function InvestView() {
                   </div>
                 </div>
               </section>
+
+              {/* Money-Weighted Same-Deposits Benchmark (Public Market Equivalent) */}
+              {analytics?.pme?.has_data && (
+                <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold">
+                        Same Deposits vs Index (Money-Weighted PME)
+                      </h2>
+                      <p className="mt-0.5 text-[11px] text-[#687588]">
+                        If every exact buy &amp; sell since{' '}
+                        {analytics.pme.first_cashflow_date || 'inception'} had gone into an index
+                        instead
+                      </p>
+                    </div>
+                    <div className="text-right text-[11px] tabular-nums text-[#98a4b5]">
+                      <span>Net deployed </span>
+                      <strong className="text-[#f3f5f7]">
+                        {formatMoney(analytics.pme.net_deployed, currency)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {/* Portfolio baseline reference row */}
+                  <div className="mt-3.5 flex items-center justify-between rounded-lg border border-[#22c58b]/25 bg-[#22c58b]/8 px-3.5 py-2.5 text-xs tabular-nums">
+                    <div>
+                      <span className="font-semibold text-[#f3f5f7]">Your Portfolio</span>
+                      <span className="ml-2 text-[#98a4b5]">
+                        Profit{' '}
+                        <strong
+                          className={
+                            analytics.pme.portfolio_profit >= 0
+                              ? 'text-[#22c58b]'
+                              : 'text-[#f06464]'
+                          }
+                        >
+                          {formatMoney(analytics.pme.portfolio_profit, currency, { signed: true })}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-sm font-semibold text-[#f3f5f7]">
+                        {formatMoney(analytics.pme.portfolio_value, currency)}
+                      </span>
+                      {analytics.pme.portfolio_xirr_pct !== null && (
+                        <span className="ml-2 text-[11px] font-semibold text-[#22c58b]">
+                          {analytics.pme.portfolio_xirr_pct >= 0 ? '+' : ''}
+                          {analytics.pme.portfolio_xirr_pct.toFixed(1)}% p.a.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Benchmark PME rows */}
+                  <ul className="mt-2.5 divide-y divide-[#1f2733] rounded-lg border border-[#1f2733] bg-[#090b0e]">
+                    {analytics.pme.benchmarks.map((b) => {
+                      const dotColor =
+                        b.id === 'sp500'
+                          ? '#e5a54b'
+                          : b.id === 'nasdaq'
+                            ? '#38bdf8'
+                            : '#98a4b5'
+                      const beat = b.wealth_diff >= 0
+                      return (
+                        <li
+                          key={b.id}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 text-xs tabular-nums"
+                        >
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span
+                                className="h-2 w-2 rounded-full"
+                                style={{ backgroundColor: dotColor }}
+                              />
+                              <span className="font-semibold text-[#f3f5f7]">
+                                If in {b.name}
+                              </span>
+                              {b.xirr_pct !== null && (
+                                <span className="text-[11px] text-[#687588]">
+                                  ({b.xirr_pct >= 0 ? '+' : ''}
+                                  {b.xirr_pct.toFixed(1)}% p.a.)
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 pl-4 text-[11px] text-[#687588]">
+                              Value {formatMoney(b.simulated_value, currency)} · Profit{' '}
+                              {formatMoney(b.simulated_profit, currency, { signed: true })}
+                            </p>
+                          </div>
+
+                          <div className="text-right">
+                            <span
+                              className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                beat
+                                  ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                                  : 'bg-[#f06464]/15 text-[#f06464]'
+                              }`}
+                            >
+                              {beat ? 'Beat by ' : 'Lag by '}
+                              {formatMoney(b.wealth_diff, currency, { signed: true })}
+                            </span>
+                            {b.xirr_diff_pct !== null && (
+                              <p
+                                className={`mt-0.5 text-[10px] font-medium ${
+                                  b.xirr_diff_pct >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                                }`}
+                              >
+                                {b.xirr_diff_pct >= 0 ? '+' : ''}
+                                {b.xirr_diff_pct.toFixed(1)}% p.a. alpha
+                              </p>
+                            )}
+                          </div>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </section>
+              )}
 
               {/* Time-Weighted Performance Comparison Chart */}
               <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
