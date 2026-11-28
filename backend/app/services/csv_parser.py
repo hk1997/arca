@@ -40,12 +40,192 @@ def _parse_iso_date(raw: str) -> str:
     return datetime.now(UTC).strftime("%Y-%m-%d")
 
 
-def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
-    """Parse generic bank/card CSV statements into normalized expense rows."""
+_HSBC_DATE_RE = re.compile(r"^\d{2}/\d{2}/\d{4}$")
+
+
+def _classify_hsbc_description(raw_desc: str, signed_amount: float) -> tuple[str, str, str]:
+    """Classify HSBC UK transaction description into (clean_desc, tx_type, category)."""
+    desc = " ".join(raw_desc.strip().split())
+    upper = desc.upper()
+
+    # Interest credits (e.g. "GROSS INTEREST TO 31OCT2026 INT", "ADDED GROSS INT INT")
+    if "INTEREST" in upper or "GROSS INT" in upper or upper.endswith(" INT"):
+        cleaned = re.sub(r"\s+INT$", "", desc, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"\s+INT$", "", cleaned, flags=re.IGNORECASE).strip()
+        return cleaned.title() if cleaned.isupper() else cleaned, "income", "Interest"
+
+    # Internal / Internet / Mobile transfers (e.g. "401664 71794124 INTERNET TRANSFER TFR")
+    if "TRANSFER" in upper or upper.endswith(" TFR"):
+        tx_type = "transfer_in" if signed_amount >= 0 else "transfer_out"
+        cleaned = re.sub(r"\s+TFR$", "", desc, flags=re.IGNORECASE).strip()
+        m = re.match(r"^(\d{6}\s+\d{8})\s+(.*)$", cleaned)
+        if m:
+            label = m.group(2).title() if m.group(2).isupper() else m.group(2)
+            cleaned = f"{label} ({m.group(1)})"
+        elif cleaned.isupper():
+            cleaned = cleaned.title()
+        return cleaned, tx_type, "Transfer"
+
+    # Credits / Salary / Faster payments in
+    if upper.endswith(" CR") and signed_amount > 0:
+        cleaned = re.sub(r"\s+CR$", "", desc, flags=re.IGNORECASE).strip()
+        return cleaned, "income", "Income"
+
+    # Standing orders, Direct Debits, Bill payments, ATM, Card (VIS / ))) )
+    if upper.endswith(" DD"):
+        cleaned = re.sub(r"\s+DD$", "", desc, flags=re.IGNORECASE).strip()
+        return cleaned, "expense" if signed_amount < 0 else "income", "Direct Debit"
+    if upper.endswith(" SO"):
+        cleaned = re.sub(r"\s+SO$", "", desc, flags=re.IGNORECASE).strip()
+        return cleaned, "expense" if signed_amount < 0 else "income", "Standing Order"
+    if upper.endswith(" BP"):
+        cleaned = re.sub(r"\s+BP$", "", desc, flags=re.IGNORECASE).strip()
+        return cleaned, "expense" if signed_amount < 0 else "income", "Bill Payment"
+    if upper.endswith(" ATM"):
+        cleaned = re.sub(r"\s+ATM$", "", desc, flags=re.IGNORECASE).strip()
+        return cleaned, "expense" if signed_amount < 0 else "income", "Cash"
+
+    cleaned = re.sub(r"\s+(VIS|\)\)\)|DR)$", "", desc, flags=re.IGNORECASE).strip()
+    tx_type = "income" if signed_amount >= 0 else "expense"
+    return cleaned, tx_type, "Income" if signed_amount >= 0 else "General"
+
+
+def _is_headerless_hsbc_rows(raw_rows: list[list[str]]) -> bool:
+    """Detect HSBC UK headerless 3-column CSV: [DD/MM/YYYY, Description, Signed Amount]."""
+    non_empty = [r for r in raw_rows if any(c.strip() for c in r)]
+    if not non_empty:
+        return False
+    first = non_empty[0]
+    if len(first) < 3:
+        return False
+    date_ok = bool(_HSBC_DATE_RE.match(first[0].strip()))
+    amt_str = first[2].strip()
+    amt_ok = bool(re.match(r"^[+-]?[\d,]+(\.\d+)?$", amt_str))
+    return date_ok and amt_ok
+
+
+def parse_bank_statement_csv(
+    content: str,
+    default_currency: str = "GBP",
+) -> list[dict[str, Any]]:
+    """Parse bank account statements (HSBC UK headerless 3-col or standard headered CSVs).
+
+    Preserves signed amounts, transfers, interest, income, and debits for Account Ledger import.
+    """
     if not content.strip():
         return []
 
-    reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff")))
+    cleaned_content = content.lstrip("\ufeff")
+    raw_rows = list(csv.reader(io.StringIO(cleaned_content)))
+    if not raw_rows:
+        return []
+
+    results: list[dict[str, Any]] = []
+    if _is_headerless_hsbc_rows(raw_rows):
+        for r in raw_rows:
+            if len(r) < 3 or not r[0].strip():
+                continue
+            raw_date, raw_desc, raw_amt = r[0].strip(), r[1].strip(), r[2].strip()
+            if not _HSBC_DATE_RE.match(raw_date):
+                continue
+            signed = _parse_float(raw_amt)
+            if not raw_desc or signed == 0.0:
+                continue
+            iso_date = _parse_iso_date(raw_date)
+            clean_desc, tx_type, cat = _classify_hsbc_description(raw_desc, signed)
+            results.append(
+                {
+                    "date": iso_date,
+                    "month": iso_date[:7],
+                    "description": clean_desc,
+                    "raw_description": raw_desc,
+                    "amount": round(signed, 2),
+                    "transaction_type": tx_type,
+                    "category": cat,
+                    "currency": default_currency.upper(),
+                }
+            )
+        return results
+
+    # Fallback: standard headered bank statement CSV
+    reader = csv.DictReader(io.StringIO(cleaned_content))
+    if not reader.fieldnames:
+        return []
+
+    col_map: dict[str, str] = {}
+    for col in reader.fieldnames:
+        low = col.strip().lower()
+        if low in ("date", "transaction date", "posted date", "time"):
+            col_map.setdefault("date", col)
+        elif low in ("description", "merchant", "name", "payee", "details", "narrative"):
+            col_map.setdefault("description", col)
+        elif low in ("amount", "value", "gbp", "total"):
+            col_map.setdefault("amount", col)
+        elif low in ("debit", "money out", "paid out"):
+            col_map.setdefault("debit", col)
+        elif low in ("credit", "money in", "paid in"):
+            col_map.setdefault("credit", col)
+        elif low in ("category",):
+            col_map.setdefault("category", col)
+        elif low in ("currency",):
+            col_map.setdefault("currency", col)
+
+    for row in reader:
+        raw_desc = (row.get(col_map.get("description", "")) or "").strip()
+        if not raw_desc:
+            continue
+        if "amount" in col_map:
+            signed = _parse_float(row.get(col_map["amount"]))
+        else:
+            credit = abs(_parse_float(row.get(col_map.get("credit", ""))))
+            debit = abs(_parse_float(row.get(col_map.get("debit", ""))))
+            signed = credit - debit
+        if signed == 0.0:
+            continue
+        iso_date = _parse_iso_date(row.get(col_map.get("date", "")) or "")
+        clean_desc, tx_type, inferred_cat = _classify_hsbc_description(raw_desc, signed)
+        csv_cat = (row.get(col_map.get("category", "")) or "").strip()
+        curr = (
+            row.get(col_map.get("currency", "")) or default_currency
+        ).strip().upper()[:3] or default_currency.upper()
+        results.append(
+            {
+                "date": iso_date,
+                "month": iso_date[:7],
+                "description": clean_desc,
+                "raw_description": raw_desc,
+                "amount": round(signed, 2),
+                "transaction_type": tx_type,
+                "category": csv_cat or inferred_cat,
+                "currency": curr,
+            }
+        )
+    return results
+
+
+def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
+    """Parse generic bank/card CSV statements (including headerless HSBC UK) into expense rows."""
+    if not content.strip():
+        return []
+
+    cleaned_content = content.lstrip("\ufeff")
+    raw_rows = list(csv.reader(io.StringIO(cleaned_content)))
+    if _is_headerless_hsbc_rows(raw_rows):
+        stmt = parse_bank_statement_csv(cleaned_content, default_currency="GBP")
+        return [
+            {
+                "date": r["date"],
+                "month": r["month"],
+                "merchant": r["description"],
+                "amount": abs(r["amount"]),
+                "currency": r["currency"],
+                "category": "" if r["category"] == "General" else r["category"],
+            }
+            for r in stmt
+            if r["amount"] < 0
+        ]
+
+    reader = csv.DictReader(io.StringIO(cleaned_content))
     if not reader.fieldnames:
         return []
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { ArrowRightLeft, Camera, ChevronRight, Plus, Trash2, TrendingUp, X } from 'lucide-react'
+import { ArrowRightLeft, Camera, ChevronRight, Loader2, Plus, Trash2, TrendingUp, Upload, X } from 'lucide-react'
 import { OwnerChip } from '../components/OwnerChip'
 import { SparklineChart } from '../components/SparklineChart'
 import {
@@ -41,6 +41,7 @@ export function WealthView() {
     deleteAccount,
     loadAccountTransactions,
     addAccountTransaction,
+    uploadAccountStatementCsv,
     runAutomationNow,
   } = useArca()
 
@@ -56,13 +57,16 @@ export function WealthView() {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [savingEdit, setSavingEdit] = useState(false)
 
-  // Manual ledger entry inside drawer
+  // Manual ledger entry + statement CSV import inside drawer
   const [txOpen, setTxOpen] = useState(false)
   const [txType, setTxType] = useState<'income' | 'expense'>('income')
   const [txAmount, setTxAmount] = useState('')
   const [txDesc, setTxDesc] = useState('')
   const [txCat, setTxCat] = useState('Salary')
   const [savingTx, setSavingTx] = useState(false)
+  const [uploadingStmt, setUploadingStmt] = useState(false)
+  const [applyStmtBalance, setApplyStmtBalance] = useState(false)
+  const [stmtStatus, setStmtStatus] = useState<string | null>(null)
 
   const [addOpen, setAddOpen] = useState(false)
   const [savingAcc, setSavingAcc] = useState(false)
@@ -83,6 +87,8 @@ export function WealthView() {
     setEditBalance(String(selectedAccount.balance))
     setConfirmDelete(false)
     setTxOpen(false)
+    setStmtStatus(null)
+    setApplyStmtBalance(false)
     setLoadingTxns(true)
     void loadAccountTransactions(selectedAccount.id)
       .then(setSelectedTxns)
@@ -249,6 +255,34 @@ export function WealthView() {
       setSavingTx(false)
     }
   }
+
+  const handleImportStatementCsv = async (file: File | undefined) => {
+    if (!selectedAccount || !file || uploadingStmt) return
+    setUploadingStmt(true)
+    setStmtStatus(null)
+    try {
+      const msg = await uploadAccountStatementCsv(selectedAccount.id, file, applyStmtBalance)
+      setStmtStatus(msg)
+      const refreshed = await loadAccountTransactions(selectedAccount.id)
+      setSelectedTxns(refreshed)
+    } catch (err: unknown) {
+      setStmtStatus(err instanceof Error ? err.message : 'Statement import failed')
+    } finally {
+      setUploadingStmt(false)
+    }
+  }
+
+  const ledgerStats = useMemo(() => {
+    let totalIn = 0
+    let totalOut = 0
+    let interest = 0
+    for (const tx of selectedTxns) {
+      if (tx.amount >= 0) totalIn += tx.amount
+      else totalOut += Math.abs(tx.amount)
+      if (tx.category.toLowerCase() === 'interest') interest += tx.amount
+    }
+    return { totalIn, totalOut, interest }
+  }, [selectedTxns])
 
   return (
     <div className="space-y-5">
@@ -834,20 +868,82 @@ export function WealthView() {
               </div>
             </form>
 
-            {/* Manual Ledger Entry Section */}
-            <div className="mt-5 flex items-center justify-between">
+            {/* Manual Ledger Entry + Bank Statement CSV Import (HSBC UK / Generic) */}
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#687588]">
-                Recent Ledger Entries
+                Account Ledger ({selectedTxns.length})
               </h3>
-              <button
-                type="button"
-                onClick={() => setTxOpen((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] hover:underline"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {txOpen ? 'Cancel' : 'Log Entry'}
-              </button>
+              <div className="flex items-center gap-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1 text-[11px] font-medium text-[#f3f5f7] hover:border-[#2d3848]">
+                  {uploadingStmt ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-[#22c58b]" />
+                  ) : (
+                    <Upload className="h-3 w-3 text-[#22c58b]" />
+                  )}
+                  {uploadingStmt ? 'Importing...' : 'Import CSV'}
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    disabled={uploadingStmt}
+                    className="sr-only"
+                    onChange={(e) => {
+                      void handleImportStatementCsv(e.target.files?.[0])
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setTxOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] hover:underline"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {txOpen ? 'Cancel' : 'Log Entry'}
+                </button>
+              </div>
             </div>
+
+            <label className="mt-2 flex items-center justify-between rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-[11px] text-[#98a4b5]">
+              <span>Apply CSV net change to balance (off for historical backfills)</span>
+              <input
+                type="checkbox"
+                checked={applyStmtBalance}
+                onChange={(e) => setApplyStmtBalance(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#22c58b]"
+              />
+            </label>
+
+            {stmtStatus && (
+              <p
+                role="status"
+                className="mt-2 rounded-lg border border-[#22c58b]/30 bg-[#22c58b]/10 px-3 py-2 text-[11px] text-[#f3f5f7]"
+              >
+                {stmtStatus}
+              </p>
+            )}
+
+            {selectedTxns.length > 0 && (
+              <div className="mt-2.5 grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                <div className="rounded-lg bg-[#090b0e] p-2">
+                  <p className="text-[#687588]">Total In</p>
+                  <p className="mt-0.5 font-semibold text-[#22c58b]">
+                    {formatMoney(ledgerStats.totalIn, selectedAccount.currency, { compact: true })}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-[#090b0e] p-2">
+                  <p className="text-[#687588]">Total Out</p>
+                  <p className="mt-0.5 font-semibold text-[#f3f5f7]">
+                    {formatMoney(ledgerStats.totalOut, selectedAccount.currency, { compact: true })}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-[#090b0e] p-2">
+                  <p className="text-[#687588]">Interest</p>
+                  <p className="mt-0.5 font-semibold text-[#38bdf8]">
+                    {formatMoney(ledgerStats.interest, selectedAccount.currency)}
+                  </p>
+                </div>
+              </div>
+            )}
 
             {txOpen && (
               <form

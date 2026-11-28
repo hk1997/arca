@@ -58,6 +58,38 @@ def test_accounts_transfer_and_net_worth_snapshot(client: TestClient) -> None:
     assert len(history) >= 1
     assert history[-1]["net_worth_gbp"] == 6500.0
 
+    # HSBC UK headerless 3-column CSV import (Bonus Saver / Savings format)
+    hsbc_csv = (
+        '26/11/2026,401664 71794124 INTERNET TRANSFER TFR,"-2,000.00"\n'
+        '01/11/2026,GROSS INTEREST TO 31OCT2026 INT,24.69\n'
+        '15/10/2026,401664 71794124 INTERNET TRANSFER TFR,"5,000.00"\n'
+        '01/10/2026,ADDED GROSS INT INT,46.11\n'
+    )
+    stmt = client.post(
+        f"/api/v1/accounts/{acc2['id']}/import/csv",
+        files={"file": ("TransactionHistory.csv", hsbc_csv.encode("utf-8"), "text/csv")},
+    )
+    assert stmt.status_code == 200
+    sdata = stmt.json()
+    assert sdata["imported"] == 4
+    assert sdata["skipped_duplicates"] == 0
+    assert sdata["interest_earned"] == 70.8
+    assert sdata["total_in"] == 5070.8
+    assert sdata["total_out"] == 2000.0
+
+    # Re-uploading identical HSBC statement deduplicates 100%
+    stmt_dup = client.post(
+        f"/api/v1/accounts/{acc2['id']}/import/csv",
+        files={"file": ("TransactionHistory.csv", hsbc_csv.encode("utf-8"), "text/csv")},
+    )
+    assert stmt_dup.status_code == 200
+    assert stmt_dup.json()["imported"] == 0
+    assert stmt_dup.json()["skipped_duplicates"] == 4
+
+    txns = client.get(f"/api/v1/accounts/{acc2['id']}/transactions").json()
+    assert any(t["category"] == "Interest" and t["amount"] == 24.69 for t in txns)
+    assert any(t["transaction_type"] == "transfer_out" and t["amount"] == -2000.0 for t in txns)
+
 
 def test_expenses_csv_upload_and_regex_rules(client: TestClient) -> None:
     rule = client.post(

@@ -1,9 +1,10 @@
+import hashlib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
@@ -14,6 +15,7 @@ from app.models import (
     TransferCreate,
     utc_now_iso,
 )
+from app.services.csv_parser import parse_bank_statement_csv
 from app.services.market import convert_amount, get_fx_rates, get_live_quote
 
 router = APIRouter(prefix="/api/v1", tags=["wealth"])
@@ -216,6 +218,117 @@ def add_account_transaction(
     acc["updated_at"] = utc_now_iso()
     put_item(acc)
     return tx_item
+
+
+def _statement_dedup_key(date_str: str, raw_desc: str, amount: float, seq: int) -> str:
+    raw = f"{date_str}|{raw_desc.strip().lower()}|{round(amount, 2):.2f}|{seq}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+@router.post("/accounts/{account_id}/import/csv")
+async def import_account_statement_csv(
+    account_id: str,
+    file: UploadFile = File(...),
+    apply_balance: bool = False,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Import a bank statement CSV (e.g. HSBC Bonus Saver / Savings) into an account's ledger."""
+    acc = get_item(f"HH#{ctx.household_id}", f"ACC#{account_id}")
+    if not acc:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    raw_bytes = await file.read()
+    acc_currency = str(acc.get("currency", "GBP"))
+    parsed = parse_bank_statement_csv(
+        raw_bytes.decode("utf-8", errors="ignore"),
+        default_currency=acc_currency,
+    )
+
+    existing_txns = query_prefix(f"ACC#{account_id}", "TX#")
+    seen_keys: set[str] = {
+        str(t["dedup_key"]) for t in existing_txns if t.get("dedup_key")
+    }
+    # Also synthesize keys for older rows without dedup_key
+    existing_counts: dict[str, int] = {}
+    for t in existing_txns:
+        if t.get("dedup_key"):
+            continue
+        desc_norm = str(t.get("description", "")).strip().lower()
+        amt_val = float(t.get("amount", 0.0))
+        base = f"{t.get('date', '')}|{desc_norm}|{round(amt_val, 2):.2f}"
+        seq = existing_counts.get(base, 0)
+        existing_counts[base] = seq + 1
+        seen_keys.add(
+            _statement_dedup_key(
+                str(t.get("date", "")),
+                str(t.get("description", "")),
+                float(t.get("amount", 0.0)),
+                seq,
+            )
+        )
+
+    batch_counts: dict[str, int] = {}
+    imported = 0
+    skipped_duplicates = 0
+    total_in = 0.0
+    total_out = 0.0
+    interest_earned = 0.0
+    net_change = 0.0
+    now = utc_now_iso()
+
+    for row in parsed:
+        base_sig = f"{row['date']}|{row['raw_description'].strip().lower()}|{row['amount']:.2f}"
+        seq = batch_counts.get(base_sig, 0)
+        batch_counts[base_sig] = seq + 1
+        dk = _statement_dedup_key(row["date"], row["raw_description"], row["amount"], seq)
+        if dk in seen_keys:
+            skipped_duplicates += 1
+            continue
+        seen_keys.add(dk)
+
+        tx_id = f"stmt_{dk}"
+        put_item(
+            {
+                "pk": f"ACC#{account_id}",
+                "sk": f"TX#{row['date']}#{tx_id}",
+                "id": tx_id,
+                "dedup_key": dk,
+                "account_id": account_id,
+                "date": row["date"],
+                "amount": row["amount"],
+                "transaction_type": row["transaction_type"],
+                "category": row["category"],
+                "description": row["description"],
+                "raw_description": row["raw_description"],
+                "created_at": now,
+            }
+        )
+        imported += 1
+        net_change += row["amount"]
+        if row["amount"] >= 0:
+            total_in += row["amount"]
+        else:
+            total_out += abs(row["amount"])
+        if row["category"] == "Interest":
+            interest_earned += row["amount"]
+
+    if apply_balance and imported > 0:
+        acc["balance"] = round(float(acc.get("balance", 0.0)) + net_change, 2)
+        acc["updated_at"] = now
+        put_item(acc)
+    elif imported > 0:
+        acc["updated_at"] = now
+        put_item(acc)
+
+    return {
+        "imported": imported,
+        "skipped_duplicates": skipped_duplicates,
+        "total_in": round(total_in, 2),
+        "total_out": round(total_out, 2),
+        "interest_earned": round(interest_earned, 2),
+        "net_change": round(net_change, 2),
+        "balance": round(float(acc.get("balance", 0.0)), 2),
+    }
 
 
 @router.post("/accounts/transfer")

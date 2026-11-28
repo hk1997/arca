@@ -127,6 +127,11 @@ interface ArcaContextValue {
   deleteCategoryRule: (ruleId: string) => Promise<void>
   saveBudget: (monthlyLimit: number, categoryLimits?: Record<string, number>) => Promise<void>
   uploadExpensesCsv: (file: File, isJoint?: boolean) => Promise<string>
+  uploadAccountStatementCsv: (
+    accountId: string,
+    file: File,
+    applyBalance?: boolean,
+  ) => Promise<string>
   uploadBrokerCsv: (portfolioId: string, file: File) => Promise<string>
   createAccount: (input: {
     name: string
@@ -983,6 +988,39 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     return msg
   }
 
+  const uploadAccountStatementCsv: ArcaContextValue['uploadAccountStatementCsv'] = async (
+    accountId,
+    file,
+    applyBalance = false,
+  ) => {
+    if (mode === 'live') {
+      return trackAction('Importing bank statement...', async () => {
+        const res = await apiUploadCsv<{
+          imported: number
+          skipped_duplicates: number
+          interest_earned: number
+          total_in: number
+          total_out: number
+          balance: number
+        }>(
+          `/api/v1/accounts/${accountId}/import/csv?apply_balance=${applyBalance ? 'true' : 'false'}`,
+          file,
+        )
+        await syncFromApi()
+        const intPart =
+          res.interest_earned > 0 ? ` · £${res.interest_earned.toFixed(2)} interest` : ''
+        const dupPart =
+          res.skipped_duplicates > 0 ? ` (${res.skipped_duplicates} duplicates skipped)` : ''
+        const msg = `Imported ${res.imported} statement entries${intPart}${dupPart}.`
+        showToast('success', msg)
+        return msg
+      })
+    }
+    const msg = `Demo mode: "${file.name}" ready for HSBC / bank statement import when signed in.`
+    showToast('info', msg)
+    return msg
+  }
+
   const uploadBrokerCsv = async (portfolioId: string, file: File): Promise<string> => {
     if (mode === 'live') {
       return trackAction('Merging broker CSV...', async () => {
@@ -1694,6 +1732,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         deleteCategoryRule,
         saveBudget,
         uploadExpensesCsv,
+        uploadAccountStatementCsv,
         uploadBrokerCsv,
         createAccount,
         updateAccountBalance,
