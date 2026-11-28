@@ -195,38 +195,47 @@ export async function signIn(email: string, password: string): Promise<CognitoSe
   return session
 }
 
+let inflightRefresh: Promise<string | null> | null = null
+
 export async function getValidToken(): Promise<string | null> {
   const session = loadSession()
   if (!session) return null
   if (Date.now() < session.expiresAt) return session.idToken
   if (!session.refreshToken || !CLIENT_ID) return null
 
-  try {
-    const resp = await cognitoRequest<{
-      AuthenticationResult?: {
-        IdToken: string
-        AccessToken: string
-        ExpiresIn: number
+  if (!inflightRefresh) {
+    inflightRefresh = (async () => {
+      try {
+        const resp = await cognitoRequest<{
+          AuthenticationResult?: {
+            IdToken: string
+            AccessToken: string
+            ExpiresIn: number
+          }
+        }>('InitiateAuth', {
+          AuthFlow: 'REFRESH_TOKEN_AUTH',
+          ClientId: CLIENT_ID,
+          AuthParameters: {
+            REFRESH_TOKEN: session.refreshToken,
+          },
+        })
+        const auth = resp.AuthenticationResult
+        if (!auth?.IdToken) return null
+        const updated: CognitoSession = {
+          ...session,
+          idToken: auth.IdToken,
+          accessToken: auth.AccessToken,
+          expiresAt: Date.now() + auth.ExpiresIn * 1000 - 60_000,
+        }
+        saveSession(updated)
+        return updated.idToken
+      } catch {
+        clearSession()
+        return null
+      } finally {
+        inflightRefresh = null
       }
-    }>('InitiateAuth', {
-      AuthFlow: 'REFRESH_TOKEN_AUTH',
-      ClientId: CLIENT_ID,
-      AuthParameters: {
-        REFRESH_TOKEN: session.refreshToken,
-      },
-    })
-    const auth = resp.AuthenticationResult
-    if (!auth?.IdToken) return null
-    const updated: CognitoSession = {
-      ...session,
-      idToken: auth.IdToken,
-      accessToken: auth.AccessToken,
-      expiresAt: Date.now() + auth.ExpiresIn * 1000 - 60_000,
-    }
-    saveSession(updated)
-    return updated.idToken
-  } catch {
-    clearSession()
-    return null
+    })()
   }
+  return inflightRefresh
 }

@@ -271,3 +271,9 @@ def test_goals_and_automations_end_to_end(client: TestClient) -> None:
     latest = client.get("/api/v1/digests/latest")
     assert latest.status_code == 200
     assert latest.json()["has_digest"] is True
+
+    boot = client.get("/api/v1/bootstrap")
+    assert boot.status_code == 200
+    b = boot.json()
+    assert "me" in b and "accounts" in b and "unified" in b and "net_worth_history" in b
+    assert b["latest_digest"]["has_digest"] is True

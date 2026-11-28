@@ -27,7 +27,7 @@ import {
   formatRelativeFreshness,
   setLiveFxRates,
 } from '../data/mockData'
-import { apiFetch, apiUploadCsv } from '../lib/api'
+import { ApiError, apiFetch, apiUploadCsv } from '../lib/api'
 import {
   type CognitoSession,
   clearSession,
@@ -226,13 +226,12 @@ const ArcaContext = createContext<ArcaContextValue | null>(null)
 
 export function ArcaProvider({ children }: { children: ReactNode }) {
   const cognitoEnabled = isCognitoConfigured()
-  const [session, setSession] = useState<CognitoSession | null>(() => loadSession())
-  const [mode, setMode] = useState<'demo' | 'live'>(() => {
-    if (cognitoEnabled) return loadSession() ? 'live' : 'demo'
-    return 'demo'
-  })
+  const initialSession = useMemo(() => loadSession(), [])
+  const [session, setSession] = useState<CognitoSession | null>(initialSession)
+  const initialMode: 'demo' | 'live' = cognitoEnabled && initialSession ? 'live' : 'demo'
+  const [mode, setMode] = useState<'demo' | 'live'>(initialMode)
   const [authenticated, setAuthenticated] = useState<boolean>(() =>
-    cognitoEnabled ? Boolean(loadSession()) : true,
+    cognitoEnabled ? Boolean(initialSession) : true,
   )
 
   const initialUrl = readUrlState()
@@ -243,19 +242,40 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [quickAddOpen, setQuickAddOpen] = useState(false)
   const [quickAddMode, setQuickAddMode] = useState<'expense' | 'transfer' | 'goal'>('expense')
 
-  const [accounts, setAccounts] = useState<AccountItem[]>(INITIAL_ACCOUNTS)
-  const [userName, setUserName] = useState<string>('Demo User')
+  // Never seed live signed-in sessions with dummy/demo data
+  const [accounts, setAccounts] = useState<AccountItem[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_ACCOUNTS,
+  )
+  const [userName, setUserName] = useState<string>(() =>
+    initialMode === 'live'
+      ? initialSession?.email?.split('@')[0] || 'Account'
+      : 'Demo User',
+  )
   const [householdMembers, setHouseholdMembers] = useState<HouseholdMember[]>([])
   const [busyCount, setBusyCount] = useState(0)
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastMessage | null>(null)
-  const [accountTxns, setAccountTxns] = useState<AccountTransaction[]>(INITIAL_ACCOUNT_TXNS)
-  const [expenses, setExpenses] = useState<ExpenseItem[]>(INITIAL_EXPENSES)
-  const [rules, setRules] = useState<CategoryRule[]>(INITIAL_RULES)
-  const [portfolios, setPortfolios] = useState<PortfolioSummary[]>(PORTFOLIOS)
-  const [holdings, setHoldings] = useState<PortfolioHolding[]>(INITIAL_HOLDINGS)
-  const [rawGoals, setRawGoals] = useState<FinancialGoal[]>(INITIAL_GOALS)
-  const [automations, setAutomations] = useState<AutomationJob[]>(INITIAL_AUTOMATIONS)
+  const [accountTxns, setAccountTxns] = useState<AccountTransaction[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_ACCOUNT_TXNS,
+  )
+  const [expenses, setExpenses] = useState<ExpenseItem[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_EXPENSES,
+  )
+  const [rules, setRules] = useState<CategoryRule[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_RULES,
+  )
+  const [portfolios, setPortfolios] = useState<PortfolioSummary[]>(() =>
+    initialMode === 'live' ? [] : PORTFOLIOS,
+  )
+  const [holdings, setHoldings] = useState<PortfolioHolding[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_HOLDINGS,
+  )
+  const [rawGoals, setRawGoals] = useState<FinancialGoal[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_GOALS,
+  )
+  const [automations, setAutomations] = useState<AutomationJob[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_AUTOMATIONS,
+  )
   const [netWorthHistory, setNetWorthHistory] = useState<NetWorthPoint[]>([])
   const [budget, setBudget] = useState<MonthlyBudget>({ monthlyLimitGbp: 0, categoryLimitsGbp: {} })
   const [latestDigest, setLatestDigest] = useState<MonthlyDigest | null>(null)
@@ -339,36 +359,34 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setBusyCount((c) => c + 1)
     setBusyLabel('Syncing live data...')
     try {
-      const [me, fxResp, accs, exps, rls, unified, gls, autos, nwHist, budResp, digResp] =
-        await Promise.all([
-          apiFetch<{ user_id: string; name?: string; email?: string; members?: HouseholdMember[] }>(
-            '/api/v1/me',
-          ),
-          apiFetch<{ rates?: Partial<Record<CurrencyCode, number>> }>('/api/v1/fx').catch(() => ({
-            rates: undefined,
-          })),
-          apiFetch<Array<Record<string, unknown>>>('/api/v1/accounts'),
-          apiFetch<Array<Record<string, unknown>>>('/api/v1/expenses'),
-          apiFetch<Array<Record<string, unknown>>>('/api/v1/category-rules'),
-          apiFetch<{
-            portfolios?: Array<Record<string, unknown>>
-            holdings?: Array<Record<string, unknown>>
-          }>('/api/v1/portfolios/unified?currency=GBP'),
-          apiFetch<Array<Record<string, unknown>>>('/api/v1/goals'),
-          apiFetch<Array<Record<string, unknown>>>('/api/v1/automations'),
-          apiFetch<Array<Record<string, unknown>>>('/api/v1/net-worth/history?scope=household').catch(
-            () => [],
-          ),
-          apiFetch<{
-            monthly_limit_gbp?: number
-            category_limits_gbp?: Record<string, number>
-          }>('/api/v1/budgets').catch(() => ({ monthly_limit_gbp: 0, category_limits_gbp: {} })),
-          apiFetch<Record<string, unknown>>('/api/v1/digests/latest').catch(
-            (): Record<string, unknown> => ({
-              has_digest: false,
-            }),
-          ),
-        ])
+      const boot = await apiFetch<{
+        me: { user_id: string; name?: string; email?: string; members?: HouseholdMember[] }
+        fx?: { rates?: Partial<Record<CurrencyCode, number>> }
+        accounts?: Array<Record<string, unknown>>
+        expenses?: Array<Record<string, unknown>>
+        rules?: Array<Record<string, unknown>>
+        unified?: {
+          portfolios?: Array<Record<string, unknown>>
+          holdings?: Array<Record<string, unknown>>
+        }
+        goals?: Array<Record<string, unknown>>
+        automations?: Array<Record<string, unknown>>
+        net_worth_history?: Array<Record<string, unknown>>
+        budget?: { monthly_limit_gbp?: number; category_limits_gbp?: Record<string, number> }
+        latest_digest?: Record<string, unknown>
+      }>('/api/v1/bootstrap')
+
+      const me = boot.me
+      const fxResp = boot.fx ?? {}
+      const accs = Array.isArray(boot.accounts) ? boot.accounts : []
+      const exps = Array.isArray(boot.expenses) ? boot.expenses : []
+      const rls = Array.isArray(boot.rules) ? boot.rules : []
+      const unified = boot.unified ?? {}
+      const gls = Array.isArray(boot.goals) ? boot.goals : []
+      const autos = Array.isArray(boot.automations) ? boot.automations : []
+      const nwHist = Array.isArray(boot.net_worth_history) ? boot.net_worth_history : []
+      const budResp = boot.budget ?? { monthly_limit_gbp: 0, category_limits_gbp: {} }
+      const digResp: Record<string, unknown> = boot.latest_digest ?? { has_digest: false }
 
       if (fxResp.rates) setLiveFxRates(fxResp.rates)
 
@@ -540,8 +558,15 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       } else {
         setLatestDigest(null)
       }
-    } catch {
-      // Fall back quietly if backend is offline during local UI work
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401 && cognitoEnabled) {
+        clearSession()
+        setSession(null)
+        setAuthenticated(false)
+        showToast('error', 'Session expired — please sign in again.')
+      } else {
+        showToast('error', 'Could not sync live data. Tap Refresh to retry.')
+      }
     } finally {
       setBusyCount((c) => {
         const next = Math.max(0, c - 1)
@@ -549,7 +574,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         return next
       })
     }
-  }, [])
+  }, [cognitoEnabled, showToast])
 
   useEffect(() => {
     if (mode === 'live' && authenticated) {
@@ -568,11 +593,28 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const signInSuccess = (newSession: CognitoSession) => {
     setSession(newSession)
+    setAccounts([])
+    setPortfolios([])
+    setHoldings([])
+    setExpenses([])
+    setRawGoals([])
+    setRules([])
+    setAutomations([])
+    setUserName(newSession.email?.split('@')[0] || 'Account')
     setMode('live')
     setAuthenticated(true)
   }
 
   const enterDemo = () => {
+    setAccounts(INITIAL_ACCOUNTS)
+    setAccountTxns(INITIAL_ACCOUNT_TXNS)
+    setExpenses(INITIAL_EXPENSES)
+    setRules(INITIAL_RULES)
+    setPortfolios(PORTFOLIOS)
+    setHoldings(INITIAL_HOLDINGS)
+    setRawGoals(INITIAL_GOALS)
+    setAutomations(INITIAL_AUTOMATIONS)
+    setUserName('Demo User')
     setMode('demo')
     setAuthenticated(true)
   }

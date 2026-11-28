@@ -1,21 +1,40 @@
 import { getValidToken } from './cognito'
 
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = await getValidToken()
-  const headers = new Headers(init.headers)
-  if (!headers.has('Content-Type') && !(init.body instanceof FormData)) {
-    headers.set('Content-Type', 'application/json')
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
   }
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`)
-  }
+}
 
-  const res = await fetch(path, { ...init, headers })
-  if (!res.ok) {
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const maxAttempts = init.method && init.method !== 'GET' ? 1 : 2
+  let lastError: unknown = null
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const token = await getValidToken()
+    const headers = new Headers(init.headers)
+    if (!headers.has('Content-Type') && !(init.body instanceof FormData)) {
+      headers.set('Content-Type', 'application/json')
+    }
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`)
+    }
+
+    const res = await fetch(path, { ...init, headers })
+    if (res.ok) {
+      return (await res.json()) as T
+    }
     const text = await res.text()
-    throw new Error(text || `Request failed (${res.status})`)
+    lastError = new ApiError(res.status, text || `Request failed (${res.status})`)
+    if ((res.status === 429 || res.status === 503) && attempt + 1 < maxAttempts) {
+      await new Promise((r) => window.setTimeout(r, 450 * (attempt + 1)))
+      continue
+    }
+    throw lastError
   }
-  return (await res.json()) as T
+  throw lastError instanceof Error ? lastError : new Error('Request failed')
 }
 
 export async function apiUploadCsv<T>(path: string, file: File): Promise<T> {

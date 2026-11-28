@@ -1,14 +1,80 @@
 import secrets
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.db import get_item, put_item
+from app.db import get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import JoinHouseholdRequest, UpdateProfileRequest, utc_now_iso
+from app.modules.automations import get_latest_digest, list_automations
+from app.modules.expenses import get_budget, list_category_rules, list_expenses
+from app.modules.goals import list_goals
+from app.modules.portfolio import unified_portfolio
+from app.modules.wealth import list_accounts
+from app.services.market import convert_amount, get_fx_rates
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
+
+
+@router.get("/bootstrap")
+def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Single-request initial sync payload (avoids multi-Lambda concurrency bursts)."""
+    me = get_me(ctx=ctx)
+    rates = get_fx_rates()
+    accounts = list_accounts(scope="household", ctx=ctx)
+    expenses = list_expenses(month=None, scope="household", ctx=ctx)
+    rules = list_category_rules(ctx=ctx)
+    unified = unified_portfolio(currency="GBP", scope="household", ctx=ctx)
+    goals = list_goals(ctx=ctx)
+    automations = list_automations(ctx=ctx)
+    budget = get_budget(ctx=ctx)
+    latest_digest = get_latest_digest(ctx=ctx)
+
+    # Reuse already-fetched live equity valuation + accounts for today's net-worth point
+    assets_gbp = float(unified.get("total_value", 0.0))
+    liabilities_gbp = 0.0
+    for acc in accounts:
+        if acc.get("account_class") == "brokerage":
+            continue
+        bal_gbp = convert_amount(
+            float(acc.get("balance", 0.0)),
+            str(acc.get("currency", "GBP")),
+            "GBP",
+            rates,
+        )
+        if acc.get("classification") == "liability":
+            liabilities_gbp += bal_gbp
+        else:
+            assets_gbp += bal_gbp
+
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    live_point = {
+        "date": today,
+        "total_assets_gbp": round(assets_gbp, 2),
+        "total_liabilities_gbp": round(liabilities_gbp, 2),
+        "net_worth_gbp": round(assets_gbp - liabilities_gbp, 2),
+    }
+    snaps = query_prefix(f"HH#{ctx.household_id}", "SNAP#")
+    if snaps and snaps[-1].get("date") == today:
+        snaps[-1] = live_point
+    else:
+        snaps.append(live_point)
+
+    return {
+        "me": me,
+        "fx": {"base": "GBP", "rates": rates},
+        "accounts": accounts,
+        "expenses": expenses,
+        "rules": rules,
+        "unified": unified,
+        "goals": goals,
+        "automations": automations,
+        "net_worth_history": snaps,
+        "budget": budget,
+        "latest_digest": latest_digest,
+    }
 
 
 @router.get("/me")
