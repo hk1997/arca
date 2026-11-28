@@ -3,6 +3,8 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Loader2,
   Plus,
@@ -33,6 +35,36 @@ interface ClosedSellTrade {
   currency?: string
   proceeds?: number
   result: number
+}
+
+interface PaginatedTradesResponse {
+  currency: string
+  page: number
+  page_size: number
+  total: number
+  total_pages: number
+  summary: {
+    buy_count: number
+    sell_count: number
+    dividend_count: number
+    total_bought: number
+    total_sold: number
+  }
+  items: Array<{
+    id: string
+    date: string
+    action: string
+    kind: 'buy' | 'sell' | 'dividend'
+    ticker: string
+    name: string
+    portfolio_id: string
+    portfolio_name: string
+    shares: number
+    price: number
+    price_currency: string
+    total: number
+    result: number
+  }>
 }
 
 interface PortfolioAnalyticsResponse {
@@ -150,7 +182,7 @@ export function InvestView() {
   const selectedPort = selectedInvestPortfolio
   const setSelectedPort = setSelectedInvestPortfolio
 
-  const [subTab, setSubTab] = useState<'holdings' | 'analytics' | 'realized'>('holdings')
+  const [subTab, setSubTab] = useState<'holdings' | 'analytics' | 'realized' | 'trades'>('holdings')
   const [importStatus, setImportStatus] = useState<string | null>(null)
   const [importingCsv, setImportingCsv] = useState(false)
   const [addPortOpen, setAddPortOpen] = useState(false)
@@ -165,6 +197,11 @@ export function InvestView() {
   const [analyticsHorizon, setAnalyticsHorizon] = useState<'all' | '1y'>('all')
   const [tradeFilter, setTradeFilter] = useState<'all' | 'ytd' | 'wins' | 'losses'>('all')
   const [tradeSearch, setTradeSearch] = useState('')
+  const [tradesData, setTradesData] = useState<PaginatedTradesResponse | null>(null)
+  const [loadingTrades, setLoadingTrades] = useState(false)
+  const [tradesAction, setTradesAction] = useState<'all' | 'buy' | 'sell' | 'dividend'>('all')
+  const [tradesSearch, setTradesSearch] = useState('')
+  const [tradesPage, setTradesPage] = useState(1)
 
   const visiblePortfolios = useMemo(
     () => (scope === 'household' ? portfolios : portfolios.filter((p) => p.owner === 'me')),
@@ -201,6 +238,38 @@ export function InvestView() {
       active = false
     }
   }, [mode, subTab, effectivePort, currency, scope, analyticsHorizon])
+
+  useEffect(() => {
+    setTradesPage(1)
+  }, [effectivePort, scope, tradesAction, tradesSearch])
+
+  useEffect(() => {
+    if (mode !== 'live' || subTab !== 'trades') return
+    let active = true
+    setLoadingTrades(true)
+    const params = new URLSearchParams({
+      portfolio_id: effectivePort,
+      currency,
+      scope,
+      action: tradesAction,
+      search: tradesSearch.trim(),
+      page: String(tradesPage),
+      page_size: '25',
+    })
+    apiFetch<PaginatedTradesResponse>(`/api/v1/portfolios/unified/trades?${params.toString()}`)
+      .then((data) => {
+        if (active) setTradesData(data)
+      })
+      .catch(() => {
+        if (active) setTradesData(null)
+      })
+      .finally(() => {
+        if (active) setLoadingTrades(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [mode, subTab, effectivePort, currency, scope, tradesAction, tradesSearch, tradesPage])
 
   const handleCreatePortfolio = async (e: FormEvent) => {
     e.preventDefault()
@@ -689,12 +758,13 @@ export function InvestView() {
       </section>
 
       {/* Sub-Tabs */}
-      <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#11151b] p-1 ring-1 ring-[#1f2733]">
+      <div className="grid grid-cols-4 gap-1 rounded-xl bg-[#11151b] p-1 ring-1 ring-[#1f2733]">
         {(
           [
             { id: 'holdings', label: `Holdings (${displayHoldings.length})` },
             { id: 'analytics', label: 'Analytics' },
-            { id: 'realized', label: 'Realized P&L' },
+            { id: 'realized', label: 'Realized' },
+            { id: 'trades', label: 'Trades' },
           ] as const
         ).map((t) => (
           <button
@@ -1534,6 +1604,201 @@ export function InvestView() {
                 ))}
               </ul>
             </section>
+          )}
+        </div>
+      )}
+
+      {subTab === 'trades' && (
+        <div className="space-y-4">
+          {mode !== 'live' ? (
+            <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-8 text-center text-xs text-[#687588]">
+              Sign in on live mode to inspect your full paginated BUY / SELL trade ledger.
+            </div>
+          ) : (
+            <>
+              {/* Trade Activity Summary */}
+              {tradesData && (
+                <div className="grid grid-cols-3 gap-2.5 tabular-nums">
+                  <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                    <p className="text-[11px] text-[#687588]">Buys ({tradesData.summary.buy_count})</p>
+                    <p className="mt-1 text-base font-semibold text-[#38bdf8]">
+                      {formatMoney(tradesData.summary.total_bought, currency, { compact: true })}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                    <p className="text-[11px] text-[#687588]">
+                      Sells ({tradesData.summary.sell_count})
+                    </p>
+                    <p className="mt-1 text-base font-semibold text-[#e5a54b]">
+                      {formatMoney(tradesData.summary.total_sold, currency, { compact: true })}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#1f2733] bg-[#11151b] p-3.5">
+                    <p className="text-[11px] text-[#687588]">Dividends</p>
+                    <p className="mt-1 text-base font-semibold text-[#a78bfa]">
+                      {tradesData.summary.dividend_count} payouts
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Paginated BUY / SELL Ledger */}
+              <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+                <div className="space-y-3 border-b border-[#1f2733] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[#98a4b5]">
+                      Portfolio Trade History{' '}
+                      {tradesData ? `(${tradesData.total} matching)` : ''}
+                    </h2>
+                    {loadingTrades && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-[#22c58b]">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Loading...
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative min-w-[160px] flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#687588]" />
+                      <input
+                        type="search"
+                        placeholder="Search ticker, stock, portfolio, date..."
+                        value={tradesSearch}
+                        onChange={(e) => setTradesSearch(e.target.value)}
+                        className="w-full rounded-lg border border-[#1f2733] bg-[#090b0e] py-1.5 pl-8 pr-3 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                      />
+                    </div>
+                    <div className="flex gap-1 rounded-lg bg-[#090b0e] p-1">
+                      {(
+                        [
+                          { id: 'all', label: 'All' },
+                          { id: 'buy', label: 'Buys' },
+                          { id: 'sell', label: 'Sells' },
+                          { id: 'dividend', label: 'Divs' },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setTradesAction(f.id)}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                            tradesAction === f.id
+                              ? 'bg-[#171d26] text-[#f3f5f7]'
+                              : 'text-[#687588] hover:text-[#98a4b5]'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {!tradesData || tradesData.items.length === 0 ? (
+                  <p className="p-8 text-center text-xs text-[#687588]">
+                    {loadingTrades
+                      ? 'Fetching trade ledger...'
+                      : 'No trades found matching this filter.'}
+                  </p>
+                ) : (
+                  <>
+                    <ul className="divide-y divide-[#1f2733]">
+                      {tradesData.items.map((t, idx) => {
+                        const badgeCls =
+                          t.kind === 'buy'
+                            ? 'bg-[#38bdf8]/15 text-[#38bdf8]'
+                            : t.kind === 'sell'
+                              ? 'bg-[#e5a54b]/15 text-[#e5a54b]'
+                              : 'bg-[#a78bfa]/15 text-[#a78bfa]'
+                        const nativeCurr: CurrencyCode =
+                          t.price_currency === 'GBP' ||
+                          t.price_currency === 'USD' ||
+                          t.price_currency === 'INR'
+                            ? t.price_currency
+                            : 'USD'
+                        return (
+                          <li
+                            key={`${t.id}-${t.date}-${idx}`}
+                            className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${badgeCls}`}
+                                >
+                                  {t.kind === 'dividend' ? 'DIV' : t.kind}
+                                </span>
+                                <span className="font-semibold text-[#f3f5f7]">{t.ticker}</span>
+                                {effectivePort === 'all' && t.portfolio_name && (
+                                  <span className="truncate rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] text-[#98a4b5]">
+                                    {t.portfolio_name}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 truncate text-xs tabular-nums text-[#687588]">
+                                {t.date} · {Number(t.shares.toFixed(4))} sh @{' '}
+                                {formatMoney(t.price, nativeCurr)}
+                              </p>
+                            </div>
+                            <div className="shrink-0 text-right tabular-nums">
+                              <p className="text-sm font-semibold text-[#f3f5f7]">
+                                {formatMoney(t.total, currency)}
+                              </p>
+                              {t.kind === 'sell' && t.result !== 0 && (
+                                <span
+                                  className={`mt-0.5 inline-block rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    t.result >= 0
+                                      ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                                      : 'bg-[#f06464]/15 text-[#f06464]'
+                                  }`}
+                                >
+                                  {formatMoney(t.result, currency, { signed: true })}
+                                </span>
+                              )}
+                            </div>
+                          </li>
+                        )
+                      })}
+                    </ul>
+
+                    {/* Pagination Footer */}
+                    <div className="flex items-center justify-between border-t border-[#1f2733] px-4 py-3 text-xs tabular-nums text-[#98a4b5]">
+                      <span>
+                        Showing {(tradesData.page - 1) * tradesData.page_size + 1}–
+                        {Math.min(tradesData.page * tradesData.page_size, tradesData.total)} of{' '}
+                        {tradesData.total}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={tradesData.page <= 1 || loadingTrades}
+                          onClick={() => setTradesPage((p) => Math.max(1, p - 1))}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs font-medium text-[#f3f5f7] transition hover:border-[#2d3848] disabled:opacity-40"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                          Prev
+                        </button>
+                        <span className="text-[11px] text-[#687588]">
+                          {tradesData.page} / {tradesData.total_pages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={tradesData.page >= tradesData.total_pages || loadingTrades}
+                          onClick={() =>
+                            setTradesPage((p) => Math.min(tradesData.total_pages, p + 1))
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs font-medium text-[#f3f5f7] transition hover:border-[#2d3848] disabled:opacity-40"
+                        >
+                          Next
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+            </>
           )}
         </div>
       )}

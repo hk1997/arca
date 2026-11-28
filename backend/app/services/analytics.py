@@ -276,38 +276,17 @@ def compute_portfolio_analytics(
             )
             div_by_day[sd] = div_by_day.get(sd, 0.0) + div_conv
 
-    running = dict(curr_shares)
-    shares_eod: dict[str, dict[str, float]] = {}
-    shares_bod: dict[str, dict[str, float]] = {}
-    for d in reversed(calendar_dates):
-        shares_eod[d] = {k: v for k, v in running.items() if v > 1e-5}
-        for tx in snapped_tx.get(d, []):
-            tk = str(tx.get("ticker") or "").upper()
-            act = str(tx.get("action") or "").lower()
-            sh = float(tx.get("shares") or 0.0)
-            if "dividend" in act or sh <= 0 or not tk:
-                continue
-            if "sell" in act:
-                running[tk] = running.get(tk, 0.0) + sh
-            else:
-                running[tk] = max(0.0, running.get(tk, 0.0) - sh)
-        shares_bod[d] = {k: v for k, v in running.items() if v > 1e-5}
-
-    active_dates = [d for d in calendar_dates if shares_eod[d]]
-    if len(active_dates) < 5:
-        active_dates = calendar_dates
-
-    # 4. Collect all tickers held during active window (prioritize current holdings + top traded)
-    held_freq: dict[str, int] = {}
-    for d in active_dates:
-        for tk in shares_eod[d]:
-            held_freq[tk] = held_freq.get(tk, 0) + 1
-    # Always include current holdings first, then historical sold tickers up to 55 total
+    # 4. Collect all tickers present in holdings or historical trades (up to 55) and fetch history
+    tx_freq: dict[str, int] = {}
+    for tx in tx_list:
+        tk = str(tx.get("ticker") or "").upper()
+        if tk:
+            tx_freq[tk] = tx_freq.get(tk, 0) + 1
     priority_tickers = list(
         dict.fromkeys(
             [
                 *sorted(curr_shares.keys(), key=lambda t: ticker_val.get(t, 0.0), reverse=True),
-                *sorted(held_freq.keys(), key=lambda t: held_freq[t], reverse=True),
+                *sorted(tx_freq.keys(), key=lambda t: tx_freq[t], reverse=True),
             ]
         )
     )[:55]
@@ -337,6 +316,35 @@ def compute_portfolio_analytics(
                 filled_t[d] = last_px
         px_lookup[tk] = filled_t
         fx_mult_map[tk] = convert_amount(1.0, ticker_curr.get(tk, "USD"), currency, fx)
+
+    # Walk backwards from today's exact verified shares, normalizing any pre-split/reverse-split
+    # trade quantities to Yahoo's split-adjusted share basis (e.g. 10:1 splits or reverse splits).
+    running = dict(curr_shares)
+    shares_eod: dict[str, dict[str, float]] = {}
+    shares_bod: dict[str, dict[str, float]] = {}
+    for d in reversed(calendar_dates):
+        shares_eod[d] = {k: v for k, v in running.items() if v > 1e-6}
+        for tx in snapped_tx.get(d, []):
+            tk = str(tx.get("ticker") or "").upper()
+            act = str(tx.get("action") or "").lower()
+            sh = float(tx.get("shares") or 0.0)
+            tx_px = float(tx.get("price") or 0.0)
+            if "dividend" in act or sh <= 0 or not tk:
+                continue
+            adj_px = px_lookup.get(tk, {}).get(d, 0.0)
+            if adj_px > 0 and tx_px > 0:
+                ratio = adj_px / tx_px
+                if ratio > 1.35 or ratio < 0.74:
+                    sh = (sh * tx_px) / adj_px
+            if "sell" in act:
+                running[tk] = running.get(tk, 0.0) + sh
+            else:
+                running[tk] = max(0.0, running.get(tk, 0.0) - sh)
+        shares_bod[d] = {k: v for k, v in running.items() if v > 1e-6}
+
+    active_dates = [d for d in calendar_dates if shares_eod[d]]
+    if len(active_dates) < 5:
+        active_dates = calendar_dates
 
     # 5. Chain Cash-Flow-Adjusted Daily Total-Return TWR from first active trading day
     twr_dates: list[str] = [active_dates[0]]

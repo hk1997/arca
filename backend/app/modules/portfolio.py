@@ -134,6 +134,121 @@ def delete_portfolio(
     return {"status": "deleted", "id": portfolio_id}
 
 
+@router.get("/portfolios/unified/trades")
+def unified_portfolio_trades(
+    portfolio_id: str = "all",
+    currency: str = "GBP",
+    scope: str = "household",
+    action: str = "all",
+    search: str = "",
+    page: int = 1,
+    page_size: int = 25,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Paginated ledger of BUY / SELL / Dividend trades across selected portfolios."""
+    portfolios = list_portfolios(scope=scope, ctx=ctx)
+    if portfolio_id != "all":
+        portfolios = [p for p in portfolios if p["id"] == portfolio_id]
+
+    rates = get_fx_rates()
+    all_rows: list[dict[str, Any]] = []
+    buy_count = 0
+    sell_count = 0
+    div_count = 0
+    total_bought_gbp = 0.0
+    total_sold_gbp = 0.0
+
+    for port in portfolios:
+        pid = str(port["id"])
+        pname = str(port.get("name") or pid)
+        for tx in query_prefix(f"PORT#{pid}", "TX#"):
+            raw_act = str(tx.get("action") or "")
+            low_act = raw_act.lower()
+            if "sell" in low_act:
+                kind = "sell"
+            elif "dividend" in low_act:
+                kind = "dividend"
+            else:
+                kind = "buy"
+
+            sh = float(tx.get("shares") or 0.0)
+            px = float(tx.get("price") or 0.0)
+            tx_curr = str(tx.get("currency") or "USD")
+            tot_gbp = float(tx.get("total") or 0.0)
+            if tot_gbp <= 0:
+                tot_gbp = convert_amount(sh * px, tx_curr, "GBP", rates)
+            res_gbp = float(tx.get("result") or 0.0)
+
+            if kind == "buy":
+                buy_count += 1
+                total_bought_gbp += abs(tot_gbp)
+            elif kind == "sell":
+                sell_count += 1
+                total_sold_gbp += abs(tot_gbp)
+            else:
+                div_count += 1
+
+            all_rows.append(
+                {
+                    "id": str(tx.get("id") or ""),
+                    "date": str(tx.get("executed_at") or "")[:10],
+                    "action": raw_act or kind.upper(),
+                    "kind": kind,
+                    "ticker": str(tx.get("ticker") or "").upper(),
+                    "name": str(tx.get("name") or tx.get("ticker") or ""),
+                    "portfolio_id": pid,
+                    "portfolio_name": pname,
+                    "shares": round(sh, 6),
+                    "price": round(px, 4),
+                    "price_currency": tx_curr,
+                    "total": round(convert_amount(abs(tot_gbp), "GBP", currency, rates), 2),
+                    "result": round(convert_amount(res_gbp, "GBP", currency, rates), 2),
+                }
+            )
+
+    all_rows.sort(key=lambda r: (r["date"], r["id"]), reverse=True)
+
+    act_filter = action.strip().lower()
+    if act_filter in ("buy", "sell", "dividend"):
+        filtered = [r for r in all_rows if r["kind"] == act_filter]
+    else:
+        filtered = all_rows
+
+    q = search.strip().lower()
+    if q:
+        filtered = [
+            r
+            for r in filtered
+            if q in r["ticker"].lower()
+            or q in r["name"].lower()
+            or q in r["portfolio_name"].lower()
+            or q in r["date"]
+        ]
+
+    clean_size = max(10, min(100, page_size))
+    total = len(filtered)
+    total_pages = max(1, (total + clean_size - 1) // clean_size)
+    clean_page = max(1, min(page, total_pages))
+    start = (clean_page - 1) * clean_size
+    page_items = filtered[start : start + clean_size]
+
+    return {
+        "currency": currency,
+        "page": clean_page,
+        "page_size": clean_size,
+        "total": total,
+        "total_pages": total_pages,
+        "summary": {
+            "buy_count": buy_count,
+            "sell_count": sell_count,
+            "dividend_count": div_count,
+            "total_bought": round(convert_amount(total_bought_gbp, "GBP", currency, rates), 2),
+            "total_sold": round(convert_amount(total_sold_gbp, "GBP", currency, rates), 2),
+        },
+        "items": page_items,
+    }
+
+
 @router.get("/portfolios/unified/analytics")
 def unified_portfolio_analytics(
     portfolio_id: str = "all",

@@ -171,6 +171,16 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     )
     assert analytics_all.status_code == 200
     assert analytics_all.json()["methodology"]["horizon"] == "all"
+
+    trades_resp = client.get(
+        "/api/v1/portfolios/unified/trades",
+        params={"portfolio_id": port["id"], "currency": "GBP", "action": "buy", "page": 1},
+    )
+    assert trades_resp.status_code == 200
+    tdata = trades_resp.json()
+    assert tdata["total"] >= 3
+    assert tdata["page"] == 1
+    assert all(item["kind"] == "buy" for item in tdata["items"])
     assert "net_total_pnl" in body["actual_return"]
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]
