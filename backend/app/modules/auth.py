@@ -13,7 +13,7 @@ from app.modules.expenses import get_budget, list_category_rules, list_expenses
 from app.modules.goals import list_goals
 from app.modules.portfolio import unified_portfolio
 from app.modules.wealth import list_accounts
-from app.services.market import convert_amount, get_fx_rates
+from app.services.market import convert_amount, get_commodity_prices_per_gram, get_fx_rates
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -65,6 +65,7 @@ def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any
     return {
         "me": me,
         "fx": {"base": "GBP", "rates": rates},
+        "commodity_prices": get_commodity_prices_per_gram(rates),
         "accounts": accounts,
         "expenses": expenses,
         "rules": rules,

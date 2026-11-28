@@ -4,7 +4,10 @@ import {
   type AccountTransaction,
   type AutomationJob,
   type CategoryRule,
+  type CommodityPriceMap,
+  type CommodityType,
   type CurrencyCode,
+  DEFAULT_COMMODITY_PRICES,
   type ExpenseItem,
   type FinancialGoal,
   type GoalLinkedSource,
@@ -25,6 +28,7 @@ import {
   type ViewScope,
   convertCurrency,
   formatRelativeFreshness,
+  getCommodityUnitPrice,
   setLiveFxRates,
 } from '../data/mockData'
 import { ApiError, apiFetch, apiUploadCsv } from '../lib/api'
@@ -103,6 +107,7 @@ interface ArcaContextValue {
   allAccounts: AccountItem[]
   syncedEquityPortfolios: SyncedPortfolioAccount[]
   equitiesTotalInCurrency: number
+  commodityPrices: CommodityPriceMap
   netWorthHistory: NetWorthPoint[]
   budget: MonthlyBudget
   latestDigest: MonthlyDigest | null
@@ -140,6 +145,9 @@ interface ArcaContextValue {
     accountClass: AccountItem['accountClass']
     balance: number
     currency: CurrencyCode
+    commodityType?: CommodityType
+    weightGrams?: number
+    costBasis?: number
   }) => Promise<void>
   updateAccountBalance: (accountId: string, balance: number) => Promise<void>
   updateAccount: (
@@ -150,6 +158,9 @@ interface ArcaContextValue {
       balance?: number
       currency?: CurrencyCode
       accountClass?: AccountItem['accountClass']
+      commodityType?: CommodityType
+      weightGrams?: number
+      costBasis?: number
     },
   ) => Promise<void>
   deleteAccount: (accountId: string) => Promise<void>
@@ -282,6 +293,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     initialMode === 'live' ? [] : INITIAL_AUTOMATIONS,
   )
   const [netWorthHistory, setNetWorthHistory] = useState<NetWorthPoint[]>([])
+  const [commodityPrices, setCommodityPrices] = useState<CommodityPriceMap>(DEFAULT_COMMODITY_PRICES)
   const [budget, setBudget] = useState<MonthlyBudget>({ monthlyLimitGbp: 0, categoryLimitsGbp: {} })
   const [latestDigest, setLatestDigest] = useState<MonthlyDigest | null>(null)
 
@@ -367,6 +379,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       const boot = await apiFetch<{
         me: { user_id: string; name?: string; email?: string; members?: HouseholdMember[] }
         fx?: { rates?: Partial<Record<CurrencyCode, number>> }
+        commodity_prices?: Record<string, Record<string, unknown>>
         accounts?: Array<Record<string, unknown>>
         expenses?: Array<Record<string, unknown>>
         rules?: Array<Record<string, unknown>>
@@ -394,6 +407,25 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       const digResp: Record<string, unknown> = boot.latest_digest ?? { has_digest: false }
 
       if (fxResp.rates) setLiveFxRates(fxResp.rates)
+      if (boot.commodity_prices && typeof boot.commodity_prices === 'object') {
+        const nextPrices: CommodityPriceMap = { ...DEFAULT_COMMODITY_PRICES }
+        for (const key of ['gold_24k', 'gold_22k', 'gold_18k', 'silver'] as CommodityType[]) {
+          const raw = boot.commodity_prices[key]
+          if (raw) {
+            nextPrices[key] = {
+              label: String(raw.label || DEFAULT_COMMODITY_PRICES[key].label),
+              ticker: String(raw.ticker || DEFAULT_COMMODITY_PRICES[key].ticker),
+              purity: Number(raw.purity || DEFAULT_COMMODITY_PRICES[key].purity),
+              perGramUsd: Number(raw.per_gram_usd || DEFAULT_COMMODITY_PRICES[key].perGramUsd),
+              perGramGbp: Number(raw.per_gram_gbp || DEFAULT_COMMODITY_PRICES[key].perGramGbp),
+              perGramInr: Number(raw.per_gram_inr || DEFAULT_COMMODITY_PRICES[key].perGramInr),
+              spotOzUsd: Number(raw.spot_oz_usd || DEFAULT_COMMODITY_PRICES[key].spotOzUsd),
+              dayChangePct: Number(raw.day_change_pct || 0),
+            }
+          }
+        }
+        setCommodityPrices(nextPrices)
+      }
 
       const myId = me.user_id
       if (me.name) setUserName(me.name)
@@ -413,6 +445,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       setAccounts(
         accs.map((a) => {
           const updatedIso = typeof a.updated_at === 'string' ? a.updated_at : undefined
+          const ctype = a.commodity_type ? (String(a.commodity_type) as CommodityType) : undefined
           return {
             id: String(a.id),
             name: String(a.name),
@@ -421,10 +454,15 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
             accountClass: (a.account_class as AccountItem['accountClass']) || 'cash',
             balance: Number(a.balance || 0),
             currency: (a.currency as CurrencyCode) || 'GBP',
+            commodityType: ctype,
+            weightGrams: a.weight_grams !== undefined ? Number(a.weight_grams) : undefined,
+            costBasis: a.cost_basis !== undefined ? Number(a.cost_basis) : undefined,
+            liveUnitPrice: a.live_unit_price !== undefined ? Number(a.live_unit_price) : undefined,
+            dayChangePct: a.day_change_pct !== undefined ? Number(a.day_change_pct) : undefined,
             owner: String(a.owner_id || myId) === myId ? 'me' : 'partner',
             ownerName: resolveOwnerName(a.owner_id),
             updatedAt: updatedIso,
-            updatedLabel: formatRelativeFreshness(updatedIso, 'Synced').label,
+            updatedLabel: ctype ? 'Live spot' : formatRelativeFreshness(updatedIso, 'Synced').label,
           }
         }),
       )
@@ -1045,18 +1083,34 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const createAccount: ArcaContextValue['createAccount'] = async (input) => {
     const tempId = `acc-${Date.now()}`
     const nowIso = new Date().toISOString()
+    const isGold =
+      input.accountClass === 'gold' && Boolean(input.commodityType) && (input.weightGrams ?? 0) > 0
+    const unitPx =
+      isGold && input.commodityType
+        ? getCommodityUnitPrice(input.commodityType, input.currency, commodityPrices)
+        : undefined
+    const computedBal =
+      isGold && unitPx !== undefined
+        ? Number(((input.weightGrams ?? 0) * unitPx).toFixed(2))
+        : input.balance
     const optimistic: AccountItem = {
       id: tempId,
       name: input.name.trim(),
       institution: input.institution.trim() || input.name.trim(),
       classification: input.classification,
       accountClass: input.accountClass,
-      balance: input.balance,
+      balance: computedBal,
       currency: input.currency,
+      commodityType: input.commodityType,
+      weightGrams: input.weightGrams,
+      costBasis: input.costBasis,
+      liveUnitPrice: unitPx,
+      dayChangePct:
+        isGold && input.commodityType ? commodityPrices[input.commodityType]?.dayChangePct : undefined,
       owner: 'me',
       ownerName: userName.split(/\s+/)[0] || 'You',
       updatedAt: nowIso,
-      updatedLabel: 'Updated today',
+      updatedLabel: isGold ? 'Live spot' : 'Updated today',
     }
     if (mode === 'live') {
       await trackAction(
@@ -1069,14 +1123,20 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
               institution: input.institution.trim(),
               classification: input.classification,
               account_class: input.accountClass,
-              balance: input.balance,
+              balance: computedBal,
               currency: input.currency,
+              ...(input.commodityType ? { commodity_type: input.commodityType } : {}),
+              ...(input.weightGrams !== undefined ? { weight_grams: input.weightGrams } : {}),
+              ...(input.costBasis !== undefined ? { cost_basis: input.costBasis } : {}),
             }),
           })
           setAccounts((prev) => [
             {
               ...optimistic,
               id: String(saved.id || tempId),
+              balance: Number(saved.balance ?? computedBal),
+              liveUnitPrice:
+                saved.live_unit_price !== undefined ? Number(saved.live_unit_price) : unitPx,
             },
             ...prev,
           ])
@@ -1092,20 +1152,37 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const updateAccount: ArcaContextValue['updateAccount'] = async (accountId, patch) => {
     const nowIso = new Date().toISOString()
     setAccounts((prev) =>
-      prev.map((a) =>
-        a.id === accountId
-          ? {
-              ...a,
-              ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
-              ...(patch.institution !== undefined ? { institution: patch.institution.trim() } : {}),
-              ...(patch.balance !== undefined ? { balance: patch.balance } : {}),
-              ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
-              ...(patch.accountClass !== undefined ? { accountClass: patch.accountClass } : {}),
-              updatedAt: nowIso,
-              updatedLabel: 'Updated today',
-            }
-          : a,
-      ),
+      prev.map((a) => {
+        if (a.id !== accountId) return a
+        const nextClass = patch.accountClass ?? a.accountClass
+        const nextCurr = patch.currency ?? a.currency
+        const nextCtype = patch.commodityType !== undefined ? patch.commodityType : a.commodityType
+        const nextGrams = patch.weightGrams !== undefined ? patch.weightGrams : a.weightGrams
+        const nextCost = patch.costBasis !== undefined ? patch.costBasis : a.costBasis
+        const isGold = nextClass === 'gold' && Boolean(nextCtype) && (nextGrams ?? 0) > 0
+        const unitPx =
+          isGold && nextCtype
+            ? getCommodityUnitPrice(nextCtype, nextCurr, commodityPrices)
+            : a.liveUnitPrice
+        const nextBal =
+          isGold && unitPx !== undefined
+            ? Number(((nextGrams ?? 0) * unitPx).toFixed(2))
+            : (patch.balance ?? a.balance)
+        return {
+          ...a,
+          ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+          ...(patch.institution !== undefined ? { institution: patch.institution.trim() } : {}),
+          balance: nextBal,
+          currency: nextCurr,
+          accountClass: nextClass,
+          commodityType: nextCtype,
+          weightGrams: nextGrams,
+          costBasis: nextCost,
+          liveUnitPrice: unitPx,
+          updatedAt: nowIso,
+          updatedLabel: isGold ? 'Live spot' : 'Updated today',
+        }
+      }),
     )
     if (mode === 'live') {
       await trackAction(
@@ -1119,6 +1196,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
               ...(patch.balance !== undefined ? { balance: patch.balance } : {}),
               ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
               ...(patch.accountClass !== undefined ? { account_class: patch.accountClass } : {}),
+              ...(patch.commodityType !== undefined ? { commodity_type: patch.commodityType } : {}),
+              ...(patch.weightGrams !== undefined ? { weight_grams: patch.weightGrams } : {}),
+              ...(patch.costBasis !== undefined ? { cost_basis: patch.costBasis } : {}),
             }),
           })
         },
@@ -1711,6 +1791,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         allAccounts: nonBrokerageAccounts,
         syncedEquityPortfolios,
         equitiesTotalInCurrency,
+        commodityPrices,
         netWorthHistory,
         budget,
         latestDigest,

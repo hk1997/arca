@@ -47,18 +47,19 @@ export function HomeView() {
   const propertyTotal = accounts
     .filter((a) => a.classification === 'asset' && a.accountClass === 'property')
     .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
+  const goldTotal = accounts
+    .filter((a) => a.classification === 'asset' && a.accountClass === 'gold')
+    .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
   const pensionTotal = accounts
     .filter((a) => a.classification === 'asset' && a.accountClass === 'pension')
     .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
   const otherAssetsTotal = Math.max(0, assetsInCurrency - equitiesTotalInCurrency - cashTotal)
-  const thirdTileLabel =
-    propertyTotal > 0 && pensionTotal > 0
-      ? 'Property & Pension'
-      : pensionTotal > 0 && propertyTotal === 0
-        ? 'Pension'
-        : propertyTotal > 0
-          ? 'Property'
-          : 'Other Assets'
+  const thirdTileParts = [
+    propertyTotal > 0 ? 'Property' : null,
+    goldTotal > 0 ? 'Gold' : null,
+    pensionTotal > 0 ? 'Pension' : null,
+  ].filter(Boolean)
+  const thirdTileLabel = thirdTileParts.length > 0 ? thirdTileParts.join(' & ') : 'Other Assets'
 
   const [range, setRange] = useState<RangeKey>('3M')
 

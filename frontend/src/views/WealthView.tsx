@@ -5,22 +5,32 @@ import { SparklineChart } from '../components/SparklineChart'
 import {
   type AccountItem,
   type AccountTransaction,
+  type CommodityType,
   type CurrencyCode,
   NET_WORTH_SERIES,
   convertCurrency,
   formatMoney,
   formatRelativeFreshness,
+  getCommodityUnitPrice,
 } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
 const CLASS_LABEL: Record<AccountItem['accountClass'], string> = {
   cash: 'Cash & Savings',
   brokerage: 'Investments',
+  gold: 'Commodities & Gold',
   pension: 'Pension',
   property: 'Property',
   credit_card: 'Credit Cards',
   loan: 'Loans',
 }
+
+const COMMODITY_OPTIONS: Array<{ id: CommodityType; label: string; short: string }> = [
+  { id: 'gold_24k', label: 'Physical Gold · 24K (99.9%)', short: '24K Gold' },
+  { id: 'gold_22k', label: 'Physical Gold · 22K (91.6%)', short: '22K Gold' },
+  { id: 'gold_18k', label: 'Physical Gold · 18K (75.0%)', short: '18K Gold' },
+  { id: 'silver', label: 'Physical Silver (99.9%)', short: 'Silver' },
+]
 
 export function WealthView() {
   const {
@@ -28,6 +38,7 @@ export function WealthView() {
     accounts,
     syncedEquityPortfolios,
     equitiesTotalInCurrency,
+    commodityPrices,
     netWorthHistory,
     currency,
     scope,
@@ -54,6 +65,9 @@ export function WealthView() {
   const [editClass, setEditClass] = useState<AccountItem['accountClass']>('cash')
   const [editCurrency, setEditCurrency] = useState<CurrencyCode>('GBP')
   const [editBalance, setEditBalance] = useState('')
+  const [editCommodityType, setEditCommodityType] = useState<CommodityType>('gold_22k')
+  const [editWeightGrams, setEditWeightGrams] = useState('')
+  const [editCostBasis, setEditCostBasis] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [savingEdit, setSavingEdit] = useState(false)
 
@@ -77,6 +91,9 @@ export function WealthView() {
   const [newClass, setNewClass] = useState<AccountItem['accountClass']>('cash')
   const [newCurrency, setNewCurrency] = useState<CurrencyCode>('GBP')
   const [newBalance, setNewBalance] = useState('')
+  const [newCommodityType, setNewCommodityType] = useState<CommodityType>('gold_22k')
+  const [newWeightGrams, setNewWeightGrams] = useState('')
+  const [newCostBasis, setNewCostBasis] = useState('')
 
   useEffect(() => {
     if (!selectedAccount) return
@@ -85,6 +102,13 @@ export function WealthView() {
     setEditClass(selectedAccount.accountClass)
     setEditCurrency(selectedAccount.currency)
     setEditBalance(String(selectedAccount.balance))
+    setEditCommodityType(selectedAccount.commodityType ?? 'gold_22k')
+    setEditWeightGrams(
+      selectedAccount.weightGrams !== undefined ? String(selectedAccount.weightGrams) : '',
+    )
+    setEditCostBasis(
+      selectedAccount.costBasis !== undefined ? String(selectedAccount.costBasis) : '',
+    )
     setConfirmDelete(false)
     setTxOpen(false)
     setStmtStatus(null)
@@ -127,6 +151,7 @@ export function WealthView() {
     const byClass: Record<string, number> = {
       equities: equitiesTotalInCurrency,
       property: 0,
+      gold: 0,
       cash: 0,
       pension: 0,
     }
@@ -134,13 +159,15 @@ export function WealthView() {
       if (acc.classification !== 'asset') continue
       const v = convertCurrency(acc.balance, acc.currency, currency)
       if (acc.accountClass === 'property') byClass.property += v
+      else if (acc.accountClass === 'gold') byClass.gold += v
       else if (acc.accountClass === 'pension') byClass.pension += v
       else byClass.cash += v
     }
     return [
       { label: 'Equities (Live)', value: byClass.equities, color: '#22c58b' },
       { label: 'Property', value: byClass.property, color: '#38bdf8' },
-      { label: 'Cash & Savings', value: byClass.cash, color: '#e5a54b' },
+      { label: 'Gold & Commodities', value: byClass.gold, color: '#f59e0b' },
+      { label: 'Cash & Savings', value: byClass.cash, color: '#eab308' },
       { label: 'Pension', value: byClass.pension, color: '#a78bfa' },
     ]
       .filter((s) => s.value > 0)
@@ -178,20 +205,36 @@ export function WealthView() {
   const handleCreateAccount = async (e: FormEvent) => {
     e.preventDefault()
     if (!newName.trim() || savingAcc) return
+    const isGold = newClass === 'gold'
+    const grams = Number(newWeightGrams)
+    if (isGold && (!Number.isFinite(grams) || grams <= 0)) {
+      setAccError('Enter a valid weight in grams (> 0) for physical gold/silver.')
+      return
+    }
     setSavingAcc(true)
     setAccError(null)
     try {
+      const unitPx = isGold ? getCommodityUnitPrice(newCommodityType, newCurrency, commodityPrices) : 0
       await createAccount({
         name: newName,
-        institution: newInst,
-        classification: newClassification,
+        institution: newInst || (isGold ? 'Physical Bullion / Jewellery' : ''),
+        classification: isGold ? 'asset' : newClassification,
         accountClass: newClass,
-        balance: Number(newBalance) || 0,
+        balance: isGold ? Number((grams * unitPx).toFixed(2)) : Number(newBalance) || 0,
         currency: newCurrency,
+        ...(isGold
+          ? {
+              commodityType: newCommodityType,
+              weightGrams: grams,
+              ...(Number(newCostBasis) > 0 ? { costBasis: Number(newCostBasis) } : {}),
+            }
+          : {}),
       })
       setNewName('')
       setNewInst('')
       setNewBalance('')
+      setNewWeightGrams('')
+      setNewCostBasis('')
       setAddOpen(false)
     } catch (err: unknown) {
       setAccError(err instanceof Error ? err.message : 'Failed to save account')
@@ -203,16 +246,31 @@ export function WealthView() {
   const handleSaveAccountEdits = async (e: FormEvent) => {
     e.preventDefault()
     if (!selectedAccount || savingEdit) return
-    const val = Number(editBalance)
-    if (!Number.isFinite(val)) return
+    const isGold = editClass === 'gold'
+    const grams = Number(editWeightGrams)
+    const val = isGold
+      ? Number((grams * getCommodityUnitPrice(editCommodityType, editCurrency, commodityPrices)).toFixed(2))
+      : Number(editBalance)
+    if (isGold && (!Number.isFinite(grams) || grams <= 0)) return
+    if (!isGold && !Number.isFinite(val)) return
     setSavingEdit(true)
     try {
+      const costNum = Number(editCostBasis)
       await updateAccount(selectedAccount.id, {
         name: editName.trim() || selectedAccount.name,
         institution: editInst.trim(),
         accountClass: editClass,
         currency: editCurrency,
         balance: val,
+        ...(isGold
+          ? {
+              commodityType: editCommodityType,
+              weightGrams: grams,
+              ...(Number.isFinite(costNum) && costNum >= 0 && editCostBasis.trim() !== ''
+                ? { costBasis: costNum }
+                : {}),
+            }
+          : {}),
       })
       setSelectedAccount({
         ...selectedAccount,
@@ -221,8 +279,14 @@ export function WealthView() {
         accountClass: editClass,
         currency: editCurrency,
         balance: val,
+        commodityType: isGold ? editCommodityType : selectedAccount.commodityType,
+        weightGrams: isGold ? grams : selectedAccount.weightGrams,
+        costBasis:
+          isGold && Number.isFinite(costNum) && editCostBasis.trim() !== ''
+            ? costNum
+            : selectedAccount.costBasis,
         updatedAt: new Date().toISOString(),
-        updatedLabel: 'Updated today',
+        updatedLabel: isGold ? 'Live spot' : 'Updated today',
       })
     } finally {
       setSavingEdit(false)
@@ -476,13 +540,23 @@ export function WealthView() {
               </section>
             )}
 
-            {/* Cash, Property, Pension, Liabilities */}
-            {grouped.map((group) => (
+            {/* Cash, Commodities & Gold, Property, Pension, Liabilities */}
+            {grouped.map((group) => {
+              const isGoldGroup = group.name === CLASS_LABEL.gold
+              return (
               <section key={group.name} className="rounded-xl border border-[#1f2733] bg-[#11151b]">
-                <div className="flex items-center justify-between border-b border-[#1f2733] px-4 py-2.5">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-[#687588]">
-                    {group.name}
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1f2733] px-4 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-[#687588]">
+                      {group.name}
+                    </span>
+                    {isGoldGroup && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#f59e0b]/15 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[#f59e0b]">
+                        24K {formatMoney(getCommodityUnitPrice('gold_24k', currency, commodityPrices), currency)}/g · 22K{' '}
+                        {formatMoney(getCommodityUnitPrice('gold_22k', currency, commodityPrices), currency)}/g
+                      </span>
+                    )}
+                  </div>
                   <span
                     className={`text-xs font-semibold tabular-nums ${
                       group.isLiability ? 'text-[#f06464]' : 'text-[#f3f5f7]'
@@ -501,7 +575,22 @@ export function WealthView() {
                   {group.items.map((acc) => {
                     const converted = convertCurrency(acc.balance, acc.currency, currency)
                     const isLiability = acc.classification === 'liability'
+                    const isGoldItem = acc.accountClass === 'gold' && Boolean(acc.commodityType)
                     const freshness = formatRelativeFreshness(acc.updatedAt, acc.updatedLabel)
+                    const cOpt = acc.commodityType
+                      ? COMMODITY_OPTIONS.find((o) => o.id === acc.commodityType)
+                      : null
+                    const liveUnit = acc.commodityType
+                      ? getCommodityUnitPrice(acc.commodityType, currency, commodityPrices)
+                      : 0
+                    const costInCurr =
+                      acc.costBasis !== undefined && acc.costBasis > 0
+                        ? convertCurrency(acc.costBasis, acc.currency, currency)
+                        : null
+                    const goldGainPct =
+                      costInCurr && costInCurr > 0
+                        ? ((converted - costInCurr) / costInCurr) * 100
+                        : null
                     return (
                       <li key={acc.id}>
                         <button
@@ -517,14 +606,21 @@ export function WealthView() {
                               {scope === 'household' && (
                                 <OwnerChip name={acc.ownerName} isMe={acc.owner === 'me'} />
                               )}
-                              {freshness.isStale && (
+                              {isGoldItem && (
+                                <span className="rounded-full bg-[#f59e0b]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#f59e0b]">
+                                  {cOpt?.short ?? 'Gold'} · Live
+                                </span>
+                              )}
+                              {!isGoldItem && freshness.isStale && (
                                 <span className="rounded-full bg-[#e5a54b]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#e5a54b]">
                                   Needs update
                                 </span>
                               )}
                             </div>
-                            <p className="text-xs text-[#687588]">
-                              {acc.institution} · {freshness.label}
+                            <p className="text-xs text-[#687588] tabular-nums">
+                              {isGoldItem && acc.weightGrams
+                                ? `${Number(acc.weightGrams.toFixed(2))} g @ ${formatMoney(liveUnit, currency)}/g${acc.institution ? ` · ${acc.institution}` : ''}`
+                                : `${acc.institution} · ${freshness.label}`}
                             </p>
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
@@ -537,10 +633,23 @@ export function WealthView() {
                                 {isLiability ? '-' : ''}
                                 {formatMoney(converted, currency)}
                               </p>
-                              {acc.currency !== currency && (
-                                <p className="text-[11px] text-[#687588]">
-                                  {formatMoney(acc.balance, acc.currency)}
-                                </p>
+                              {goldGainPct !== null ? (
+                                <span
+                                  className={`inline-block rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    goldGainPct >= 0
+                                      ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                                      : 'bg-[#f06464]/15 text-[#f06464]'
+                                  }`}
+                                >
+                                  {goldGainPct >= 0 ? '+' : ''}
+                                  {goldGainPct.toFixed(1)}%
+                                </span>
+                              ) : (
+                                acc.currency !== currency && (
+                                  <p className="text-[11px] text-[#687588]">
+                                    {formatMoney(acc.balance, acc.currency)}
+                                  </p>
+                                )
                               )}
                             </div>
                             <ChevronRight className="h-4 w-4 text-[#687588]" />
@@ -551,7 +660,8 @@ export function WealthView() {
                   })}
                 </ul>
               </section>
-            ))}
+              )
+            })}
           </div>
         )
       ) : (
@@ -678,6 +788,7 @@ export function WealthView() {
                     className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm text-[#f3f5f7]"
                   >
                     <option value="cash">Cash &amp; Savings</option>
+                    <option value="gold">Commodities (Physical Gold / Silver)</option>
                     <option value="pension">Pension</option>
                     <option value="property">Property</option>
                     <option value="credit_card">Credit Card</option>
@@ -686,38 +797,127 @@ export function WealthView() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="acc-curr" className="block text-xs font-medium text-[#98a4b5]">
-                    Currency
-                  </label>
-                  <select
-                    id="acc-curr"
-                    value={newCurrency}
-                    onChange={(e) => setNewCurrency(e.target.value as CurrencyCode)}
-                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm text-[#f3f5f7]"
-                  >
-                    <option value="GBP">GBP (£)</option>
-                    <option value="USD">USD ($)</option>
-                    <option value="INR">INR (₹)</option>
-                  </select>
+              {newClass === 'gold' ? (
+                <div className="space-y-3 rounded-xl border border-[#f59e0b]/30 bg-[#090b0e] p-3">
+                  <div>
+                    <label htmlFor="acc-ctype" className="block text-xs font-medium text-[#98a4b5]">
+                      Metal &amp; Purity (Live Spot Pricing)
+                    </label>
+                    <select
+                      id="acc-ctype"
+                      value={newCommodityType}
+                      onChange={(e) => setNewCommodityType(e.target.value as CommodityType)}
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#11151b] px-3 py-2 text-sm text-[#f3f5f7]"
+                    >
+                      {COMMODITY_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label} —{' '}
+                          {formatMoney(
+                            getCommodityUnitPrice(opt.id, newCurrency, commodityPrices),
+                            newCurrency,
+                          )}
+                          /g
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label htmlFor="acc-grams" className="block text-xs font-medium text-[#98a4b5]">
+                        Weight (g)
+                      </label>
+                      <input
+                        id="acc-grams"
+                        type="number"
+                        inputMode="decimal"
+                        step="0.01"
+                        min="0.01"
+                        required
+                        placeholder="50"
+                        value={newWeightGrams}
+                        onChange={(e) => setNewWeightGrams(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#11151b] px-2.5 py-2 text-sm tabular-nums text-[#f3f5f7] outline-none focus:border-[#f59e0b]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="acc-curr" className="block text-xs font-medium text-[#98a4b5]">
+                        Currency
+                      </label>
+                      <select
+                        id="acc-curr"
+                        value={newCurrency}
+                        onChange={(e) => setNewCurrency(e.target.value as CurrencyCode)}
+                        className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#11151b] px-2.5 py-2 text-sm text-[#f3f5f7]"
+                      >
+                        <option value="GBP">GBP (£)</option>
+                        <option value="INR">INR (₹)</option>
+                        <option value="USD">USD ($)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="acc-cost" className="block text-xs font-medium text-[#98a4b5]">
+                        Cost (opt)
+                      </label>
+                      <input
+                        id="acc-cost"
+                        type="number"
+                        inputMode="decimal"
+                        step="0.01"
+                        min="0"
+                        placeholder="0"
+                        value={newCostBasis}
+                        onChange={(e) => setNewCostBasis(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#11151b] px-2.5 py-2 text-sm tabular-nums text-[#f3f5f7] outline-none focus:border-[#f59e0b]"
+                      />
+                    </div>
+                  </div>
+                  {Number(newWeightGrams) > 0 && (
+                    <div className="flex items-center justify-between rounded-lg bg-[#f59e0b]/10 px-3 py-2 text-xs tabular-nums">
+                      <span className="text-[#98a4b5]">Live Spot Value</span>
+                      <strong className="text-[#f59e0b]">
+                        {formatMoney(
+                          Number(newWeightGrams) *
+                            getCommodityUnitPrice(newCommodityType, newCurrency, commodityPrices),
+                          newCurrency,
+                        )}
+                      </strong>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <label htmlFor="acc-bal" className="block text-xs font-medium text-[#98a4b5]">
-                    Current Balance
-                  </label>
-                  <input
-                    id="acc-bal"
-                    type="number"
-                    inputMode="decimal"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={newBalance}
-                    onChange={(e) => setNewBalance(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
-                  />
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="acc-curr" className="block text-xs font-medium text-[#98a4b5]">
+                      Currency
+                    </label>
+                    <select
+                      id="acc-curr"
+                      value={newCurrency}
+                      onChange={(e) => setNewCurrency(e.target.value as CurrencyCode)}
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm text-[#f3f5f7]"
+                    >
+                      <option value="GBP">GBP (£)</option>
+                      <option value="USD">USD ($)</option>
+                      <option value="INR">INR (₹)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="acc-bal" className="block text-xs font-medium text-[#98a4b5]">
+                      Current Balance
+                    </label>
+                    <input
+                      id="acc-bal"
+                      type="number"
+                      inputMode="decimal"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={newBalance}
+                      onChange={(e) => setNewBalance(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               {accError && (
                 <p
@@ -804,6 +1004,7 @@ export function WealthView() {
                     className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7]"
                   >
                     <option value="cash">Cash &amp; Savings</option>
+                    <option value="gold">Commodities (Gold / Silver)</option>
                     <option value="pension">Pension</option>
                     <option value="property">Property</option>
                     <option value="credit_card">Credit Card</option>
@@ -827,16 +1028,79 @@ export function WealthView() {
                 </div>
               </div>
 
+              {editClass === 'gold' && (
+                <div className="grid grid-cols-3 gap-2 rounded-xl border border-[#f59e0b]/25 bg-[#090b0e] p-2.5">
+                  <div>
+                    <label htmlFor="ed-ctype" className="block text-[10px] text-[#98a4b5]">
+                      Purity
+                    </label>
+                    <select
+                      id="ed-ctype"
+                      value={editCommodityType}
+                      onChange={(e) => setEditCommodityType(e.target.value as CommodityType)}
+                      className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2 py-1.5 text-xs text-[#f3f5f7]"
+                    >
+                      {COMMODITY_OPTIONS.map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {o.short}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="ed-grams" className="block text-[10px] text-[#98a4b5]">
+                      Weight (g)
+                    </label>
+                    <input
+                      id="ed-grams"
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      value={editWeightGrams}
+                      onChange={(e) => setEditWeightGrams(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2 py-1.5 text-xs tabular-nums text-[#f3f5f7]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="ed-cost" className="block text-[10px] text-[#98a4b5]">
+                      Cost ({editCurrency})
+                    </label>
+                    <input
+                      id="ed-cost"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={editCostBasis}
+                      onChange={(e) => setEditCostBasis(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2 py-1.5 text-xs tabular-nums text-[#f3f5f7]"
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex gap-2">
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  step="0.01"
-                  aria-label="Update balance"
-                  value={editBalance}
-                  onChange={(e) => setEditBalance(e.target.value)}
-                  className="flex-1 rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-lg font-semibold tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
-                />
+                {editClass === 'gold' ? (
+                  <div className="flex flex-1 items-center justify-between rounded-xl border border-[#f59e0b]/30 bg-[#090b0e] px-3 py-2 text-sm tabular-nums">
+                    <span className="text-xs text-[#98a4b5]">Live Spot</span>
+                    <strong className="text-base text-[#f59e0b]">
+                      {formatMoney(
+                        (Number(editWeightGrams) || 0) *
+                          getCommodityUnitPrice(editCommodityType, editCurrency, commodityPrices),
+                        editCurrency,
+                      )}
+                    </strong>
+                  </div>
+                ) : (
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    step="0.01"
+                    aria-label="Update balance"
+                    value={editBalance}
+                    onChange={(e) => setEditBalance(e.target.value)}
+                    className="flex-1 rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-lg font-semibold tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                )}
                 <button
                   type="submit"
                   disabled={savingEdit}

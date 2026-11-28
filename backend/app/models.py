@@ -7,6 +7,7 @@ CurrencyCode = Literal["GBP", "USD", "INR", "EUR"]
 AccountClass = Literal[
     "cash", "brokerage", "pension", "property", "gold", "credit_card", "loan", "other"
 ]
+CommodityType = Literal["gold_24k", "gold_22k", "gold_18k", "silver"]
 
 
 def utc_now_iso() -> str:
@@ -39,6 +40,9 @@ class AccountCreate(BaseModel):
     account_class: AccountClass = "cash"
     balance: float = 0.0
     currency: CurrencyCode = "GBP"
+    commodity_type: CommodityType | None = None
+    weight_grams: float | None = Field(default=None, ge=0)
+    cost_basis: float | None = Field(default=None, ge=0)
 
 
 class AccountUpdate(BaseModel):
@@ -47,6 +51,9 @@ class AccountUpdate(BaseModel):
     balance: float | None = None
     currency: CurrencyCode | None = None
     account_class: AccountClass | None = None
+    commodity_type: CommodityType | None = None
+    weight_grams: float | None = Field(default=None, ge=0)
+    cost_basis: float | None = Field(default=None, ge=0)
 
 
 class AccountTransactionCreate(BaseModel):

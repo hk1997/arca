@@ -60,14 +60,89 @@ export function formatRelativeFreshness(
   return { label: `Updated ${diffDays}d ago`, isStale: false }
 }
 
+export type CommodityType = 'gold_24k' | 'gold_22k' | 'gold_18k' | 'silver'
+
+export interface CommodityPriceInfo {
+  label: string
+  ticker: string
+  purity: number
+  perGramUsd: number
+  perGramGbp: number
+  perGramInr: number
+  spotOzUsd: number
+  dayChangePct: number
+}
+
+export type CommodityPriceMap = Record<CommodityType, CommodityPriceInfo>
+
+export const DEFAULT_COMMODITY_PRICES: CommodityPriceMap = {
+  gold_24k: {
+    label: 'Physical Gold 24K',
+    ticker: 'GC=F',
+    purity: 1,
+    perGramUsd: 117.95,
+    perGramGbp: 89.88,
+    perGramInr: 10968,
+    spotOzUsd: 3668.5,
+    dayChangePct: 0.47,
+  },
+  gold_22k: {
+    label: 'Physical Gold 22K',
+    ticker: 'GC=F',
+    purity: 0.9167,
+    perGramUsd: 108.12,
+    perGramGbp: 82.39,
+    perGramInr: 10054,
+    spotOzUsd: 3668.5,
+    dayChangePct: 0.47,
+  },
+  gold_18k: {
+    label: 'Physical Gold 18K',
+    ticker: 'GC=F',
+    purity: 0.75,
+    perGramUsd: 88.46,
+    perGramGbp: 67.41,
+    perGramInr: 8226,
+    spotOzUsd: 3668.5,
+    dayChangePct: 0.47,
+  },
+  silver: {
+    label: 'Physical Silver',
+    ticker: 'SI=F',
+    purity: 1,
+    perGramUsd: 1.41,
+    perGramGbp: 1.07,
+    perGramInr: 131,
+    spotOzUsd: 43.7,
+    dayChangePct: 1.29,
+  },
+}
+
+export function getCommodityUnitPrice(
+  type: CommodityType,
+  currency: CurrencyCode,
+  prices: CommodityPriceMap,
+): number {
+  const info = prices[type]
+  if (!info) return 0
+  if (currency === 'USD') return info.perGramUsd
+  if (currency === 'INR') return info.perGramInr
+  return info.perGramGbp
+}
+
 export interface AccountItem {
   id: string
   name: string
   institution: string
   classification: 'asset' | 'liability'
-  accountClass: 'cash' | 'brokerage' | 'pension' | 'property' | 'credit_card' | 'loan'
+  accountClass: 'cash' | 'brokerage' | 'pension' | 'property' | 'gold' | 'credit_card' | 'loan'
   balance: number
   currency: CurrencyCode
+  commodityType?: CommodityType
+  weightGrams?: number
+  costBasis?: number
+  liveUnitPrice?: number
+  dayChangePct?: number
   owner: 'me' | 'partner'
   ownerName?: string
   updatedLabel: string

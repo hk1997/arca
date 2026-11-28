@@ -90,6 +90,32 @@ def test_accounts_transfer_and_net_worth_snapshot(client: TestClient) -> None:
     assert any(t["category"] == "Interest" and t["amount"] == 24.69 for t in txns)
     assert any(t["transaction_type"] == "transfer_out" and t["amount"] == -2000.0 for t in txns)
 
+    # Physical Gold (22K & 24K) live spot pricing
+    c_resp = client.get("/api/v1/commodities/prices")
+    assert c_resp.status_code == 200
+    c_prices = c_resp.json()["prices"]
+    assert c_prices["gold_24k"]["per_gram_gbp"] > c_prices["gold_22k"]["per_gram_gbp"] > 0
+
+    gold_acc = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "22K Gold Jewellery",
+            "institution": "Vault",
+            "classification": "asset",
+            "account_class": "gold",
+            "currency": "GBP",
+            "commodity_type": "gold_22k",
+            "weight_grams": 50.0,
+            "cost_basis": 3000.0,
+        },
+    )
+    assert gold_acc.status_code == 200
+    gdata = gold_acc.json()
+    assert gdata["commodity_type"] == "gold_22k"
+    assert gdata["weight_grams"] == 50.0
+    assert gdata["balance"] > 0
+    assert gdata["live_unit_price"] > 0
+
 
 def test_expenses_csv_upload_and_regex_rules(client: TestClient) -> None:
     rule = client.post(

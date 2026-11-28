@@ -16,6 +16,56 @@ DEFAULT_FX_FROM_GBP: dict[str, float] = {
 FX_TTL_SECONDS = 3600
 QUOTE_TTL_SECONDS = 900
 HIST_TTL_SECONDS = 21600  # 6 hours for 1Y daily close series
+TROY_OZ_GRAMS = 31.1034768
+
+COMMODITY_SPECS: dict[str, dict[str, Any]] = {
+    "gold_24k": {
+        "ticker": "GC=F",
+        "purity": 1.0,
+        "label": "Physical Gold 24K",
+        "fallback_oz": 2650.0,
+    },
+    "gold_22k": {
+        "ticker": "GC=F",
+        "purity": 22.0 / 24.0,
+        "label": "Physical Gold 22K",
+        "fallback_oz": 2650.0,
+    },
+    "gold_18k": {
+        "ticker": "GC=F",
+        "purity": 18.0 / 24.0,
+        "label": "Physical Gold 18K",
+        "fallback_oz": 2650.0,
+    },
+    "silver": {"ticker": "SI=F", "purity": 1.0, "label": "Physical Silver", "fallback_oz": 31.0},
+}
+
+
+def get_commodity_prices_per_gram(rates: dict[str, float] | None = None) -> dict[str, Any]:
+    """Live per-gram spot prices for Physical Gold (24K/22K/18K) & Silver via Yahoo Finance."""
+    fx = rates or get_fx_rates()
+    gold_q = get_live_quote("GC=F", fallback_price=2650.0)
+    silver_q = get_live_quote("SI=F", fallback_price=31.0)
+    quotes = {"GC=F": gold_q, "SI=F": silver_q}
+
+    out: dict[str, Any] = {}
+    for code, spec in COMMODITY_SPECS.items():
+        q = quotes[spec["ticker"]]
+        oz_usd = float(q.get("price") or spec["fallback_oz"])
+        usd_per_g = (oz_usd / TROY_OZ_GRAMS) * float(spec["purity"])
+        gbp_per_g = convert_amount(usd_per_g, "USD", "GBP", fx)
+        inr_per_g = convert_amount(usd_per_g, "USD", "INR", fx)
+        out[code] = {
+            "label": spec["label"],
+            "ticker": spec["ticker"],
+            "purity": round(float(spec["purity"]), 4),
+            "per_gram_usd": round(usd_per_g, 2),
+            "per_gram_gbp": round(gbp_per_g, 2),
+            "per_gram_inr": round(inr_per_g, 2),
+            "spot_oz_usd": round(oz_usd, 2),
+            "day_change_pct": float(q.get("day_change_pct") or 0.0),
+        }
+    return out
 
 
 def get_fx_rates() -> dict[str, float]:

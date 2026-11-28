@@ -16,9 +16,38 @@ from app.models import (
     utc_now_iso,
 )
 from app.services.csv_parser import parse_bank_statement_csv
-from app.services.market import convert_amount, get_fx_rates, get_live_quote
+from app.services.market import (
+    convert_amount,
+    get_commodity_prices_per_gram,
+    get_fx_rates,
+    get_live_quote,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["wealth"])
+
+
+def _reprice_commodity_account(
+    acc: dict[str, Any],
+    rates: dict[str, float],
+    commodity_prices: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """If an account tracks physical gold/silver in grams, compute its live spot balance."""
+    ctype = acc.get("commodity_type")
+    grams = float(acc.get("weight_grams") or 0.0)
+    if acc.get("account_class") != "gold" or not ctype or grams <= 0:
+        return acc
+    prices = commodity_prices or get_commodity_prices_per_gram(rates)
+    info = prices.get(str(ctype))
+    if not info:
+        return acc
+    curr = str(acc.get("currency", "GBP")).upper()
+    unit_gbp = float(info["per_gram_gbp"])
+    unit_curr = convert_amount(unit_gbp, "GBP", curr, rates)
+    enriched = dict(acc)
+    enriched["balance"] = round(grams * unit_curr, 2)
+    enriched["live_unit_price"] = round(unit_curr, 2)
+    enriched["day_change_pct"] = float(info.get("day_change_pct") or 0.0)
+    return enriched
 
 
 def compute_household_net_worth_gbp(
@@ -27,13 +56,19 @@ def compute_household_net_worth_gbp(
 ) -> dict[str, float]:
     rates = get_fx_rates()
     accounts = query_prefix(f"HH#{household_id}", "ACC#")
+    has_gold = any(
+        a.get("account_class") == "gold" and float(a.get("weight_grams") or 0.0) > 0
+        for a in accounts
+    )
+    commodity_prices = get_commodity_prices_per_gram(rates) if has_gold else None
     assets = 0.0
     liabilities = 0.0
-    for acc in accounts:
-        if acc.get("account_class") == "brokerage":
+    for raw_acc in accounts:
+        if raw_acc.get("account_class") == "brokerage":
             continue
-        if owner_id and acc.get("owner_id") != owner_id:
+        if owner_id and raw_acc.get("owner_id") != owner_id:
             continue
+        acc = _reprice_commodity_account(raw_acc, rates, commodity_prices)
         bal_gbp = convert_amount(
             float(acc.get("balance", 0.0)),
             str(acc.get("currency", "GBP")),
@@ -111,6 +146,12 @@ def fx_rates() -> dict[str, Any]:
     return {"base": "GBP", "rates": get_fx_rates()}
 
 
+@router.get("/commodities/prices")
+def commodity_prices() -> dict[str, Any]:
+    rates = get_fx_rates()
+    return {"prices": get_commodity_prices_per_gram(rates), "updated_at": utc_now_iso()}
+
+
 @router.get("/accounts")
 def list_accounts(
     scope: str = "household",
@@ -119,7 +160,14 @@ def list_accounts(
     items = query_prefix(f"HH#{ctx.household_id}", "ACC#")
     if scope == "solo":
         items = [i for i in items if i.get("owner_id") == ctx.user_id]
-    return items
+    has_gold = any(
+        i.get("account_class") == "gold" and float(i.get("weight_grams") or 0.0) > 0 for i in items
+    )
+    if not has_gold:
+        return items
+    rates = get_fx_rates()
+    c_prices = get_commodity_prices_per_gram(rates)
+    return [_reprice_commodity_account(i, rates, c_prices) for i in items]
 
 
 @router.post("/accounts")
@@ -129,7 +177,7 @@ def create_account(
 ) -> dict[str, Any]:
     acc_id = f"acc_{uuid.uuid4().hex[:10]}"
     now = utc_now_iso()
-    item = {
+    item: dict[str, Any] = {
         "pk": f"HH#{ctx.household_id}",
         "sk": f"ACC#{acc_id}",
         "id": acc_id,
@@ -143,6 +191,19 @@ def create_account(
         "created_at": now,
         "updated_at": now,
     }
+    if payload.commodity_type:
+        item["commodity_type"] = payload.commodity_type
+    if payload.weight_grams is not None:
+        item["weight_grams"] = round(payload.weight_grams, 4)
+    if payload.cost_basis is not None:
+        item["cost_basis"] = round(payload.cost_basis, 2)
+
+    if item["account_class"] == "gold" and item.get("commodity_type") and item.get("weight_grams"):
+        rates = get_fx_rates()
+        repriced = _reprice_commodity_account(item, rates)
+        item["balance"] = repriced["balance"]
+        saved = put_item(item)
+        return _reprice_commodity_account(saved, rates)
     return put_item(item)
 
 
@@ -155,11 +216,30 @@ def update_account(
     item = get_item(f"HH#{ctx.household_id}", f"ACC#{account_id}")
     if not item:
         raise HTTPException(status_code=404, detail="Account not found")
-    for field in ("name", "institution", "balance", "currency", "account_class"):
+    for field in (
+        "name",
+        "institution",
+        "balance",
+        "currency",
+        "account_class",
+        "commodity_type",
+        "weight_grams",
+        "cost_basis",
+    ):
         val = getattr(payload, field)
         if val is not None:
             item[field] = val
     item["updated_at"] = utc_now_iso()
+    if (
+        item.get("account_class") == "gold"
+        and item.get("commodity_type")
+        and item.get("weight_grams")
+    ):
+        rates = get_fx_rates()
+        repriced = _reprice_commodity_account(item, rates)
+        item["balance"] = repriced["balance"]
+        saved = put_item(item)
+        return _reprice_commodity_account(saved, rates)
     return put_item(item)
 
 
