@@ -143,6 +143,24 @@ interface PortfolioAnalyticsResponse {
     avg_loss?: number
     recent_sells: ClosedSellTrade[]
   }
+  uk_tax?: {
+    tax_year: string
+    start_date: string
+    end_date: string
+    currency: string
+    isa_allowance: number
+    isa_used: number
+    isa_remaining: number
+    isa_used_source: 'deposits' | 'buys_estimate'
+    isa_realized_tax_free: number
+    isa_dividends_tax_free: number
+    cgt_allowance: number
+    taxable_realized_gains: number
+    cgt_remaining: number
+    cgt_over_allowance: number
+    dividend_allowance: number
+    taxable_dividends: number
+  }
 }
 
 type PillTone = 'good' | 'warn' | 'bad' | 'neutral'
@@ -1619,6 +1637,137 @@ export function InvestView() {
               </p>
             </div>
           </div>
+
+          {/* UK Tax Year ISA Allowance & Taxable CGT Tracker */}
+          {analytics?.uk_tax && (
+            <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold">
+                    UK Tax Year {analytics.uk_tax.tax_year} · ISA &amp; CGT Tracker
+                  </h2>
+                  <p className="text-[11px] text-[#687588]">
+                    {analytics.uk_tax.start_date} → {analytics.uk_tax.end_date} · ISA tax-free vs
+                    taxable GIA / RSU gains
+                  </p>
+                </div>
+                <span className="rounded-full bg-[#38bdf8]/15 px-2 py-0.5 text-[10px] font-semibold text-[#38bdf8]">
+                  HMRC Allowances
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {/* ISA Allowance Card */}
+                <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-3 tabular-nums">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[#f3f5f7]">ISA Allowance</span>
+                    <span className="text-[11px] text-[#98a4b5]">
+                      {formatMoney(analytics.uk_tax.isa_used, currency)} /{' '}
+                      {formatMoney(analytics.uk_tax.isa_allowance, currency)}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+                    <div
+                      className="h-full rounded-full bg-[#22c58b]"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          analytics.uk_tax.isa_allowance > 0
+                            ? (analytics.uk_tax.isa_used / analytics.uk_tax.isa_allowance) * 100
+                            : 0,
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#687588]">
+                    <span>
+                      Remaining:{' '}
+                      <strong className="text-[#22c58b]">
+                        {formatMoney(analytics.uk_tax.isa_remaining, currency)}
+                      </strong>
+                    </span>
+                    <span>
+                      {analytics.uk_tax.isa_used_source === 'deposits'
+                        ? 'From ISA deposits'
+                        : 'Est. from ISA buys'}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 border-t border-[#1f2733] pt-1.5 text-[11px] text-[#98a4b5]">
+                    ISA Tax-Free Gains:{' '}
+                    <strong className="text-[#22c58b]">
+                      {formatMoney(analytics.uk_tax.isa_realized_tax_free, currency, {
+                        signed: true,
+                      })}
+                    </strong>{' '}
+                    · Divs {formatMoney(analytics.uk_tax.isa_dividends_tax_free, currency)}
+                  </p>
+                </div>
+
+                {/* Taxable Capital Gains Card */}
+                <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-3 tabular-nums">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[#f3f5f7]">Taxable CGT (Non-ISA)</span>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        analytics.uk_tax.cgt_over_allowance > 0
+                          ? 'text-[#f06464]'
+                          : 'text-[#22c58b]'
+                      }`}
+                    >
+                      {formatMoney(analytics.uk_tax.taxable_realized_gains, currency, {
+                        signed: true,
+                      })}{' '}
+                      / {formatMoney(analytics.uk_tax.cgt_allowance, currency)}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+                    <div
+                      className={`h-full rounded-full ${
+                        analytics.uk_tax.cgt_over_allowance > 0
+                          ? 'bg-[#f06464]'
+                          : 'bg-[#38bdf8]'
+                      }`}
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          analytics.uk_tax.cgt_allowance > 0
+                            ? (Math.max(0, analytics.uk_tax.taxable_realized_gains) /
+                                analytics.uk_tax.cgt_allowance) *
+                              100
+                            : 0,
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#687588]">
+                    {analytics.uk_tax.cgt_over_allowance > 0 ? (
+                      <span className="text-[#f06464]">
+                        Over £3k exemption by{' '}
+                        <strong>
+                          {formatMoney(analytics.uk_tax.cgt_over_allowance, currency)}
+                        </strong>
+                      </span>
+                    ) : (
+                      <span>
+                        CGT Exempt Left:{' '}
+                        <strong className="text-[#38bdf8]">
+                          {formatMoney(analytics.uk_tax.cgt_remaining, currency)}
+                        </strong>
+                      </span>
+                    )}
+                    <span>GIA / RSU sells</span>
+                  </div>
+                  <p className="mt-1.5 border-t border-[#1f2733] pt-1.5 text-[11px] text-[#98a4b5]">
+                    Taxable Dividends:{' '}
+                    <strong className="text-[#f3f5f7]">
+                      {formatMoney(analytics.uk_tax.taxable_dividends, currency)}
+                    </strong>{' '}
+                    / {formatMoney(analytics.uk_tax.dividend_allowance, currency)} allowance
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
 
           {/* Win / Loss Visual Bar + Avg Win / Avg Loss */}
           {allSells.length > 0 && (

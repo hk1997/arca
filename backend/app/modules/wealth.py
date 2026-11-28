@@ -18,6 +18,7 @@ from app.models import (
 from app.services.csv_parser import parse_bank_statement_csv
 from app.services.market import (
     convert_amount,
+    get_5y_daily_closes,
     get_commodity_prices_per_gram,
     get_fx_rates,
     get_live_quote,
@@ -510,3 +511,113 @@ def net_worth_history(
     else:
         snaps.append(live_point)
     return snaps
+
+
+@router.post("/net-worth/backfill")
+def backfill_net_worth_history(
+    months: int = 12,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Reconstruct monthly historical net worth snapshots from actual 1Y equity closes + accounts.
+
+    Never overwrites existing real nightly snapshots captured by EventBridge.
+    """
+    rates = get_fx_rates()
+    accounts = query_prefix(f"HH#{ctx.household_id}", "ACC#")
+    has_gold = any(
+        a.get("account_class") == "gold" and float(a.get("weight_grams") or 0.0) > 0
+        for a in accounts
+    )
+    commodity_prices = get_commodity_prices_per_gram(rates) if has_gold else None
+
+    non_eq_assets_gbp = 0.0
+    liabilities_gbp = 0.0
+    for raw_acc in accounts:
+        if raw_acc.get("account_class") == "brokerage":
+            continue
+        acc = _reprice_commodity_account(raw_acc, rates, commodity_prices)
+        bal_gbp = convert_amount(
+            float(acc.get("balance", 0.0)),
+            str(acc.get("currency", "GBP")),
+            "GBP",
+            rates,
+        )
+        if acc.get("classification") == "liability":
+            liabilities_gbp += bal_gbp
+        else:
+            non_eq_assets_gbp += bal_gbp
+
+    ports = [
+        p
+        for p in query_prefix(f"HH#{ctx.household_id}", "PORT#")
+        if str(p.get("sk", "")).count("#") == 1
+    ]
+    all_holdings: list[dict[str, Any]] = []
+    unique_tickers: set[str] = set()
+    for port in ports:
+        for h in query_prefix(f"PORT#{port['id']}", "HOLDING#"):
+            tk = str(h.get("ticker") or "").upper()
+            if tk and float(h.get("shares") or 0.0) > 0:
+                all_holdings.append(h)
+                unique_tickers.add(tk)
+
+    hist_by_ticker: dict[str, list[tuple[str, float]]] = {}
+    if unique_tickers:
+        with ThreadPoolExecutor(max_workers=min(10, len(unique_tickers))) as pool:
+            futs = {tk: pool.submit(get_5y_daily_closes, tk) for tk in unique_tickers}
+            for tk, fut in futs.items():
+                series_map = fut.result()
+                if series_map:
+                    hist_by_ticker[tk] = sorted(series_map.items())
+
+    existing_dates = {
+        str(s.get("date")) for s in query_prefix(f"HH#{ctx.household_id}", "SNAP#") if s.get("date")
+    }
+
+    now_dt = datetime.now(UTC)
+    target_months = max(3, min(months, 24))
+    created = 0
+    now_iso = utc_now_iso()
+
+    for m_back in range(target_months, 0, -1):
+        # Compute 1st-of-month date `m_back` months ago
+        year = now_dt.year
+        month = now_dt.month - m_back
+        while month <= 0:
+            month += 12
+            year -= 1
+        snap_date = f"{year:04d}-{month:02d}-01"
+        if snap_date in existing_dates:
+            continue
+
+        eq_gbp = 0.0
+        for h in all_holdings:
+            tk = str(h.get("ticker") or "").upper()
+            shares = float(h.get("shares") or 0.0)
+            curr = str(h.get("currency") or "USD")
+            series = hist_by_ticker.get(tk) or []
+            px = float(h.get("avg_cost") or 0.0)
+            for dt_str, close_px in series:
+                if dt_str <= snap_date:
+                    px = close_px
+                else:
+                    break
+            eq_gbp += convert_amount(shares * px, curr, "GBP", rates)
+
+        tot_assets = round(non_eq_assets_gbp + eq_gbp, 2)
+        tot_liab = round(liabilities_gbp, 2)
+        put_item(
+            {
+                "pk": f"HH#{ctx.household_id}",
+                "sk": f"SNAP#{snap_date}",
+                "date": snap_date,
+                "total_assets_gbp": tot_assets,
+                "total_liabilities_gbp": tot_liab,
+                "net_worth_gbp": round(tot_assets - tot_liab, 2),
+                "source": "backfill",
+                "updated_at": now_iso,
+            }
+        )
+        created += 1
+
+    return {"created_snapshots": created, "months_requested": target_months}

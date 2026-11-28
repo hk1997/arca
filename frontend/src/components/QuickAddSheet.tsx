@@ -3,19 +3,6 @@ import { ArrowRightLeft, ReceiptText, Target, X } from 'lucide-react'
 import { CURRENCY_SYMBOL } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
-const EXPENSE_CATEGORIES = [
-  'Groceries',
-  'Dining',
-  'Transport',
-  'Utilities',
-  'Housing',
-  'Shopping',
-  'Travel',
-  'Subscriptions',
-  'Health',
-  'Personal',
-]
-
 export function QuickAddSheet() {
   const {
     quickAddOpen,
@@ -24,6 +11,7 @@ export function QuickAddSheet() {
     currency,
     accounts,
     goals,
+    availableCategories,
     addExpense,
     addTransfer,
     addGoalContribution,
@@ -33,6 +21,7 @@ export function QuickAddSheet() {
   const [amount, setAmount] = useState('')
   const [merchant, setMerchant] = useState('')
   const [category, setCategory] = useState('Groceries')
+  const [customCategory, setCustomCategory] = useState('')
   const [isJoint, setIsJoint] = useState(true)
   const [fromId, setFromId] = useState('')
   const [toId, setToId] = useState('')
@@ -69,7 +58,8 @@ export function QuickAddSheet() {
     if (!Number.isFinite(num) || num <= 0 || !canSubmit) return
 
     if (mode === 'expense') {
-      addExpense({ merchant, category, amount: num, isJoint })
+      const finalCategory = customCategory.trim() || category
+      addExpense({ merchant, category: finalCategory, amount: num, isJoint })
     } else if (mode === 'transfer') {
       addTransfer({ fromId, toId, amount: num, note: merchant })
     } else {
@@ -78,6 +68,7 @@ export function QuickAddSheet() {
 
     setAmount('')
     setMerchant('')
+    setCustomCategory('')
     closeQuickAdd()
   }
 
@@ -168,13 +159,16 @@ export function QuickAddSheet() {
               <div>
                 <span className="block text-xs font-medium text-[#98a4b5]">Category</span>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {EXPENSE_CATEGORIES.map((cat) => (
+                  {availableCategories.slice(0, 12).map((cat) => (
                     <button
                       key={cat}
                       type="button"
-                      onClick={() => setCategory(cat)}
+                      onClick={() => {
+                        setCategory(cat)
+                        setCustomCategory('')
+                      }}
                       className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                        category === cat
+                        !customCategory && category === cat
                           ? 'bg-[#22c58b]/20 text-[#22c58b] ring-1 ring-[#22c58b]/40'
                           : 'bg-[#171d26] text-[#98a4b5] hover:text-[#f3f5f7]'
                       }`}
@@ -183,6 +177,13 @@ export function QuickAddSheet() {
                     </button>
                   ))}
                 </div>
+                <input
+                  type="text"
+                  placeholder="Or type custom category..."
+                  value={customCategory}
+                  onChange={(e) => setCustomCategory(e.target.value)}
+                  className="mt-2 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
               </div>
 
               <label className="flex items-center justify-between rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm">

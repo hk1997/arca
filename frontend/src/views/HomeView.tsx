@@ -39,6 +39,7 @@ export function HomeView() {
     automations,
     setActiveTab,
     runAutomationNow,
+    backfillNetWorthHistory,
   } = useArca()
 
   const cashTotal = accounts
@@ -205,14 +206,23 @@ export function HomeView() {
                   ? `1 snapshot captured (${netWorthHistory[0].date}). Trend chart unlocks after the next nightly capture.`
                   : 'No historical snapshots saved yet — EventBridge captures automatically at 23:59 UTC.'}
               </span>
-              <button
-                type="button"
-                onClick={() => runAutomationNow('nightly_snapshot')}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1 text-[11px] font-medium text-[#22c58b] hover:border-[#22c58b]/40"
-              >
-                <Camera className="h-3 w-3" />
-                Capture Now
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void backfillNetWorthHistory(12)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#22c58b] px-2.5 py-1 text-[11px] font-semibold text-[#06130e] hover:bg-[#1eb37d]"
+                >
+                  Build 12M History
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAutomationNow('nightly_snapshot')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1 text-[11px] font-medium text-[#22c58b] hover:border-[#22c58b]/40"
+                >
+                  <Camera className="h-3 w-3" />
+                  Capture Now
+                </button>
+              </div>
             </div>
           )}
         </div>

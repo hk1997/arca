@@ -26,10 +26,17 @@ describe('Arca Interactive Mock', () => {
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Spend' })[0])
     expect(screen.getByText(/Uncategorized Triage/i)).toBeInTheDocument()
+    expect(screen.getByText(/Joint Spend Split/i)).toBeInTheDocument()
 
     const triageShoppingBtn = screen.getAllByRole('button', { name: 'Shopping' })[0]
     fireEvent.click(triageShoppingBtn)
     expect(screen.getByText('AMZN MKTP UK*8F21')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Trends/i }))
+    expect(screen.getByText(/Avg Monthly Burn/i)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Recurring/i }))
+    expect(screen.getByText(/Fixed Monthly Bills/i)).toBeInTheDocument()
   })
 
   it('opens Quick Add sheet and saves a new expense', () => {

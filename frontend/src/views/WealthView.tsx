@@ -54,6 +54,7 @@ export function WealthView() {
     addAccountTransaction,
     uploadAccountStatementCsv,
     runAutomationNow,
+    backfillNetWorthHistory,
   } = useArca()
 
   const [subTab, setSubTab] = useState<'accounts' | 'history'>('accounts')
@@ -673,14 +674,25 @@ export function WealthView() {
                 Captured automatically every night at 23:59 UTC via EventBridge → DynamoDB
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => runAutomationNow('nightly_snapshot')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-xs font-medium text-[#22c58b] hover:border-[#22c58b]/40"
-            >
-              <Camera className="h-3.5 w-3.5" />
-              Capture Snapshot
-            </button>
+            <div className="flex items-center gap-2">
+              {netWorthHistory.length < 3 && (
+                <button
+                  type="button"
+                  onClick={() => void backfillNetWorthHistory(12)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c58b] px-3 py-1.5 text-xs font-semibold text-[#06130e] hover:bg-[#1eb37d]"
+                >
+                  Build 12M History
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => runAutomationNow('nightly_snapshot')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-xs font-medium text-[#22c58b] hover:border-[#22c58b]/40"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                Capture Snapshot
+              </button>
+            </div>
           </div>
           <div className="mt-4">
             {historyChart.hasTrend ? (

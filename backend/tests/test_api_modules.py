@@ -153,8 +153,47 @@ def test_expenses_csv_upload_and_regex_rules(client: TestClient) -> None:
     assert budget_resp.json()["monthly_limit_gbp"] == 2500.0
     assert client.get("/api/v1/budgets").json()["category_limits_gbp"]["Groceries"] == 500.0
 
+    # Amex UK CSV preview (positive = spend, negative = payment/refund, auto-unchecks transfers)
+    amex_csv = (
+        "Date,Description,Card Member,Account #,Amount\n"
+        "26/11/2026,DISHOOM SHOREDITCH,HARDIK,XXXX-1234,68.50\n"
+        "25/11/2026,PAYMENT RECEIVED - THANK YOU,HARDIK,XXXX-1234,-500.00\n"
+        "24/11/2026,TRADING 212 TOPUP,HARDIK,XXXX-1234,200.00\n"
+    )
+    prev = client.post(
+        "/api/v1/expenses/preview",
+        files={"file": ("amex.csv", amex_csv.encode("utf-8"), "text/csv")},
+    )
+    assert prev.status_code == 200
+    pdata = prev.json()
+    assert pdata["detected_bank"] == "Amex UK"
+    assert pdata["total_rows"] == 2  # skipped -500 repayment
+    dishoom = next(r for r in pdata["rows"] if "DISHOOM" in r["merchant"])
+    t212 = next(r for r in pdata["rows"] if "TRADING 212" in r["merchant"])
+    assert dishoom["selected"] is True
+    assert t212["is_likely_transfer"] is True
+    assert t212["selected"] is False
+
+    commit = client.post(
+        "/api/v1/expenses/commit",
+        json={
+            "items": [
+                {
+                    "date": dishoom["date"],
+                    "merchant": dishoom["merchant"],
+                    "amount": dishoom["amount"],
+                    "currency": "GBP",
+                    "category": "Outing",
+                    "is_joint": True,
+                }
+            ]
+        },
+    )
+    assert commit.status_code == 200
+    assert commit.json()["imported"] == 1
+
     expenses = client.get("/api/v1/expenses", params={"month": "2026-11"}).json()
-    assert len(expenses) == 2
+    assert len(expenses) == 3
     by_merchant = {e["merchant"]: e for e in expenses}
     assert by_merchant["WAITROSE CANARY WHARF"]["category"] == "Groceries"
     assert by_merchant["AMZN MKTP UK"]["uncategorized"] is True
@@ -281,6 +320,18 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert manual_sell.json()["realized_pnl_gbp"] > 0
 
     assert "net_total_pnl" in body["actual_return"]
+    assert "uk_tax" in body
+    assert body["uk_tax"]["isa_allowance"] == 20000.0
+    assert body["uk_tax"]["isa_used"] == 5000.0  # D1 deposit in Trading 212 ISA!
+    assert body["uk_tax"]["cgt_allowance"] == 3000.0
+
+    tax_resp = client.get("/api/v1/tax/uk-summary")
+    assert tax_resp.status_code == 200
+    assert tax_resp.json()["isa_used"] == 5000.0
+
+    bf = client.post("/api/v1/net-worth/backfill", params={"months": 6})
+    assert bf.status_code == 200
+    assert bf.json()["created_snapshots"] >= 1
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]
 

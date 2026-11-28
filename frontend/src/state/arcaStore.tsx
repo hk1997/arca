@@ -76,6 +76,30 @@ function readUrlState(): { tab: TabId; port: string } {
   return { tab, port }
 }
 
+export interface ExpensePreviewRow {
+  row_id: string
+  date: string
+  month: string
+  merchant: string
+  amount: number
+  amount_gbp: number
+  currency: CurrencyCode
+  category: string
+  uncategorized: boolean
+  is_joint: boolean
+  is_duplicate: boolean
+  is_likely_transfer: boolean
+  selected: boolean
+}
+
+export interface ExpensePreviewResponse {
+  detected_bank: string
+  total_rows: number
+  duplicates_count: number
+  transfers_count: number
+  rows: ExpensePreviewRow[]
+}
+
 interface ArcaContextValue {
   mode: 'demo' | 'live'
   authenticated: boolean
@@ -113,6 +137,7 @@ interface ArcaContextValue {
   latestDigest: MonthlyDigest | null
   accountTxns: AccountTransaction[]
   expenses: ExpenseItem[]
+  availableCategories: string[]
   rules: CategoryRule[]
   portfolios: PortfolioSummary[]
   holdings: PortfolioHolding[]
@@ -132,6 +157,18 @@ interface ArcaContextValue {
   deleteCategoryRule: (ruleId: string) => Promise<void>
   saveBudget: (monthlyLimit: number, categoryLimits?: Record<string, number>) => Promise<void>
   uploadExpensesCsv: (file: File, isJoint?: boolean) => Promise<string>
+  previewExpensesCsv: (file: File, isJoint?: boolean) => Promise<ExpensePreviewResponse>
+  commitExpensesCsv: (
+    items: Array<{
+      date: string
+      merchant: string
+      amount: number
+      currency: CurrencyCode
+      category: string
+      is_joint: boolean
+    }>,
+  ) => Promise<string>
+  backfillNetWorthHistory: (months?: number) => Promise<void>
   uploadAccountStatementCsv: (
     accountId: string,
     file: File,
@@ -1026,6 +1063,86 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     return msg
   }
 
+  const previewExpensesCsv: ArcaContextValue['previewExpensesCsv'] = async (
+    file,
+    isJoint = false,
+  ) => {
+    if (mode === 'live') {
+      return trackAction('Analyzing bank CSV...', async () => {
+        return apiUploadCsv<ExpensePreviewResponse>(
+          `/api/v1/expenses/preview?is_joint=${isJoint ? 'true' : 'false'}`,
+          file,
+        )
+      })
+    }
+    return {
+      detected_bank: 'Demo Bank CSV',
+      total_rows: 1,
+      duplicates_count: 0,
+      transfers_count: 0,
+      rows: [
+        {
+          row_id: 'demo-1',
+          date: new Date().toISOString().slice(0, 10),
+          month: new Date().toISOString().slice(0, 7),
+          merchant: file.name.replace(/\.csv$/i, ''),
+          amount: 25,
+          amount_gbp: 25,
+          currency: 'GBP',
+          category: 'Shopping',
+          uncategorized: false,
+          is_joint: isJoint,
+          is_duplicate: false,
+          is_likely_transfer: false,
+          selected: true,
+        },
+      ],
+    }
+  }
+
+  const commitExpensesCsv: ArcaContextValue['commitExpensesCsv'] = async (items) => {
+    if (mode === 'live') {
+      return trackAction('Importing selected expenses...', async () => {
+        const res = await apiFetch<{
+          imported: number
+          uncategorized: number
+          skipped_duplicates?: number
+        }>('/api/v1/expenses/commit', {
+          method: 'POST',
+          body: JSON.stringify({ items }),
+        })
+        await syncFromApi()
+        const dupNote = res.skipped_duplicates ? `, ${res.skipped_duplicates} duplicates skipped` : ''
+        const msg = `Imported ${res.imported} expenses (${res.uncategorized} need triage${dupNote}).`
+        showToast('success', msg)
+        return msg
+      })
+    }
+    const msg = `Demo mode: imported ${items.length} expenses.`
+    showToast('success', msg)
+    return msg
+  }
+
+  const backfillNetWorthHistory: ArcaContextValue['backfillNetWorthHistory'] = async (
+    months = 12,
+  ) => {
+    if (mode === 'live') {
+      await trackAction(
+        'Reconstructing 12M Net Worth history...',
+        async () => {
+          const res = await apiFetch<{ created_snapshots: number }>(
+            `/api/v1/net-worth/backfill?months=${months}`,
+            { method: 'POST' },
+          )
+          await syncFromApi()
+          showToast('success', `Built ${res.created_snapshots} historical monthly snapshots`)
+        },
+      )
+    } else {
+      showToast('info', 'Demo mode already displays 12M Net Worth history')
+    }
+  }
+
   const uploadAccountStatementCsv: ArcaContextValue['uploadAccountStatementCsv'] = async (
     accountId,
     file,
@@ -1758,6 +1875,39 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const availableCategories = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const e of expenses) {
+      const cat = e.category.trim()
+      if (!cat || cat.toLowerCase() === 'uncategorized') continue
+      counts.set(cat, (counts.get(cat) ?? 0) + 1)
+    }
+    for (const r of rules) {
+      const cat = r.category.trim()
+      if (!cat || cat.toLowerCase() === 'uncategorized') continue
+      if (!counts.has(cat)) counts.set(cat, 0)
+    }
+    const defaults = [
+      'Groceries',
+      'Outing',
+      'Travel',
+      'Utilities',
+      'Shopping',
+      'Rent',
+      'Dining',
+      'Transport',
+      'Subscriptions',
+      'Health',
+      'Personal',
+    ]
+    for (const d of defaults) {
+      if (!counts.has(d)) counts.set(d, -1)
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([cat]) => cat)
+  }, [expenses, rules])
+
   return (
     <ArcaContext.Provider
       value={{
@@ -1797,6 +1947,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         latestDigest,
         accountTxns,
         expenses: scope === 'household' ? expenses : expenses.filter((e) => e.owner === 'me'),
+        availableCategories,
         rules,
         portfolios,
         holdings,
@@ -1813,6 +1964,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         deleteCategoryRule,
         saveBudget,
         uploadExpensesCsv,
+        previewExpensesCsv,
+        commitExpensesCsv,
+        backfillNetWorthHistory,
         uploadAccountStatementCsv,
         uploadBrokerCsv,
         createAccount,

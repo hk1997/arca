@@ -203,16 +203,31 @@ def parse_bank_statement_csv(
     return results
 
 
-def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
-    """Parse generic bank/card CSV statements (including headerless HSBC UK) into expense rows."""
+_TRANSFER_OR_REPAY_RE = re.compile(
+    r"(internet transfer|mobile transfer|payment received|thank you|"
+    r"direct debit payment|card payment|amex payment|american express|"
+    r"trading\s*212|revolut\s*top|pot transfer|flex payment|"
+    r"faster payment\s+to\s+self|tfr$)",
+    re.IGNORECASE,
+)
+
+
+def _is_likely_transfer(desc: str, category: str = "") -> bool:
+    if category.strip().lower() in ("transfer", "transfers", "credit card payment", "savings"):
+        return True
+    return bool(_TRANSFER_OR_REPAY_RE.search(desc or ""))
+
+
+def parse_expenses_csv_with_metadata(content: str) -> dict[str, Any]:
+    """Auto-detect UK bank/card CSVs (HSBC, Amex UK, Monzo, Revolut, Generic) into expense rows."""
     if not content.strip():
-        return []
+        return {"detected_bank": "Unknown", "rows": []}
 
     cleaned_content = content.lstrip("\ufeff")
     raw_rows = list(csv.reader(io.StringIO(cleaned_content)))
     if _is_headerless_hsbc_rows(raw_rows):
         stmt = parse_bank_statement_csv(cleaned_content, default_currency="GBP")
-        return [
+        rows = [
             {
                 "date": r["date"],
                 "month": r["month"],
@@ -220,33 +235,68 @@ def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
                 "amount": abs(r["amount"]),
                 "currency": r["currency"],
                 "category": "" if r["category"] == "General" else r["category"],
+                "is_likely_transfer": _is_likely_transfer(
+                    r["raw_description"], r["category"]
+                ),
             }
             for r in stmt
             if r["amount"] < 0
         ]
+        return {"detected_bank": "HSBC UK", "rows": rows}
 
     reader = csv.DictReader(io.StringIO(cleaned_content))
     if not reader.fieldnames:
-        return []
+        return {"detected_bank": "Unknown", "rows": []}
+
+    low_fields = {c.strip().lower(): c for c in reader.fieldnames}
+    is_amex = (
+        any(k in low_fields for k in ("card member", "account #", "extended details"))
+        and "amount" in low_fields
+    )
+    is_monzo = "transaction id" in low_fields and (
+        "money out" in low_fields or "emoji" in low_fields
+    )
+    is_revolut = (
+        "started date" in low_fields
+        and "completed date" in low_fields
+        and "state" in low_fields
+    )
+
+    detected_bank = (
+        "Amex UK"
+        if is_amex
+        else "Monzo"
+        if is_monzo
+        else "Revolut"
+        if is_revolut
+        else "Bank / Card CSV"
+    )
 
     col_map: dict[str, str] = {}
     for col in reader.fieldnames:
         low = col.strip().lower()
-        if low in ("date", "transaction date", "posted date", "time"):
+        if low in ("date", "transaction date", "posted date", "started date", "time"):
             col_map.setdefault("date", col)
         elif low in ("description", "merchant", "name", "payee", "details", "narrative"):
             col_map.setdefault("merchant", col)
-        elif low in ("amount", "value", "debit", "money out", "gbp", "total"):
-            col_map.setdefault("amount", col)
+        elif low in ("amount", "value", "money out", "debit", "gbp", "total"):
+            if "amount" not in col_map or low == "money out":
+                col_map["amount"] = col
         elif low in ("category",):
             col_map.setdefault("category", col)
         elif low in ("currency",):
             col_map.setdefault("currency", col)
+        elif low in ("state",):
+            col_map.setdefault("state", col)
 
     raw_entries: list[tuple[dict[str, Any], float]] = []
     has_negative = False
     has_positive = False
     for row in reader:
+        if is_revolut:
+            state = (row.get(col_map.get("state", "")) or "").strip().upper()
+            if state and state not in ("COMPLETED", "PENDING"):
+                continue
         merchant = (row.get(col_map.get("merchant", "")) or "").strip()
         raw_amount = _parse_float(row.get(col_map.get("amount", "")))
         if not merchant or raw_amount == 0:
@@ -257,27 +307,39 @@ def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
             has_positive = True
         raw_entries.append((row, raw_amount))
 
-    # If the statement uses signed amounts (negative = spend, positive = refund/salary credit),
-    # skip positive inflows/refunds so they are not counted as expenses.
+    # Amex UK uses POSITIVE for spend and NEGATIVE for repayments/refunds.
+    # Most UK bank accounts (HSBC, Monzo, Revolut) use NEGATIVE for spend, POSITIVE for inflows.
     mixed_sign = has_negative and has_positive
+    using_money_out_col = col_map.get("amount", "").strip().lower() in ("money out", "debit")
 
     rows: list[dict[str, Any]] = []
     for row, raw_amount in raw_entries:
-        if mixed_sign and raw_amount > 0:
+        if is_amex:
+            if raw_amount < 0:
+                continue
+        elif mixed_sign and not using_money_out_col and raw_amount > 0:
             continue
         date_str = _parse_iso_date(row.get(col_map.get("date", "")) or "")
+        merchant = (row.get(col_map.get("merchant", "")) or "").strip()
+        cat = (row.get(col_map.get("category", "")) or "").strip()
         rows.append(
             {
                 "date": date_str,
                 "month": date_str[:7],
-                "merchant": (row.get(col_map.get("merchant", "")) or "").strip(),
-                "amount": abs(raw_amount),
+                "merchant": merchant,
+                "amount": round(abs(raw_amount), 2),
                 "currency": (row.get(col_map.get("currency", "")) or "GBP").strip().upper()[:3]
                 or "GBP",
-                "category": (row.get(col_map.get("category", "")) or "").strip(),
+                "category": cat,
+                "is_likely_transfer": _is_likely_transfer(merchant, cat),
             }
         )
-    return rows
+    return {"detected_bank": detected_bank, "rows": rows}
+
+
+def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
+    """Parse generic bank/card CSV statements (HSBC, Amex UK, Monzo, Revolut) into expense rows."""
+    return parse_expenses_csv_with_metadata(content)["rows"]
 
 
 def parse_broker_csv(content: str) -> list[dict[str, Any]]:

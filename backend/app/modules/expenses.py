@@ -11,11 +11,12 @@ from app.deps import AuthContext, get_auth_context
 from app.models import (
     BudgetUpsert,
     CategoryRuleCreate,
+    ExpenseCommitRequest,
     ExpenseCreate,
     ExpenseUpdate,
     utc_now_iso,
 )
-from app.services.csv_parser import parse_bank_expenses_csv
+from app.services.csv_parser import parse_bank_expenses_csv, parse_expenses_csv_with_metadata
 from app.services.market import convert_amount, get_fx_rates
 
 router = APIRouter(prefix="/api/v1", tags=["expenses"])
@@ -201,6 +202,131 @@ async def upload_expenses_csv(
                 "is_joint": is_joint,
                 "uncategorized": is_uncat,
                 "created_at": utc_now_iso(),
+            }
+        )
+        imported += 1
+
+    return {
+        "imported": imported,
+        "uncategorized": uncategorized_count,
+        "skipped_duplicates": skipped_duplicates,
+    }
+
+
+@router.post("/expenses/preview")
+async def preview_expenses_csv(
+    file: UploadFile = File(...),
+    is_joint: bool = False,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Parse & classify a bank/card CSV for interactive user review before committing."""
+    raw_bytes = await file.read()
+    parsed = parse_expenses_csv_with_metadata(raw_bytes.decode("utf-8", errors="ignore"))
+    rules = query_prefix(f"HH#{ctx.household_id}", "RULE#")
+    rates = get_fx_rates()
+
+    existing = query_prefix(f"HH#{ctx.household_id}", "EXP#")
+    seen_keys: set[str] = set()
+    for e in existing:
+        dk = str(e.get("dedup_key") or "")
+        if dk:
+            seen_keys.add(dk)
+        else:
+            seen_keys.add(
+                _expense_dedup_key(
+                    str(e.get("date", "")),
+                    str(e.get("merchant", "")),
+                    float(e.get("amount", e.get("amount_gbp", 0.0))),
+                    str(e.get("currency", "GBP")),
+                )
+            )
+
+    preview_rows: list[dict[str, Any]] = []
+    batch_keys: set[str] = set()
+    dup_count = 0
+    transfer_count = 0
+    for idx, row in enumerate(parsed["rows"]):
+        dk = _expense_dedup_key(row["date"], row["merchant"], row["amount"], row["currency"])
+        is_dup = dk in seen_keys or dk in batch_keys
+        batch_keys.add(dk)
+        if is_dup:
+            dup_count += 1
+        is_tfr = bool(row.get("is_likely_transfer"))
+        if is_tfr:
+            transfer_count += 1
+        matched = _match_rule(row["merchant"], rules) or row["category"] or "Uncategorized"
+        amt_gbp = round(convert_amount(row["amount"], row["currency"], "GBP", rates), 2)
+        preview_rows.append(
+            {
+                "row_id": f"r_{idx}_{dk[:6]}",
+                "date": row["date"],
+                "month": row["month"],
+                "merchant": row["merchant"],
+                "amount": row["amount"],
+                "amount_gbp": amt_gbp,
+                "currency": row["currency"],
+                "category": matched,
+                "uncategorized": matched.lower() == "uncategorized",
+                "is_joint": is_joint,
+                "is_duplicate": is_dup,
+                "is_likely_transfer": is_tfr,
+                "selected": not is_dup and not is_tfr,
+            }
+        )
+
+    return {
+        "detected_bank": parsed["detected_bank"],
+        "total_rows": len(preview_rows),
+        "duplicates_count": dup_count,
+        "transfers_count": transfer_count,
+        "rows": preview_rows,
+    }
+
+
+@router.post("/expenses/commit")
+def commit_previewed_expenses(
+    payload: ExpenseCommitRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Persist user-selected rows from CSV import preview with deterministic dedup."""
+    rates = get_fx_rates()
+    existing = query_prefix(f"HH#{ctx.household_id}", "EXP#")
+    seen_keys: set[str] = {str(e["dedup_key"]) for e in existing if e.get("dedup_key")}
+    imported = 0
+    skipped_duplicates = 0
+    uncategorized_count = 0
+    now = utc_now_iso()
+
+    for row in payload.items:
+        dk = _expense_dedup_key(row.date, row.merchant, row.amount, row.currency)
+        if dk in seen_keys:
+            skipped_duplicates += 1
+            continue
+        seen_keys.add(dk)
+        cat = row.category.strip() or "Uncategorized"
+        is_uncat = cat.lower() == "uncategorized"
+        if is_uncat:
+            uncategorized_count += 1
+        exp_id = f"exp_{uuid.uuid4().hex[:10]}"
+        month = row.date[:7]
+        amount_gbp = round(convert_amount(row.amount, row.currency, "GBP", rates), 2)
+        put_item(
+            {
+                "pk": f"HH#{ctx.household_id}",
+                "sk": f"EXP#{month}#{row.date}#{exp_id}",
+                "id": exp_id,
+                "dedup_key": dk,
+                "owner_id": ctx.user_id,
+                "date": row.date,
+                "month": month,
+                "merchant": row.merchant.strip(),
+                "category": cat,
+                "amount": round(row.amount, 2),
+                "currency": row.currency,
+                "amount_gbp": amount_gbp,
+                "is_joint": row.is_joint,
+                "uncategorized": is_uncat,
+                "created_at": now,
             }
         )
         imported += 1

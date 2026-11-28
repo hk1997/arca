@@ -92,6 +92,19 @@ class ExpenseUpdate(BaseModel):
     save_rule: bool = False
 
 
+class ExpenseCommitItem(BaseModel):
+    date: str
+    merchant: str = Field(min_length=1, max_length=200)
+    amount: float = Field(gt=0)
+    currency: CurrencyCode = "GBP"
+    category: str = Field(default="Uncategorized", max_length=100)
+    is_joint: bool = False
+
+
+class ExpenseCommitRequest(BaseModel):
+    items: list[ExpenseCommitItem] = Field(default_factory=list)
+
+
 class CategoryRuleCreate(BaseModel):
     pattern: str = Field(min_length=1, max_length=200)
     category: str = Field(min_length=1, max_length=100)

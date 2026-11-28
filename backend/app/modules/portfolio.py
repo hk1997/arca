@@ -399,8 +399,17 @@ def unified_portfolio_analytics(
         round((net_total_pnl / cost_basis_conv) * 100.0, 2) if cost_basis_conv > 0 else 0.0
     )
 
+    txns_by_port: dict[str, list[dict[str, Any]]] = {}
+    for port in portfolios:
+        pid = str(port["id"])
+        txns_by_port[pid] = [
+            t for t in all_txns if t.get("pk") == f"PORT#{pid}" or t.get("portfolio_id") == pid
+        ]
+    uk_tax = _compute_uk_tax_summary(portfolios, txns_by_port, currency, rates)
+
     return {
         **analytics,
+        "uk_tax": uk_tax,
         "actual_return": {
             "currency": currency,
             "market_value": float(enriched["total_value"]),
@@ -427,6 +436,123 @@ def unified_portfolio_analytics(
             "recent_sells": closed_trades,
         },
     }
+
+
+def _is_isa_portfolio(port: dict[str, Any]) -> bool:
+    name = str(port.get("name", "")).lower()
+    broker = str(port.get("broker", "")).lower()
+    return "isa" in name or "isa" in broker
+
+
+def _current_uk_tax_year() -> tuple[str, str, str]:
+    """Return (label, start_iso, end_iso) for the current UK tax year (6 Apr - 5 Apr)."""
+    now = datetime.now(UTC)
+    start_year = now.year if (now.month, now.day) >= (4, 6) else now.year - 1
+    end_year = start_year + 1
+    return (
+        f"{start_year}/{str(end_year)[2:]}",
+        f"{start_year:04d}-04-06",
+        f"{end_year:04d}-04-05",
+    )
+
+
+def _compute_uk_tax_summary(
+    portfolios: list[dict[str, Any]],
+    txns_by_port: dict[str, list[dict[str, Any]]],
+    currency: str,
+    rates: dict[str, float],
+) -> dict[str, Any]:
+    """Compute UK Tax Year (6 Apr - 5 Apr) ISA £20k allowance & £3k CGT allowance summary."""
+    ty_label, ty_start, ty_end = _current_uk_tax_year()
+    isa_owners: set[str] = set()
+    isa_deposits_gbp = 0.0
+    isa_net_buys_gbp = 0.0
+    isa_has_deposit_rows = False
+    isa_realized_gbp = 0.0
+    taxable_realized_gbp = 0.0
+    isa_dividends_gbp = 0.0
+    taxable_dividends_gbp = 0.0
+
+    for port in portfolios:
+        pid = str(port["id"])
+        is_isa = _is_isa_portfolio(port)
+        if is_isa:
+            isa_owners.add(str(port.get("owner_id") or "default"))
+        for tx in txns_by_port.get(pid, []):
+            dt = str(tx.get("executed_at", ""))[:10]
+            if not (ty_start <= dt <= ty_end):
+                continue
+            act = str(tx.get("action", "")).lower()
+            if "deposit" in act and "withdraw" not in act:
+                amt = convert_amount(
+                    abs(float(tx.get("total") or 0.0)),
+                    str(tx.get("currency") or "GBP"),
+                    "GBP",
+                    rates,
+                )
+                if is_isa and amt > 0:
+                    isa_has_deposit_rows = True
+                    isa_deposits_gbp += amt
+            elif "sell" in act:
+                res = float(tx.get("result") or 0.0)
+                if is_isa:
+                    isa_realized_gbp += res
+                else:
+                    taxable_realized_gbp += res
+            elif "dividend" in act:
+                tot = float(tx.get("total") or 0.0)
+                if tot <= 0:
+                    gross = float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0)
+                    tot = convert_amount(gross, str(tx.get("currency") or "USD"), "GBP", rates)
+                if is_isa:
+                    isa_dividends_gbp += tot
+                else:
+                    taxable_dividends_gbp += tot
+            elif "buy" in act and is_isa:
+                tot = float(tx.get("total") or 0.0)
+                if tot <= 0:
+                    gross = float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0)
+                    tot = convert_amount(gross, str(tx.get("currency") or "USD"), "GBP", rates)
+                isa_net_buys_gbp += tot
+
+    isa_allowance_gbp = 20000.0 * max(1, len(isa_owners))
+    isa_used_gbp = isa_deposits_gbp if isa_has_deposit_rows else isa_net_buys_gbp
+    cgt_allowance_gbp = 3000.0
+    div_allowance_gbp = 500.0
+
+    def c(gbp: float) -> float:
+        return round(convert_amount(gbp, "GBP", currency, rates), 2)
+
+    return {
+        "tax_year": ty_label,
+        "start_date": ty_start,
+        "end_date": ty_end,
+        "currency": currency,
+        "isa_allowance": c(isa_allowance_gbp),
+        "isa_used": c(isa_used_gbp),
+        "isa_remaining": c(max(0.0, isa_allowance_gbp - isa_used_gbp)),
+        "isa_used_source": "deposits" if isa_has_deposit_rows else "buys_estimate",
+        "isa_realized_tax_free": c(isa_realized_gbp),
+        "isa_dividends_tax_free": c(isa_dividends_gbp),
+        "cgt_allowance": c(cgt_allowance_gbp),
+        "taxable_realized_gains": c(taxable_realized_gbp),
+        "cgt_remaining": c(max(0.0, cgt_allowance_gbp - max(0.0, taxable_realized_gbp))),
+        "cgt_over_allowance": c(max(0.0, taxable_realized_gbp - cgt_allowance_gbp)),
+        "dividend_allowance": c(div_allowance_gbp),
+        "taxable_dividends": c(taxable_dividends_gbp),
+    }
+
+
+@router.get("/tax/uk-summary")
+def uk_tax_summary(
+    currency: str = "GBP",
+    scope: str = "household",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    portfolios = list_portfolios(scope=scope, ctx=ctx)
+    rates = get_fx_rates()
+    txns_by_port = {str(p["id"]): query_prefix(f"PORT#{p['id']}", "TX#") for p in portfolios}
+    return _compute_uk_tax_summary(portfolios, txns_by_port, currency, rates)
 
 
 @router.get("/portfolios/unified")
