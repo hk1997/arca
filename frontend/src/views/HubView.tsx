@@ -1,19 +1,29 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   Activity,
   Bot,
   CalendarClock,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileBarChart2,
+  Landmark,
   LineChart,
+  Link2,
+  Pencil,
   Play,
   Plus,
   Repeat,
   ShieldCheck,
   Sparkles,
   Target,
+  Trash2,
+  TrendingUp,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react'
-import { convertCurrency, formatMoney } from '../data/mockData'
+import { type FinancialGoal, convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
 interface HealthInfo {
@@ -22,60 +32,215 @@ interface HealthInfo {
   db: string
 }
 
+const GOAL_CATEGORIES = ['Housing', 'Safety Net', 'Savings', 'Retirement', 'Travel', 'Education']
+
 const UPCOMING_MODULES = [
-  { name: 'AI Stock Research', tag: 'Phase 2', icon: LineChart, desc: 'Revamped fundamentals, DCF & SEC summaries' },
-  { name: 'Morning Briefing', tag: 'Automation', icon: CalendarClock, desc: 'Daily market + cashflow + calendar digest' },
-  { name: 'Subscription Radar', tag: 'Automation', icon: Repeat, desc: 'Auto-detect recurring bills & renewals' },
-  { name: 'Obsidian & MCP Sync', tag: 'Integration', icon: Sparkles, desc: 'Push wealth notes & research to your vault' },
+  {
+    name: 'AI Stock Research',
+    tag: 'Phase 2',
+    icon: LineChart,
+    desc: 'Revamped fundamentals, DCF & SEC summaries',
+  },
+  {
+    name: 'Morning Briefing',
+    tag: 'Automation',
+    icon: CalendarClock,
+    desc: 'Daily market + cashflow + calendar digest',
+  },
+  {
+    name: 'Subscription Radar',
+    tag: 'Automation',
+    icon: Repeat,
+    desc: 'Auto-detect recurring bills & renewals',
+  },
+  {
+    name: 'Obsidian & MCP Sync',
+    tag: 'Integration',
+    icon: Sparkles,
+    desc: 'Push wealth notes & research to your vault',
+  },
 ]
+
+function computeMonthlyPaceGbp(remainingGbp: number, targetDate: string): {
+  monthsLeft: number
+  perMonthGbp: number
+} {
+  if (remainingGbp <= 0) return { monthsLeft: 0, perMonthGbp: 0 }
+  const targetMs = Date.parse(targetDate)
+  if (!Number.isFinite(targetMs)) return { monthsLeft: 0, perMonthGbp: 0 }
+  const diffMonths = Math.max(1, Math.ceil((targetMs - Date.now()) / (30.4375 * 86_400_000)))
+  return { monthsLeft: diffMonths, perMonthGbp: remainingGbp / diffMonths }
+}
 
 export function HubView() {
   const {
     mode,
     userEmail,
+    householdMembers,
     logout,
     goals,
+    allAccounts,
+    portfolios,
+    holdings,
     automations,
+    latestDigest,
     rules,
     currency,
+    setActiveTab,
+    openPortfolioInInvest,
     toggleAutomation,
     runAutomationNow,
     openQuickAdd,
     createInviteCode,
+    joinHousehold,
     createGoal,
+    updateGoal,
+    deleteGoal,
   } = useArca()
+
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [inviteCode, setInviteCode] = useState<string | null>(null)
-  const [addGoalOpen, setAddGoalOpen] = useState(false)
+  const [joinCode, setJoinCode] = useState('')
+  const [joining, setJoining] = useState(false)
+  const [platformOpen, setPlatformOpen] = useState(false)
+
+  // Create / Edit Goal Modal State (supports linking Accounts & Portfolios!)
+  const [goalModalOpen, setGoalModalOpen] = useState(false)
+  const [editingGoalId, setEditingGoalId] = useState<string | null>(null)
   const [savingGoal, setSavingGoal] = useState(false)
+  const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(null)
   const [goalError, setGoalError] = useState<string | null>(null)
   const [goalTitle, setGoalTitle] = useState('')
+  const [goalCategory, setGoalCategory] = useState('Savings')
   const [goalTarget, setGoalTarget] = useState('')
   const [goalCurrent, setGoalCurrent] = useState('')
   const [goalDate, setGoalDate] = useState('2028-01-01')
+  const [linkedAccountIds, setLinkedAccountIds] = useState<string[]>([])
+  const [linkedPortfolioIds, setLinkedPortfolioIds] = useState<string[]>([])
 
-  const handleCreateGoal = async (e: FormEvent) => {
+  const portfolioValueGbpById = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const h of holdings) {
+      const valGbp = convertCurrency(h.shares * h.price, h.currency, 'GBP')
+      map.set(h.portfolioId, (map.get(h.portfolioId) ?? 0) + valGbp)
+    }
+    return map
+  }, [holdings])
+
+  const selectedLinkedPreviewGbp = useMemo(() => {
+    let total = 0
+    for (const accId of linkedAccountIds) {
+      const acc = allAccounts.find((a) => a.id === accId)
+      if (!acc) continue
+      const gbp = convertCurrency(acc.balance, acc.currency, 'GBP')
+      total += acc.classification === 'liability' ? -gbp : gbp
+    }
+    for (const portId of linkedPortfolioIds) {
+      total += portfolioValueGbpById.get(portId) ?? 0
+    }
+    return Math.max(0, total)
+  }, [linkedAccountIds, linkedPortfolioIds, allAccounts, portfolioValueGbpById])
+
+  const hasSelectedLinks = linkedAccountIds.length > 0 || linkedPortfolioIds.length > 0
+
+  const openNewGoalModal = () => {
+    setEditingGoalId(null)
+    setGoalTitle('')
+    setGoalCategory('Savings')
+    setGoalTarget('')
+    setGoalCurrent('')
+    setGoalDate('2028-01-01')
+    setLinkedAccountIds([])
+    setLinkedPortfolioIds([])
+    setGoalError(null)
+    setGoalModalOpen(true)
+  }
+
+  const openEditGoalModal = (g: FinancialGoal) => {
+    setEditingGoalId(g.id)
+    setGoalTitle(g.title)
+    setGoalCategory(g.category || 'Savings')
+    setGoalTarget(String(Math.round(convertCurrency(g.targetGbp, 'GBP', currency))))
+    setGoalCurrent(String(Math.round(convertCurrency(g.currentGbp, 'GBP', currency))))
+    setGoalDate(g.targetDate.slice(0, 10))
+    setLinkedAccountIds(g.linkedAccountIds ?? [])
+    setLinkedPortfolioIds(g.linkedPortfolioIds ?? [])
+    setGoalError(null)
+    setGoalModalOpen(true)
+  }
+
+  const toggleLinkedAccount = (id: string) => {
+    setLinkedAccountIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    )
+  }
+
+  const toggleLinkedPortfolio = (id: string) => {
+    setLinkedPortfolioIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    )
+  }
+
+  const handleSaveGoal = async (e: FormEvent) => {
     e.preventDefault()
     if (!goalTitle.trim() || !Number(goalTarget) || savingGoal) return
     setSavingGoal(true)
     setGoalError(null)
     try {
-      await createGoal({
-        title: goalTitle,
-        category: 'Savings',
-        targetAmount: Number(goalTarget),
-        currentAmount: Number(goalCurrent) || 0,
-        targetDate: goalDate,
-        linkedLabel: 'Manual',
-      })
-      setGoalTitle('')
-      setGoalTarget('')
-      setGoalCurrent('')
-      setAddGoalOpen(false)
+      const names: string[] = [
+        ...linkedAccountIds
+          .map((id) => allAccounts.find((a) => a.id === id)?.name)
+          .filter((x): x is string => Boolean(x)),
+        ...linkedPortfolioIds
+          .map((id) => portfolios.find((p) => p.id === id)?.name)
+          .filter((x): x is string => Boolean(x)),
+      ]
+      const computedLabel = names.length > 0 ? names.join(' + ') : 'Manual'
+
+      if (editingGoalId) {
+        await updateGoal(editingGoalId, {
+          title: goalTitle,
+          category: goalCategory,
+          targetAmount: Number(goalTarget),
+          currentAmount: hasSelectedLinks
+            ? convertCurrency(selectedLinkedPreviewGbp, 'GBP', currency)
+            : Number(goalCurrent) || 0,
+          targetDate: goalDate,
+          linkedLabel: computedLabel,
+          linkedAccountIds,
+          linkedPortfolioIds,
+        })
+      } else {
+        await createGoal({
+          title: goalTitle,
+          category: goalCategory,
+          targetAmount: Number(goalTarget),
+          currentAmount: hasSelectedLinks
+            ? convertCurrency(selectedLinkedPreviewGbp, 'GBP', currency)
+            : Number(goalCurrent) || 0,
+          targetDate: goalDate,
+          linkedLabel: computedLabel,
+          linkedAccountIds,
+          linkedPortfolioIds,
+        })
+      }
+      setGoalModalOpen(false)
     } catch (err: unknown) {
-      setGoalError(err instanceof Error ? err.message : 'Failed to create goal')
+      setGoalError(err instanceof Error ? err.message : 'Failed to save goal')
     } finally {
       setSavingGoal(false)
+    }
+  }
+
+  const handleJoinHousehold = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!joinCode.trim() || joining) return
+    setJoining(true)
+    try {
+      await joinHousehold(joinCode)
+      setJoinCode('')
+    } finally {
+      setJoining(false)
     }
   }
 
@@ -96,7 +261,9 @@ export function HubView() {
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Hub &amp; Automations</h1>
-        <p className="text-xs text-[#687588]">Goals, scheduled AWS workflows &amp; superapp plugins</p>
+        <p className="text-xs text-[#687588]">
+          Live-linked goals, scheduled AWS workflows &amp; household settings
+        </p>
       </div>
 
       {/* Financial Goals */}
@@ -109,7 +276,7 @@ export function HubView() {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setAddGoalOpen(true)}
+              onClick={openNewGoalModal}
               className="inline-flex items-center gap-1 rounded-lg bg-[#22c58b] px-2.5 py-1 text-xs font-semibold text-[#06130e]"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -127,36 +294,137 @@ export function HubView() {
 
         {goals.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#2d3848] bg-[#11151b] p-6 text-center text-xs text-[#687588]">
-            No financial goals yet.
+            No financial goals yet. Create one and link your cash accounts or equity portfolios to
+            track live progress automatically.
           </div>
         ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {goals.map((g) => {
-            const pct = Math.min(100, Math.round((g.currentGbp / g.targetGbp) * 100))
-            return (
-              <div key={g.id} className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-                <div className="flex items-start justify-between gap-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {goals.map((g) => {
+              const currentGbp = g.effectiveCurrentGbp ?? g.currentGbp
+              const pct =
+                g.targetGbp > 0 ? Math.min(100, Math.round((currentGbp / g.targetGbp) * 100)) : 0
+              const remainingGbp = Math.max(0, g.targetGbp - currentGbp)
+              const pace = computeMonthlyPaceGbp(remainingGbp, g.targetDate)
+              const linkedSources = g.linkedSources ?? []
+              const isLinked = linkedSources.length > 0
+
+              return (
+                <div
+                  key={g.id}
+                  className="flex flex-col justify-between rounded-xl border border-[#1f2733] bg-[#11151b] p-4"
+                >
                   <div>
-                    <p className="text-sm font-semibold text-[#f3f5f7]">{g.title}</p>
-                    <p className="text-xs text-[#687588]">
-                      Target {g.targetDate.slice(0, 7)} · {g.linkedLabel}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="truncate text-sm font-semibold text-[#f3f5f7]">{g.title}</p>
+                          {isLinked && (
+                            <span className="inline-flex items-center gap-0.5 rounded-full bg-[#38bdf8]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#38bdf8]">
+                              <Link2 className="h-2.5 w-2.5" />
+                              Live Linked
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#687588]">
+                          {g.category} · Target {g.targetDate.slice(0, 7)}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span className="mr-1 text-xs font-semibold tabular-nums text-[#e5a54b]">
+                          {pct}%
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Edit ${g.title}`}
+                          onClick={() => openEditGoalModal(g)}
+                          className="rounded-md p-1 text-[#687588] hover:bg-[#171d26] hover:text-[#f3f5f7]"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        {confirmDeleteGoalId === g.id ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void deleteGoal(g.id)
+                              setConfirmDeleteGoalId(null)
+                            }}
+                            className="rounded-md bg-[#f06464] px-2 py-0.5 text-[10px] font-semibold text-white"
+                          >
+                            Confirm
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label={`Delete ${g.title}`}
+                            onClick={() => setConfirmDeleteGoalId(g.id)}
+                            className="rounded-md p-1 text-[#687588] hover:bg-[#f06464]/15 hover:text-[#f06464]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
+                      <div
+                        className={`h-full rounded-full ${
+                          pct >= 100 ? 'bg-[#22c58b]' : 'bg-[#e5a54b]'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+
+                    <div className="mt-2 flex items-baseline justify-between text-xs tabular-nums text-[#98a4b5]">
+                      <span className="font-semibold text-[#f3f5f7]">
+                        {formatMoney(convertCurrency(currentGbp, 'GBP', currency), currency)}
+                      </span>
+                      <span>
+                        of {formatMoney(convertCurrency(g.targetGbp, 'GBP', currency), currency)}
+                      </span>
+                    </div>
+
+                    <p className="mt-1.5 text-[11px] tabular-nums text-[#687588]">
+                      {remainingGbp <= 0
+                        ? 'Goal funded!'
+                        : pace.monthsLeft > 0
+                          ? `Need ${formatMoney(convertCurrency(pace.perMonthGbp, 'GBP', currency), currency)}/mo (${pace.monthsLeft} mo left)`
+                          : `${formatMoney(convertCurrency(remainingGbp, 'GBP', currency), currency)} remaining`}
                     </p>
                   </div>
-                  <span className="text-xs font-semibold tabular-nums text-[#e5a54b]">{pct}%</span>
+
+                  {/* Linked Accounts & Portfolios Chips */}
+                  {isLinked && (
+                    <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[#1f2733] pt-2.5">
+                      {linkedSources.map((src) => (
+                        <button
+                          key={`${src.kind}-${src.id}`}
+                          type="button"
+                          onClick={() =>
+                            src.kind === 'portfolio'
+                              ? openPortfolioInInvest(src.id)
+                              : setActiveTab('wealth')
+                          }
+                          className="inline-flex items-center gap-1 rounded-full border border-[#1f2733] bg-[#090b0e] px-2 py-0.5 text-[10px] text-[#98a4b5] transition hover:border-[#2d3848] hover:text-[#f3f5f7]"
+                        >
+                          {src.kind === 'portfolio' ? (
+                            <TrendingUp className="h-2.5 w-2.5 text-[#22c58b]" />
+                          ) : (
+                            <Landmark className="h-2.5 w-2.5 text-[#e5a54b]" />
+                          )}
+                          <span className="max-w-[120px] truncate">{src.name}</span>
+                          <span className="font-semibold tabular-nums text-[#f3f5f7]">
+                            {formatMoney(convertCurrency(src.valueGbp, 'GBP', currency), currency, {
+                              compact: true,
+                            })}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#171d26]">
-                  <div className="h-full rounded-full bg-[#e5a54b]" style={{ width: `${pct}%` }} />
-                </div>
-                <div className="mt-2 flex justify-between text-xs tabular-nums text-[#98a4b5]">
-                  <span>{formatMoney(convertCurrency(g.currentGbp, 'GBP', currency), currency)}</span>
-                  <span>
-                    of {formatMoney(convertCurrency(g.targetGbp, 'GBP', currency), currency)}
-                  </span>
-                </div>
-              </div>
-            )
-          })}
-        </div>
+              )
+            })}
+          </div>
         )}
       </section>
 
@@ -169,7 +437,10 @@ export function HubView() {
 
         <ul className="mt-3 divide-y divide-[#1f2733]">
           {automations.map((job) => (
-            <li key={job.id} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <li
+              key={job.id}
+              className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between"
+            >
               <div>
                 <p className="text-sm font-medium text-[#f3f5f7]">{job.name}</p>
                 <p className="text-xs text-[#98a4b5]">{job.description}</p>
@@ -208,124 +479,259 @@ export function HubView() {
         </ul>
       </section>
 
-      {/* Superapp Pluggable Roadmap */}
-      <section className="space-y-3">
-        <h2 className="text-sm font-semibold">Superapp Plugin Modules</h2>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {UPCOMING_MODULES.map(({ name, tag, icon: Icon, desc }) => (
-            <div
-              key={name}
-              className="rounded-xl border border-dashed border-[#2d3848] bg-[#11151b]/60 p-4"
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Icon className="h-4 w-4 text-[#98a4b5]" />
-                  <span className="text-sm font-medium text-[#f3f5f7]">{name}</span>
-                </div>
-                <span className="rounded-full bg-[#171d26] px-2 py-0.5 text-[10px] font-medium text-[#98a4b5]">
-                  {tag}
-                </span>
-              </div>
-              <p className="mt-1.5 text-xs text-[#687588]">{desc}</p>
-            </div>
-          ))}
+      {/* Latest Monthly Wealth & Spend Digest */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <FileBarChart2 className="h-4 w-4 text-[#38bdf8]" />
+            <h2 className="text-sm font-semibold">Latest Monthly Digest</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => runAutomationNow('monthly_digest')}
+            className="text-xs font-medium text-[#22c58b] hover:underline"
+          >
+            {latestDigest?.hasDigest ? 'Refresh Digest' : 'Generate Now'}
+          </button>
         </div>
+
+        {latestDigest?.hasDigest ? (
+          <div className="mt-3 space-y-3">
+            <div className="grid grid-cols-3 gap-2.5 text-xs tabular-nums">
+              <div className="rounded-lg bg-[#090b0e] p-3">
+                <p className="text-[11px] text-[#687588]">{latestDigest.month} Spend</p>
+                <p className="mt-0.5 text-sm font-semibold text-[#f3f5f7]">
+                  {formatMoney(convertCurrency(latestDigest.spendGbp ?? 0, 'GBP', currency), currency)}
+                </p>
+                {latestDigest.spendMomPct !== null && latestDigest.spendMomPct !== undefined && (
+                  <p
+                    className={`mt-0.5 text-[10px] font-medium ${
+                      latestDigest.spendMomPct <= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
+                    }`}
+                  >
+                    {latestDigest.spendMomPct >= 0 ? '+' : ''}
+                    {latestDigest.spendMomPct.toFixed(1)}% MoM
+                  </p>
+                )}
+              </div>
+              <div className="rounded-lg bg-[#090b0e] p-3">
+                <p className="text-[11px] text-[#687588]">Net Worth</p>
+                <p className="mt-0.5 text-sm font-semibold text-[#22c58b]">
+                  {formatMoney(
+                    convertCurrency(latestDigest.netWorthGbp ?? 0, 'GBP', currency),
+                    currency,
+                    { compact: true },
+                  )}
+                </p>
+                <p className="mt-0.5 text-[10px] text-[#687588]">
+                  {latestDigest.goalsCount ?? 0} active goals
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#090b0e] p-3">
+                <p className="text-[11px] text-[#687588]">Joint Spend</p>
+                <p className="mt-0.5 text-sm font-semibold text-[#f3f5f7]">
+                  {formatMoney(
+                    convertCurrency(latestDigest.jointSpendGbp ?? 0, 'GBP', currency),
+                    currency,
+                    { compact: true },
+                  )}
+                </p>
+                <p className="mt-0.5 text-[10px] text-[#687588]">Household share</p>
+              </div>
+            </div>
+
+            {latestDigest.topCategories && latestDigest.topCategories.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 text-[11px] tabular-nums">
+                {latestDigest.topCategories.map((c) => (
+                  <span
+                    key={c.category}
+                    className="rounded-full border border-[#1f2733] bg-[#090b0e] px-2.5 py-1 text-[#98a4b5]"
+                  >
+                    {c.category}:{' '}
+                    <strong className="text-[#f3f5f7]">
+                      {formatMoney(convertCurrency(c.amountGbp, 'GBP', currency), currency)}
+                    </strong>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="mt-2.5 text-xs text-[#687588]">
+            No digest generated yet. Tap &ldquo;Generate Now&rdquo; to compile your latest monthly
+            spend delta, top categories, and live net worth recap.
+          </p>
+        )}
       </section>
 
-      {/* Household, Regex Rules & Live Backend Health */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+      {/* Linked Household & Partner Invite / Join */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+        <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Users className="h-4 w-4 text-[#22c58b]" />
-            Household &amp; Rules
+            Linked Household
           </div>
-          <p className="mt-2 text-xs text-[#98a4b5]">
-            Signed in as <span className="text-[#f3f5f7]">{userEmail}</span> ({mode} mode) ·{' '}
-            {rules.length} regex rules
+          <span className="text-xs text-[#687588]">
+            {rules.length} regex rules · {mode} mode
+          </span>
+        </div>
+
+        <p className="mt-2 text-xs text-[#98a4b5]">
+          Signed in as <span className="text-[#f3f5f7]">{userEmail}</span>
+          {householdMembers.length > 0 &&
+            ` · Linked with ${householdMembers.map((m) => m.name || m.email).join(' & ')}`}
+        </p>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void createInviteCode().then(setInviteCode)}
+            className="rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-xs font-medium text-[#f3f5f7] hover:border-[#2d3848]"
+          >
+            Generate Partner Invite
+          </button>
+          <button
+            type="button"
+            onClick={logout}
+            className="rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-xs font-medium text-[#98a4b5] hover:text-[#f3f5f7]"
+          >
+            Sign Out
+          </button>
+        </div>
+
+        {inviteCode && (
+          <p className="mt-2.5 rounded-lg border border-[#22c58b]/30 bg-[#22c58b]/10 px-3 py-2 font-mono text-xs text-[#22c58b]">
+            Share Invite Code (valid 7 days): <strong>{inviteCode}</strong>
           </p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void createInviteCode().then(setInviteCode)}
-              className="rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs font-medium text-[#f3f5f7] hover:border-[#2d3848]"
-            >
-              Generate Partner Invite
-            </button>
-            <button
-              type="button"
-              onClick={logout}
-              className="rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs font-medium text-[#98a4b5] hover:text-[#f3f5f7]"
-            >
-              Sign Out
-            </button>
-          </div>
-          {inviteCode && (
-            <p className="mt-2 font-mono text-xs text-[#22c58b]">Invite Code: {inviteCode}</p>
-          )}
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {rules.slice(0, 4).map((r) => (
-              <span
-                key={r.id}
-                className="rounded-md bg-[#090b0e] px-2 py-1 font-mono text-[11px] text-[#98a4b5] ring-1 ring-[#1f2733]"
-              >
-                /{r.pattern}/ → {r.category}
-              </span>
-            ))}
-          </div>
-        </section>
+        )}
 
-        <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-          <div className="flex items-center gap-2 text-sm font-semibold">
+        <form onSubmit={(e) => void handleJoinHousehold(e)} className="mt-3 flex gap-2">
+          <input
+            placeholder="Have a partner invite code? Enter here..."
+            value={joinCode}
+            onChange={(e) => setJoinCode(e.target.value)}
+            className="flex-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 font-mono text-xs uppercase text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+          />
+          <button
+            type="submit"
+            disabled={joining || !joinCode.trim()}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#171d26] px-3 py-1.5 text-xs font-medium text-[#f3f5f7] ring-1 ring-[#2d3848] hover:bg-[#1f2733] disabled:opacity-40"
+          >
+            <UserPlus className="h-3.5 w-3.5 text-[#22c58b]" />
+            {joining ? 'Joining...' : 'Join'}
+          </button>
+        </form>
+      </section>
+
+      {/* Collapsible Platform Roadmap & AWS Diagnostics */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
+        <button
+          type="button"
+          onClick={() => setPlatformOpen((v) => !v)}
+          className="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-[#98a4b5] hover:text-[#f3f5f7]"
+        >
+          <span className="inline-flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-[#22c58b]" />
-            AWS Runtime Status
-          </div>
-          <div className="mt-3 flex items-center justify-between text-xs">
-            <span className="text-[#98a4b5]">API Lambda (/api/health)</span>
-            <span className="inline-flex items-center gap-1 font-mono text-[#22c58b]">
-              <Activity className="h-3.5 w-3.5" />
-              {health ? `${health.status} (${health.env})` : 'mock mode'}
-            </span>
-          </div>
-          <div className="mt-2 flex items-center justify-between text-xs">
-            <span className="text-[#98a4b5]">DynamoDB Table</span>
-            <span className="font-mono text-[#f3f5f7]">{health?.db ?? 'eu-north-1 ready'}</span>
-          </div>
-        </section>
-      </div>
+            Platform Roadmap &amp; AWS Diagnostics
+          </span>
+          {platformOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+        </button>
 
-      {addGoalOpen && (
+        {platformOpen && (
+          <div className="space-y-4 border-t border-[#1f2733] p-4">
+            <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[#98a4b5]">API Lambda (/api/health)</span>
+                <span className="inline-flex items-center gap-1 font-mono text-[#22c58b]">
+                  <Activity className="h-3.5 w-3.5" />
+                  {health ? `${health.status} (${health.env})` : 'mock mode'}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between">
+                <span className="text-[#98a4b5]">DynamoDB Table</span>
+                <span className="font-mono text-[#f3f5f7]">{health?.db ?? 'eu-north-1 ready'}</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {UPCOMING_MODULES.map(({ name, tag, icon: Icon, desc }) => (
+                <div
+                  key={name}
+                  className="rounded-xl border border-dashed border-[#2d3848] bg-[#090b0e]/70 p-3.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Icon className="h-4 w-4 text-[#98a4b5]" />
+                      <span className="text-xs font-medium text-[#f3f5f7]">{name}</span>
+                    </div>
+                    <span className="rounded-full bg-[#171d26] px-2 py-0.5 text-[10px] font-medium text-[#98a4b5]">
+                      {tag}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[#687588]">{desc}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Create / Edit Goal Modal (with Multi-Select Linked Accounts & Portfolios) */}
+      {goalModalOpen && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Create financial goal"
+          aria-label={editingGoalId ? 'Edit financial goal' : 'Create financial goal'}
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 sm:items-center sm:p-4"
         >
-          <div className="w-full max-w-sm rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
+          <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">New Financial Goal</h2>
+              <h2 className="text-base font-semibold">
+                {editingGoalId ? 'Edit Financial Goal' : 'New Financial Goal'}
+              </h2>
               <button
                 type="button"
-                onClick={() => setAddGoalOpen(false)}
-                aria-label="Close new goal"
+                onClick={() => setGoalModalOpen(false)}
+                aria-label="Close goal modal"
                 className="rounded-lg p-1.5 text-[#98a4b5] hover:bg-[#171d26]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleCreateGoal(e)} className="mt-4 space-y-3.5">
-              <div>
-                <label htmlFor="goal-title" className="block text-xs font-medium text-[#98a4b5]">
-                  Goal Title
-                </label>
-                <input
-                  id="goal-title"
-                  required
-                  placeholder="e.g. Emergency Fund, New Car"
-                  value={goalTitle}
-                  onChange={(e) => setGoalTitle(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
-                />
+            <form onSubmit={(e) => void handleSaveGoal(e)} className="mt-4 space-y-3.5">
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="col-span-2">
+                  <label htmlFor="goal-title" className="block text-xs font-medium text-[#98a4b5]">
+                    Goal Title
+                  </label>
+                  <input
+                    id="goal-title"
+                    required
+                    placeholder="e.g. House Deposit, FI Target"
+                    value={goalTitle}
+                    onChange={(e) => setGoalTitle(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="goal-cat" className="block text-xs font-medium text-[#98a4b5]">
+                    Category
+                  </label>
+                  <select
+                    id="goal-cat"
+                    value={goalCategory}
+                    onChange={(e) => setGoalCategory(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-sm text-[#f3f5f7]"
+                  >
+                    {GOAL_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="goal-target" className="block text-xs font-medium text-[#98a4b5]">
@@ -338,12 +744,121 @@ export function HubView() {
                     min="1"
                     value={goalTarget}
                     onChange={(e) => setGoalTarget(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm tabular-nums text-[#f3f5f7]"
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-sm tabular-nums text-[#f3f5f7]"
                   />
                 </div>
                 <div>
+                  <label htmlFor="goal-date" className="block text-xs font-medium text-[#98a4b5]">
+                    Target Date
+                  </label>
+                  <input
+                    id="goal-date"
+                    type="date"
+                    value={goalDate}
+                    onChange={(e) => setGoalDate(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-sm text-[#f3f5f7]"
+                  />
+                </div>
+              </div>
+
+              {/* Link Equity Portfolios & Accounts Picker */}
+              <div className="space-y-2.5 rounded-xl border border-[#1f2733] bg-[#090b0e] p-3">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#f3f5f7]">
+                    <Link2 className="h-3.5 w-3.5 text-[#38bdf8]" />
+                    Auto-Link Portfolios &amp; Accounts
+                  </span>
+                  {hasSelectedLinks && (
+                    <span className="text-xs font-semibold tabular-nums text-[#22c58b]">
+                      Live:{' '}
+                      {formatMoney(
+                        convertCurrency(selectedLinkedPreviewGbp, 'GBP', currency),
+                        currency,
+                      )}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#687588]">
+                  Tap any portfolios or bank/savings accounts below to track their live combined
+                  value automatically.
+                </p>
+
+                {portfolios.length > 0 && (
+                  <div>
+                    <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#687588]">
+                      Equity Portfolios
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {portfolios.map((p) => {
+                        const active = linkedPortfolioIds.includes(p.id)
+                        const valGbp = portfolioValueGbpById.get(p.id) ?? 0
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => toggleLinkedPortfolio(p.id)}
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                              active
+                                ? 'bg-[#22c58b]/20 text-[#22c58b] ring-1 ring-[#22c58b]/50'
+                                : 'bg-[#11151b] text-[#98a4b5] ring-1 ring-[#1f2733] hover:text-[#f3f5f7]'
+                            }`}
+                          >
+                            {active && <Check className="h-3 w-3" />}
+                            <span>{p.name}</span>
+                            <span className="tabular-nums opacity-75">
+                              {formatMoney(convertCurrency(valGbp, 'GBP', currency), currency, {
+                                compact: true,
+                              })}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {allAccounts.length > 0 && (
+                  <div>
+                    <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#687588]">
+                      Cash, Property &amp; Pension Accounts
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {allAccounts
+                        .filter((a) => a.classification === 'asset')
+                        .map((a) => {
+                          const active = linkedAccountIds.includes(a.id)
+                          return (
+                            <button
+                              key={a.id}
+                              type="button"
+                              onClick={() => toggleLinkedAccount(a.id)}
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                                active
+                                  ? 'bg-[#38bdf8]/20 text-[#38bdf8] ring-1 ring-[#38bdf8]/50'
+                                  : 'bg-[#11151b] text-[#98a4b5] ring-1 ring-[#1f2733] hover:text-[#f3f5f7]'
+                              }`}
+                            >
+                              {active && <Check className="h-3 w-3" />}
+                              <span>{a.name}</span>
+                              <span className="tabular-nums opacity-75">
+                                {formatMoney(
+                                  convertCurrency(a.balance, a.currency, currency),
+                                  currency,
+                                  { compact: true },
+                                )}
+                              </span>
+                            </button>
+                          )
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {!hasSelectedLinks && (
+                <div>
                   <label htmlFor="goal-curr" className="block text-xs font-medium text-[#98a4b5]">
-                    Saved So Far
+                    Saved So Far (Manual, {currency})
                   </label>
                   <input
                     id="goal-curr"
@@ -351,24 +866,16 @@ export function HubView() {
                     min="0"
                     value={goalCurrent}
                     onChange={(e) => setGoalCurrent(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2.5 text-sm tabular-nums text-[#f3f5f7]"
+                    className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-sm tabular-nums text-[#f3f5f7]"
                   />
                 </div>
-              </div>
-              <div>
-                <label htmlFor="goal-date" className="block text-xs font-medium text-[#98a4b5]">
-                  Target Date
-                </label>
-                <input
-                  id="goal-date"
-                  type="date"
-                  value={goalDate}
-                  onChange={(e) => setGoalDate(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7]"
-                />
-              </div>
+              )}
+
               {goalError && (
-                <p role="alert" className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]">
+                <p
+                  role="alert"
+                  className="rounded-lg bg-[#f06464]/15 px-3 py-2 text-xs text-[#f06464]"
+                >
                   {goalError}
                 </p>
               )}
@@ -377,7 +884,11 @@ export function HubView() {
                 disabled={savingGoal}
                 className="w-full rounded-xl bg-[#22c58b] py-2.5 text-sm font-semibold text-[#06130e] disabled:opacity-60"
               >
-                {savingGoal ? 'Creating...' : 'Create Goal'}
+                {savingGoal
+                  ? 'Saving...'
+                  : editingGoalId
+                    ? 'Save Goal Changes'
+                    : 'Create Goal'}
               </button>
             </form>
           </div>

@@ -41,6 +41,8 @@ def create_goal(
             "current_gbp": round(current_gbp, 2),
             "target_date": payload.target_date,
             "linked_label": payload.linked_label,
+            "linked_account_ids": list(dict.fromkeys(payload.linked_account_ids)),
+            "linked_portfolio_ids": list(dict.fromkeys(payload.linked_portfolio_ids)),
             "is_shared": payload.is_shared,
             "monthly_contribution_gbp": round(monthly_gbp, 2),
             "created_at": now,
@@ -58,18 +60,29 @@ def update_goal(
     goal = get_item(f"HH#{ctx.household_id}", f"GOAL#{goal_id}")
     if not goal:
         raise HTTPException(status_code=404, detail="Goal not found")
+    curr = payload.currency or "GBP"
     if payload.title is not None:
         goal["title"] = payload.title.strip()
+    if payload.category is not None:
+        goal["category"] = payload.category.strip()
     if payload.target_amount is not None:
-        goal["target_gbp"] = round(payload.target_amount, 2)
+        goal["target_gbp"] = round(convert_amount(payload.target_amount, curr, "GBP"), 2)
     if payload.current_amount is not None:
-        goal["current_gbp"] = round(payload.current_amount, 2)
+        goal["current_gbp"] = round(convert_amount(payload.current_amount, curr, "GBP"), 2)
     if payload.target_date is not None:
         goal["target_date"] = payload.target_date
     if payload.linked_label is not None:
         goal["linked_label"] = payload.linked_label
+    if payload.linked_account_ids is not None:
+        goal["linked_account_ids"] = list(dict.fromkeys(payload.linked_account_ids))
+    if payload.linked_portfolio_ids is not None:
+        goal["linked_portfolio_ids"] = list(dict.fromkeys(payload.linked_portfolio_ids))
+    if payload.is_shared is not None:
+        goal["is_shared"] = payload.is_shared
     if payload.monthly_contribution is not None:
-        goal["monthly_contribution_gbp"] = round(payload.monthly_contribution, 2)
+        goal["monthly_contribution_gbp"] = round(
+            convert_amount(payload.monthly_contribution, curr, "GBP"), 2
+        )
     goal["updated_at"] = utc_now_iso()
     return put_item(goal)
 

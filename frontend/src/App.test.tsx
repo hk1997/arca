@@ -44,6 +44,20 @@ describe('Arca Interactive Mock', () => {
     expect(screen.getByText('Blue Bottle Coffee')).toBeInTheDocument()
   })
 
+  it('opens Quick Add directly in Transfer mode from Wealth and links portfolios in Hub goals', () => {
+    window.history.replaceState({}, '', '/?tab=wealth')
+    render(<App />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Transfer/i }))
+    expect(screen.getByLabelText(/From Account/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Close quick add/i }))
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Hub' })[0])
+    expect(screen.getAllByText(/Live Linked/i).length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByRole('button', { name: /New Goal/i }))
+    expect(screen.getByText(/Auto-Link Portfolios & Accounts/i)).toBeInTheDocument()
+  })
+
   it('renders cleanly with empty live API data (brand-new user regression test)', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input)

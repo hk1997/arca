@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
-from app.models import HoldingUpsert, PortfolioCreate, utc_now_iso
+from app.models import HoldingUpsert, ManualTradeCreate, PortfolioCreate, utc_now_iso
 from app.services.analytics import compute_portfolio_analytics
 from app.services.csv_parser import compute_holdings_from_txns, parse_broker_csv
 from app.services.market import convert_amount, get_fx_rates, get_live_quote
@@ -131,6 +131,8 @@ def delete_portfolio(
     delete_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
     for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
         delete_item(str(h["pk"]), str(h["sk"]))
+    for tx in query_prefix(f"PORT#{portfolio_id}", "TX#"):
+        delete_item(str(tx["pk"]), str(tx["sk"]))
     return {"status": "deleted", "id": portfolio_id}
 
 
@@ -506,6 +508,161 @@ def delete_holding(
         raise HTTPException(status_code=404, detail="Portfolio not found")
     delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker.upper()}")
     return {"status": "deleted", "ticker": ticker.upper()}
+
+
+@router.post("/portfolios/{portfolio_id}/trades")
+def record_manual_trade(
+    portfolio_id: str,
+    payload: ManualTradeCreate,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Record a manual BUY / SELL / DEPOSIT / WITHDRAW / DIVIDEND and update holdings."""
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    rates = get_fx_rates()
+    action = payload.action.lower()
+    exec_date = (payload.executed_at or datetime.now(UTC).strftime("%Y-%m-%d"))[:10]
+    tx_id = f"manual_{uuid.uuid4().hex[:10]}"
+
+    if action in ("deposit", "withdraw"):
+        amount = payload.total or payload.price
+        if amount <= 0:
+            raise HTTPException(status_code=400, detail="Amount must be greater than zero")
+        action_label = "Deposit" if action == "deposit" else "Withdrawal"
+        tx_item = put_item(
+            {
+                "pk": f"PORT#{portfolio_id}",
+                "sk": f"TX#{exec_date}#{tx_id}",
+                "id": tx_id,
+                "external_id": tx_id,
+                "action": action_label,
+                "ticker": "CASH",
+                "name": payload.name.strip() or action_label,
+                "shares": 0.0,
+                "price": 0.0,
+                "currency": payload.currency,
+                "result": 0.0,
+                "total": round(amount, 2),
+                "executed_at": exec_date,
+                "imported_at": utc_now_iso(),
+            }
+        )
+        return {"transaction": tx_item, "portfolio_id": portfolio_id}
+
+    ticker = payload.ticker.strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="Ticker is required for stock trades")
+
+    if action == "dividend":
+        raw_div = payload.total or (payload.shares * payload.price)
+        amount_gbp = round(convert_amount(raw_div, payload.currency, "GBP", rates), 2)
+        tx_item = put_item(
+            {
+                "pk": f"PORT#{portfolio_id}",
+                "sk": f"TX#{exec_date}#{tx_id}",
+                "id": tx_id,
+                "external_id": tx_id,
+                "action": "Dividend",
+                "ticker": ticker,
+                "name": payload.name.strip() or ticker,
+                "shares": payload.shares,
+                "price": payload.price,
+                "currency": payload.currency,
+                "result": 0.0,
+                "total": amount_gbp,
+                "executed_at": exec_date,
+                "imported_at": utc_now_iso(),
+            }
+        )
+        port["dividends_ytd_gbp"] = round(
+            float(port.get("dividends_ytd_gbp", 0.0)) + amount_gbp, 2
+        )
+        port["updated_at"] = utc_now_iso()
+        put_item(port)
+        return {"transaction": tx_item, "portfolio_id": portfolio_id}
+
+    if payload.shares <= 0 or payload.price < 0:
+        raise HTTPException(status_code=400, detail="Shares must be > 0 and price >= 0")
+
+    existing = get_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
+    realized_gbp = 0.0
+    total_gbp = round(
+        convert_amount(payload.shares * payload.price, payload.currency, "GBP", rates), 2
+    )
+
+    if action == "sell":
+        if existing:
+            old_shares = float(existing.get("shares", 0.0))
+            old_avg = float(existing.get("avg_cost", 0.0))
+            sold = min(payload.shares, old_shares)
+            realized_gbp = round(
+                convert_amount((payload.price - old_avg) * sold, payload.currency, "GBP", rates), 2
+            )
+            remaining = round(old_shares - sold, 6)
+            if remaining <= 1e-4:
+                delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
+            else:
+                existing["shares"] = remaining
+                existing["updated_at"] = utc_now_iso()
+                put_item(existing)
+        port["realized_pnl_gbp"] = round(
+            float(port.get("realized_pnl_gbp", 0.0)) + realized_gbp, 2
+        )
+        port["updated_at"] = utc_now_iso()
+        put_item(port)
+    else:
+        if existing:
+            old_shares = float(existing.get("shares", 0.0))
+            old_avg = float(existing.get("avg_cost", 0.0))
+            total_shares = round(old_shares + payload.shares, 6)
+            weighted = old_shares * old_avg + payload.shares * payload.price
+            new_avg = round(weighted / total_shares, 4)
+            existing["shares"] = total_shares
+            existing["avg_cost"] = new_avg
+            if payload.name.strip():
+                existing["name"] = payload.name.strip()
+            existing["updated_at"] = utc_now_iso()
+            put_item(existing)
+        else:
+            market = "UK" if ticker.endswith(".L") else "IN" if ticker.endswith(".NS") else "US"
+            put_item(
+                {
+                    "pk": f"PORT#{portfolio_id}",
+                    "sk": f"HOLDING#{ticker}",
+                    "id": f"{portfolio_id}_{ticker}",
+                    "portfolio_id": portfolio_id,
+                    "ticker": ticker,
+                    "name": payload.name.strip() or ticker,
+                    "shares": round(payload.shares, 6),
+                    "avg_cost": round(payload.price, 4),
+                    "currency": payload.currency,
+                    "market": market,
+                    "sector": "Equity",
+                    "updated_at": utc_now_iso(),
+                }
+            )
+
+    tx_item = put_item(
+        {
+            "pk": f"PORT#{portfolio_id}",
+            "sk": f"TX#{exec_date}#{tx_id}",
+            "id": tx_id,
+            "external_id": tx_id,
+            "action": "Market sell" if action == "sell" else "Market buy",
+            "ticker": ticker,
+            "name": payload.name.strip() or ticker,
+            "shares": round(payload.shares, 6),
+            "price": round(payload.price, 4),
+            "currency": payload.currency,
+            "result": realized_gbp,
+            "total": total_gbp,
+            "executed_at": exec_date,
+            "imported_at": utc_now_iso(),
+        }
+    )
+    return {"transaction": tx_item, "portfolio_id": portfolio_id, "realized_pnl_gbp": realized_gbp}
 
 
 @router.post("/portfolios/{portfolio_id}/import/csv")

@@ -4,6 +4,7 @@ from typing import Any
 
 from app.db import check_table_health, get_item, put_item, query_gsi1
 from app.models import utc_now_iso
+from app.modules.automations import generate_monthly_digest
 from app.modules.wealth import capture_snapshot_for_household
 
 logger = logging.getLogger(__name__)
@@ -17,14 +18,17 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
     ran_at = datetime.now(UTC).isoformat()
     processed = 0
 
-    if job_name == "nightly_snapshot" and db_status == "active":
+    if job_name in ("nightly_snapshot", "monthly_digest") and db_status == "active":
         households = query_gsi1("HOUSEHOLDS", "HH#")
         for hh in households:
             hh_id = str(hh["household_id"])
-            auto = get_item(f"HH#{hh_id}", "AUTO#nightly_snapshot")
+            auto = get_item(f"HH#{hh_id}", f"AUTO#{job_name}")
             if auto and not auto.get("enabled", True):
                 continue
-            capture_snapshot_for_household(hh_id)
+            if job_name == "nightly_snapshot":
+                capture_snapshot_for_household(hh_id)
+            else:
+                generate_monthly_digest(hh_id)
             if auto:
                 auto["last_run"] = utc_now_iso()
                 put_item(auto)

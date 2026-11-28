@@ -63,18 +63,34 @@ def parse_bank_expenses_csv(content: str) -> list[dict[str, Any]]:
         elif low in ("currency",):
             col_map.setdefault("currency", col)
 
-    rows: list[dict[str, Any]] = []
+    raw_entries: list[tuple[dict[str, Any], float]] = []
+    has_negative = False
+    has_positive = False
     for row in reader:
         merchant = (row.get(col_map.get("merchant", "")) or "").strip()
         raw_amount = _parse_float(row.get(col_map.get("amount", "")))
         if not merchant or raw_amount == 0:
+            continue
+        if raw_amount < 0:
+            has_negative = True
+        else:
+            has_positive = True
+        raw_entries.append((row, raw_amount))
+
+    # If the statement uses signed amounts (negative = spend, positive = refund/salary credit),
+    # skip positive inflows/refunds so they are not counted as expenses.
+    mixed_sign = has_negative and has_positive
+
+    rows: list[dict[str, Any]] = []
+    for row, raw_amount in raw_entries:
+        if mixed_sign and raw_amount > 0:
             continue
         date_str = _parse_iso_date(row.get(col_map.get("date", "")) or "")
         rows.append(
             {
                 "date": date_str,
                 "month": date_str[:7],
-                "merchant": merchant,
+                "merchant": (row.get(col_map.get("merchant", "")) or "").strip(),
                 "amount": abs(raw_amount),
                 "currency": (row.get(col_map.get("currency", "")) or "GBP").strip().upper()[:3]
                 or "GBP",

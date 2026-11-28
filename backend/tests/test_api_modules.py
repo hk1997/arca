@@ -70,13 +70,30 @@ def test_expenses_csv_upload_and_regex_rules(client: TestClient) -> None:
         "Date,Description,Amount,Currency\n"
         "2026-11-26,WAITROSE CANARY WHARF,-64.50,GBP\n"
         "2026-11-27,AMZN MKTP UK,-29.99,GBP\n"
+        "2026-11-27,AMZN REFUND,15.00,GBP\n"
     )
     upload = client.post(
         "/api/v1/expenses/upload",
         files={"file": ("bank.csv", csv_body.encode("utf-8"), "text/csv")},
     )
     assert upload.status_code == 200
-    assert upload.json() == {"imported": 2, "uncategorized": 1}
+    assert upload.json() == {"imported": 2, "uncategorized": 1, "skipped_duplicates": 0}
+
+    # Re-uploading identical bank CSV must deduplicate cleanly
+    reupload = client.post(
+        "/api/v1/expenses/upload",
+        files={"file": ("bank.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert reupload.status_code == 200
+    assert reupload.json() == {"imported": 0, "uncategorized": 0, "skipped_duplicates": 2}
+
+    budget_resp = client.put(
+        "/api/v1/budgets",
+        json={"monthly_limit": 2500, "currency": "GBP", "category_limits": {"Groceries": 500}},
+    )
+    assert budget_resp.status_code == 200
+    assert budget_resp.json()["monthly_limit_gbp"] == 2500.0
+    assert client.get("/api/v1/budgets").json()["category_limits_gbp"]["Groceries"] == 500.0
 
     expenses = client.get("/api/v1/expenses", params={"month": "2026-11"}).json()
     assert len(expenses) == 2
@@ -191,6 +208,20 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert dep_resp.status_code == 200
     assert dep_resp.json()["total"] == 1
     assert dep_resp.json()["items"][0]["total"] == 5000.0
+
+    # Manual buy + sell updates holding & realized P&L cleanly
+    manual_buy = client.post(
+        f"/api/v1/portfolios/{port['id']}/trades",
+        json={"action": "buy", "ticker": "META", "shares": 2, "price": 500, "currency": "USD"},
+    )
+    assert manual_buy.status_code == 200
+    manual_sell = client.post(
+        f"/api/v1/portfolios/{port['id']}/trades",
+        json={"action": "sell", "ticker": "META", "shares": 1, "price": 600, "currency": "USD"},
+    )
+    assert manual_sell.status_code == 200
+    assert manual_sell.json()["realized_pnl_gbp"] > 0
+
     assert "net_total_pnl" in body["actual_return"]
     assert "all_time_pnl" in body["realized"]
     assert "ytd_pnl" in body["realized"]
@@ -205,8 +236,19 @@ def test_goals_and_automations_end_to_end(client: TestClient) -> None:
             "current_amount": 10000,
             "currency": "GBP",
             "target_date": "2028-06-01",
+            "linked_account_ids": ["acc_1"],
+            "linked_portfolio_ids": ["port_1"],
         },
     ).json()
+    assert goal["linked_account_ids"] == ["acc_1"]
+    assert goal["linked_portfolio_ids"] == ["port_1"]
+
+    updated = client.patch(
+        f"/api/v1/goals/{goal['id']}",
+        json={"linked_portfolio_ids": ["port_1", "port_2"]},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["linked_portfolio_ids"] == ["port_1", "port_2"]
 
     contrib = client.post(
         f"/api/v1/goals/{goal['id']}/contributions",
@@ -221,3 +263,11 @@ def test_goals_and_automations_end_to_end(client: TestClient) -> None:
     run = client.post("/api/v1/automations/nightly_snapshot/run")
     assert run.status_code == 200
     assert "net_worth_gbp" in run.json()["result"]
+
+    digest_run = client.post("/api/v1/automations/monthly_digest/run")
+    assert digest_run.status_code == 200
+    assert "spend_gbp" in digest_run.json()["result"]
+
+    latest = client.get("/api/v1/digests/latest")
+    assert latest.status_code == 200
+    assert latest.json()["has_digest"] is True

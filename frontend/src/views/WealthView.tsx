@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { ArrowRightLeft, ChevronRight, Plus, Trash2, TrendingUp, X } from 'lucide-react'
+import { ArrowRightLeft, Camera, ChevronRight, Plus, Trash2, TrendingUp, X } from 'lucide-react'
 import { OwnerChip } from '../components/OwnerChip'
 import { SparklineChart } from '../components/SparklineChart'
 import {
@@ -9,6 +9,7 @@ import {
   NET_WORTH_SERIES,
   convertCurrency,
   formatMoney,
+  formatRelativeFreshness,
 } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
@@ -23,9 +24,11 @@ const CLASS_LABEL: Record<AccountItem['accountClass'], string> = {
 
 export function WealthView() {
   const {
+    mode,
     accounts,
     syncedEquityPortfolios,
     equitiesTotalInCurrency,
+    netWorthHistory,
     currency,
     scope,
     assetsInCurrency,
@@ -34,16 +37,32 @@ export function WealthView() {
     openQuickAdd,
     openPortfolioInInvest,
     createAccount,
-    updateAccountBalance,
+    updateAccount,
     deleteAccount,
     loadAccountTransactions,
+    addAccountTransaction,
+    runAutomationNow,
   } = useArca()
 
   const [subTab, setSubTab] = useState<'accounts' | 'history'>('accounts')
   const [selectedAccount, setSelectedAccount] = useState<AccountItem | null>(null)
   const [selectedTxns, setSelectedTxns] = useState<AccountTransaction[]>([])
   const [loadingTxns, setLoadingTxns] = useState(false)
+  const [editName, setEditName] = useState('')
+  const [editInst, setEditInst] = useState('')
+  const [editClass, setEditClass] = useState<AccountItem['accountClass']>('cash')
+  const [editCurrency, setEditCurrency] = useState<CurrencyCode>('GBP')
   const [editBalance, setEditBalance] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [savingEdit, setSavingEdit] = useState(false)
+
+  // Manual ledger entry inside drawer
+  const [txOpen, setTxOpen] = useState(false)
+  const [txType, setTxType] = useState<'income' | 'expense'>('income')
+  const [txAmount, setTxAmount] = useState('')
+  const [txDesc, setTxDesc] = useState('')
+  const [txCat, setTxCat] = useState('Salary')
+  const [savingTx, setSavingTx] = useState(false)
 
   const [addOpen, setAddOpen] = useState(false)
   const [savingAcc, setSavingAcc] = useState(false)
@@ -57,7 +76,13 @@ export function WealthView() {
 
   useEffect(() => {
     if (!selectedAccount) return
+    setEditName(selectedAccount.name)
+    setEditInst(selectedAccount.institution)
+    setEditClass(selectedAccount.accountClass)
+    setEditCurrency(selectedAccount.currency)
     setEditBalance(String(selectedAccount.balance))
+    setConfirmDelete(false)
+    setTxOpen(false)
     setLoadingTxns(true)
     void loadAccountTransactions(selectedAccount.id)
       .then(setSelectedTxns)
@@ -117,8 +142,32 @@ export function WealthView() {
   }, [accounts, equitiesTotalInCurrency, assetsInCurrency, currency])
 
   const totalAccountCount = accounts.length + syncedEquityPortfolios.length
-  const historySeries = NET_WORTH_SERIES['1Y']
-  const historyValues = historySeries.valuesGbp.map((v) => convertCurrency(v, 'GBP', currency))
+
+  const historyChart = useMemo(() => {
+    if (mode !== 'live') {
+      const s = NET_WORTH_SERIES['1Y']
+      return {
+        labels: s.labels,
+        values: s.valuesGbp.map((v) => convertCurrency(v, 'GBP', currency)),
+        hasTrend: true,
+      }
+    }
+    if (netWorthHistory.length < 2) {
+      return { labels: [], values: [], hasTrend: false }
+    }
+    const lastHhGbp = netWorthHistory[netWorthHistory.length - 1]?.netWorthGbp || 0
+    const currentGbp = convertCurrency(netWorthInCurrency, currency, 'GBP')
+    const scale = scope === 'solo' && lastHhGbp > 0 ? currentGbp / lastHhGbp : 1
+    return {
+      labels: netWorthHistory.map((p) => p.date.slice(5)),
+      values: netWorthHistory.map((p, idx) =>
+        idx === netWorthHistory.length - 1
+          ? netWorthInCurrency
+          : convertCurrency(p.netWorthGbp * scale, 'GBP', currency),
+      ),
+      hasTrend: true,
+    }
+  }, [mode, netWorthHistory, currency, scope, netWorthInCurrency])
 
   const handleCreateAccount = async (e: FormEvent) => {
     e.preventDefault()
@@ -145,13 +194,60 @@ export function WealthView() {
     }
   }
 
-  const handleSaveBalance = async (e: FormEvent) => {
+  const handleSaveAccountEdits = async (e: FormEvent) => {
     e.preventDefault()
-    if (!selectedAccount) return
+    if (!selectedAccount || savingEdit) return
     const val = Number(editBalance)
     if (!Number.isFinite(val)) return
-    await updateAccountBalance(selectedAccount.id, val)
-    setSelectedAccount({ ...selectedAccount, balance: val })
+    setSavingEdit(true)
+    try {
+      await updateAccount(selectedAccount.id, {
+        name: editName.trim() || selectedAccount.name,
+        institution: editInst.trim(),
+        accountClass: editClass,
+        currency: editCurrency,
+        balance: val,
+      })
+      setSelectedAccount({
+        ...selectedAccount,
+        name: editName.trim() || selectedAccount.name,
+        institution: editInst.trim(),
+        accountClass: editClass,
+        currency: editCurrency,
+        balance: val,
+        updatedAt: new Date().toISOString(),
+        updatedLabel: 'Updated today',
+      })
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleAddLedgerEntry = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!selectedAccount || savingTx) return
+    const num = Number(txAmount)
+    if (!Number.isFinite(num) || num <= 0) return
+    setSavingTx(true)
+    try {
+      await addAccountTransaction(selectedAccount.id, {
+        amount: num,
+        type: txType,
+        category: txCat,
+        description: txDesc.trim() || txCat,
+      })
+      const delta = txType === 'income' ? num : -num
+      const nextBal = Number((selectedAccount.balance + delta).toFixed(2))
+      setEditBalance(String(nextBal))
+      setSelectedAccount({ ...selectedAccount, balance: nextBal })
+      const updatedTxns = await loadAccountTransactions(selectedAccount.id)
+      setSelectedTxns(updatedTxns)
+      setTxAmount('')
+      setTxDesc('')
+      setTxOpen(false)
+    } finally {
+      setSavingTx(false)
+    }
   }
 
   return (
@@ -371,6 +467,7 @@ export function WealthView() {
                   {group.items.map((acc) => {
                     const converted = convertCurrency(acc.balance, acc.currency, currency)
                     const isLiability = acc.classification === 'liability'
+                    const freshness = formatRelativeFreshness(acc.updatedAt, acc.updatedLabel)
                     return (
                       <li key={acc.id}>
                         <button
@@ -386,9 +483,14 @@ export function WealthView() {
                               {scope === 'household' && (
                                 <OwnerChip name={acc.ownerName} isMe={acc.owner === 'me'} />
                               )}
+                              {freshness.isStale && (
+                                <span className="rounded-full bg-[#e5a54b]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#e5a54b]">
+                                  Needs update
+                                </span>
+                              )}
                             </div>
                             <p className="text-xs text-[#687588]">
-                              {acc.institution} · {acc.updatedLabel}
+                              {acc.institution} · {freshness.label}
                             </p>
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
@@ -420,18 +522,45 @@ export function WealthView() {
         )
       ) : (
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-5">
-          <h2 className="text-sm font-semibold">12-Month Nightly Snapshots</h2>
-          <p className="mt-1 text-xs text-[#687588]">
-            Captured automatically every night at 23:59 UTC via EventBridge → DynamoDB
-          </p>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">Nightly Net Worth Snapshots</h2>
+              <p className="mt-0.5 text-xs text-[#687588]">
+                Captured automatically every night at 23:59 UTC via EventBridge → DynamoDB
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => runAutomationNow('nightly_snapshot')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-xs font-medium text-[#22c58b] hover:border-[#22c58b]/40"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              Capture Snapshot
+            </button>
+          </div>
           <div className="mt-4">
-            <SparklineChart
-              labels={historySeries.labels}
-              series={[{ label: 'Net Worth', values: historyValues, color: '#22c58b', fill: true }]}
-              formatY={(v) => formatMoney(v, currency, { compact: true })}
-              height={170}
-              ariaLabel="12-month net worth snapshot history"
-            />
+            {historyChart.hasTrend ? (
+              <SparklineChart
+                labels={historyChart.labels}
+                series={[
+                  { label: 'Net Worth', values: historyChart.values, color: '#22c58b', fill: true },
+                ]}
+                formatY={(v) => formatMoney(v, currency, { compact: true })}
+                height={180}
+                ariaLabel="Net worth snapshot history"
+              />
+            ) : (
+              <div className="rounded-xl border border-dashed border-[#273140] bg-[#090b0e] p-6 text-center text-xs text-[#98a4b5]">
+                <p className="font-medium text-[#f3f5f7]">
+                  Current live snapshot: {formatMoney(netWorthInCurrency, currency)}
+                </p>
+                <p className="mt-1 text-[#687588]">
+                  {netWorthHistory.length === 1
+                    ? `First snapshot recorded on ${netWorthHistory[0].date}. Your trend line will plot automatically as nightly snapshots accumulate.`
+                    : 'Click "Capture Snapshot" above to record today’s baseline into DynamoDB.'}
+                </p>
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -577,7 +706,7 @@ export function WealthView() {
         </div>
       )}
 
-      {/* Account Ledger & Edit Balance Drawer */}
+      {/* Account Edit + Ledger Drawer */}
       {selectedAccount && (
         <div
           role="dialog"
@@ -585,7 +714,7 @@ export function WealthView() {
           aria-label={`${selectedAccount.name} ledger`}
           className="fixed inset-0 z-40 flex items-end justify-center bg-black/70 sm:items-center sm:p-4"
         >
-          <div className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
+          <div className="max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[#1f2733] bg-[#11151b] p-5 sm:rounded-2xl">
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="text-base font-semibold">{selectedAccount.name}</h2>
@@ -603,38 +732,172 @@ export function WealthView() {
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleSaveBalance(e)} className="mt-4 flex gap-2">
-              <input
-                type="number"
-                inputMode="decimal"
-                step="0.01"
-                aria-label="Update balance"
-                value={editBalance}
-                onChange={(e) => setEditBalance(e.target.value)}
-                className="flex-1 rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-lg font-semibold tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
-              />
-              <button
-                type="submit"
-                className="rounded-xl bg-[#22c58b] px-4 py-2 text-xs font-semibold text-[#06130e]"
-              >
-                Update
-              </button>
-              <button
-                type="button"
-                aria-label="Delete account"
-                onClick={() => {
-                  void deleteAccount(selectedAccount.id)
-                  setSelectedAccount(null)
-                }}
-                className="rounded-xl border border-[#f06464]/35 bg-[#f06464]/10 p-2 text-[#f06464] hover:bg-[#f06464]/20"
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
+            <form onSubmit={(e) => void handleSaveAccountEdits(e)} className="mt-4 space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="ed-name" className="block text-[11px] text-[#98a4b5]">
+                    Account Name
+                  </label>
+                  <input
+                    id="ed-name"
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="ed-inst" className="block text-[11px] text-[#98a4b5]">
+                    Institution
+                  </label>
+                  <input
+                    id="ed-inst"
+                    value={editInst}
+                    onChange={(e) => setEditInst(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="ed-class" className="block text-[11px] text-[#98a4b5]">
+                    Category
+                  </label>
+                  <select
+                    id="ed-class"
+                    value={editClass}
+                    onChange={(e) => setEditClass(e.target.value as AccountItem['accountClass'])}
+                    className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7]"
+                  >
+                    <option value="cash">Cash &amp; Savings</option>
+                    <option value="pension">Pension</option>
+                    <option value="property">Property</option>
+                    <option value="credit_card">Credit Card</option>
+                    <option value="loan">Loan</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="ed-curr" className="block text-[11px] text-[#98a4b5]">
+                    Currency
+                  </label>
+                  <select
+                    id="ed-curr"
+                    value={editCurrency}
+                    onChange={(e) => setEditCurrency(e.target.value as CurrencyCode)}
+                    className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7]"
+                  >
+                    <option value="GBP">GBP (£)</option>
+                    <option value="USD">USD ($)</option>
+                    <option value="INR">INR (₹)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  step="0.01"
+                  aria-label="Update balance"
+                  value={editBalance}
+                  onChange={(e) => setEditBalance(e.target.value)}
+                  className="flex-1 rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-lg font-semibold tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="rounded-xl bg-[#22c58b] px-4 py-2 text-xs font-semibold text-[#06130e] disabled:opacity-60"
+                >
+                  {savingEdit ? 'Saving...' : 'Save'}
+                </button>
+                {confirmDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void deleteAccount(selectedAccount.id)
+                      setSelectedAccount(null)
+                    }}
+                    className="rounded-xl bg-[#f06464] px-3 py-2 text-xs font-semibold text-white"
+                  >
+                    Confirm
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label="Delete account"
+                    onClick={() => setConfirmDelete(true)}
+                    className="rounded-xl border border-[#f06464]/35 bg-[#f06464]/10 p-2 text-[#f06464] hover:bg-[#f06464]/20"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
             </form>
 
-            <h3 className="mt-5 text-xs font-semibold uppercase tracking-wider text-[#687588]">
-              Recent Ledger Entries
-            </h3>
+            {/* Manual Ledger Entry Section */}
+            <div className="mt-5 flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#687588]">
+                Recent Ledger Entries
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTxOpen((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] hover:underline"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {txOpen ? 'Cancel' : 'Log Entry'}
+              </button>
+            </div>
+
+            {txOpen && (
+              <form
+                onSubmit={(e) => void handleAddLedgerEntry(e)}
+                className="mt-2.5 space-y-2.5 rounded-xl border border-[#1f2733] bg-[#090b0e] p-3"
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={txType}
+                    onChange={(e) => setTxType(e.target.value as 'income' | 'expense')}
+                    className="rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7]"
+                  >
+                    <option value="income">Deposit / Income (+)</option>
+                    <option value="expense">Withdrawal / Debit (-)</option>
+                  </select>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    placeholder={`Amount (${selectedAccount.currency})`}
+                    value={txAmount}
+                    onChange={(e) => setTxAmount(e.target.value)}
+                    className="rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs tabular-nums text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    placeholder="Description"
+                    value={txDesc}
+                    onChange={(e) => setTxDesc(e.target.value)}
+                    className="rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                  <input
+                    placeholder="Category"
+                    value={txCat}
+                    onChange={(e) => setTxCat(e.target.value)}
+                    className="rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingTx}
+                  className="w-full rounded-lg bg-[#22c58b] py-1.5 text-xs font-semibold text-[#06130e] disabled:opacity-50"
+                >
+                  {savingTx ? 'Saving...' : 'Add Ledger Entry'}
+                </button>
+              </form>
+            )}
+
             {loadingTxns ? (
               <p className="mt-3 text-center text-xs text-[#687588]">Loading ledger...</p>
             ) : selectedTxns.length === 0 ? (

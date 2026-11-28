@@ -1,4 +1,5 @@
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,12 +19,19 @@ from app.services.market import convert_amount, get_fx_rates, get_live_quote
 router = APIRouter(prefix="/api/v1", tags=["wealth"])
 
 
-def compute_household_net_worth_gbp(household_id: str) -> dict[str, float]:
+def compute_household_net_worth_gbp(
+    household_id: str,
+    owner_id: str | None = None,
+) -> dict[str, float]:
     rates = get_fx_rates()
     accounts = query_prefix(f"HH#{household_id}", "ACC#")
     assets = 0.0
     liabilities = 0.0
     for acc in accounts:
+        if acc.get("account_class") == "brokerage":
+            continue
+        if owner_id and acc.get("owner_id") != owner_id:
+            continue
         bal_gbp = convert_amount(
             float(acc.get("balance", 0.0)),
             str(acc.get("currency", "GBP")),
@@ -40,7 +48,10 @@ def compute_household_net_worth_gbp(household_id: str) -> dict[str, float]:
         p
         for p in query_prefix(f"HH#{household_id}", "PORT#")
         if str(p.get("sk", "")).count("#") == 1
+        and (not owner_id or p.get("owner_id") == owner_id)
     ]
+    all_holdings: list[dict[str, Any]] = []
+    unique_tickers: dict[str, float] = {}
     for port in ports:
         for h in query_prefix(f"PORT#{port['id']}", "HOLDING#"):
             tk = str(h.get("ticker") or "").upper()
@@ -48,10 +59,27 @@ def compute_household_net_worth_gbp(household_id: str) -> dict[str, float]:
             avg_cost = float(h.get("avg_cost") or 0.0)
             if shares <= 0 or not tk:
                 continue
-            q = get_live_quote(tk, fallback_price=avg_cost)
-            px = float(q.get("price") or avg_cost)
-            h_curr = str(h.get("currency") or q.get("currency") or "USD")
-            assets += convert_amount(shares * px, h_curr, "GBP", rates)
+            all_holdings.append(h)
+            unique_tickers.setdefault(tk, avg_cost)
+
+    quotes: dict[str, dict[str, Any]] = {}
+    if unique_tickers:
+        with ThreadPoolExecutor(max_workers=min(12, len(unique_tickers))) as pool:
+            futures = {
+                tk: pool.submit(get_live_quote, tk, fallback)
+                for tk, fallback in unique_tickers.items()
+            }
+            for tk, fut in futures.items():
+                quotes[tk] = fut.result()
+
+    for h in all_holdings:
+        tk = str(h.get("ticker") or "").upper()
+        shares = float(h.get("shares") or 0.0)
+        avg_cost = float(h.get("avg_cost") or 0.0)
+        q = quotes.get(tk) or {"price": avg_cost, "currency": "USD"}
+        px = float(q.get("price") or avg_cost)
+        h_curr = str(h.get("currency") or q.get("currency") or "USD")
+        assets += convert_amount(shares * px, h_curr, "GBP", rates)
 
     return {
         "total_assets_gbp": round(assets, 2),
@@ -251,12 +279,39 @@ def transfer_between_accounts(
 
 
 @router.get("/net-worth/history")
-def net_worth_history(ctx: AuthContext = Depends(get_auth_context)) -> list[dict[str, Any]]:
+def net_worth_history(
+    scope: str = "household",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> list[dict[str, Any]]:
     snaps = query_prefix(f"HH#{ctx.household_id}", "SNAP#")
     today = datetime.now(UTC).strftime("%Y-%m-%d")
-    live = compute_household_net_worth_gbp(ctx.household_id)
-    live_point = {"date": today, **live}
+    live_hh = compute_household_net_worth_gbp(ctx.household_id)
 
+    if scope == "solo":
+        live_solo = compute_household_net_worth_gbp(ctx.household_id, owner_id=ctx.user_id)
+        ratio = (
+            live_solo["net_worth_gbp"] / live_hh["net_worth_gbp"]
+            if live_hh["net_worth_gbp"] > 0
+            else 1.0
+        )
+        scaled: list[dict[str, Any]] = []
+        for s in snaps:
+            if s.get("date") == today:
+                continue
+            scaled.append(
+                {
+                    "date": s.get("date"),
+                    "total_assets_gbp": round(float(s.get("total_assets_gbp", 0.0)) * ratio, 2),
+                    "total_liabilities_gbp": round(
+                        float(s.get("total_liabilities_gbp", 0.0)) * ratio, 2
+                    ),
+                    "net_worth_gbp": round(float(s.get("net_worth_gbp", 0.0)) * ratio, 2),
+                }
+            )
+        scaled.append({"date": today, **live_solo})
+        return scaled
+
+    live_point = {"date": today, **live_hh}
     if snaps and snaps[-1].get("date") == today:
         snaps[-1] = live_point
     else:

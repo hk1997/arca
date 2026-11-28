@@ -90,6 +90,12 @@ class CategoryRuleCreate(BaseModel):
     category: str = Field(min_length=1, max_length=100)
 
 
+class BudgetUpsert(BaseModel):
+    monthly_limit: float = Field(ge=0)
+    currency: CurrencyCode = "GBP"
+    category_limits: dict[str, float] = Field(default_factory=dict)
+
+
 # ── Portfolio & Holdings ──────────────────────────────────────────────────────
 class PortfolioCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
@@ -106,6 +112,17 @@ class HoldingUpsert(BaseModel):
     sector: str = "Equity"
 
 
+class ManualTradeCreate(BaseModel):
+    action: Literal["buy", "sell", "deposit", "withdraw", "dividend"] = "buy"
+    ticker: str = Field(default="", max_length=24)
+    name: str = ""
+    shares: float = Field(default=0.0, ge=0)
+    price: float = Field(default=0.0, ge=0)
+    total: float = Field(default=0.0, ge=0)
+    currency: CurrencyCode = "USD"
+    executed_at: str | None = None
+
+
 # ── Goals & Automations ───────────────────────────────────────────────────────
 class GoalCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)
@@ -115,16 +132,23 @@ class GoalCreate(BaseModel):
     currency: CurrencyCode = "GBP"
     target_date: str
     linked_label: str = "Manual"
+    linked_account_ids: list[str] = Field(default_factory=list)
+    linked_portfolio_ids: list[str] = Field(default_factory=list)
     is_shared: bool = True
     monthly_contribution: float = Field(default=0.0, ge=0)
 
 
 class GoalUpdate(BaseModel):
     title: str | None = None
+    category: str | None = None
     target_amount: float | None = None
     current_amount: float | None = None
+    currency: CurrencyCode | None = None
     target_date: str | None = None
     linked_label: str | None = None
+    linked_account_ids: list[str] | None = None
+    linked_portfolio_ids: list[str] | None = None
+    is_shared: bool | None = None
     monthly_contribution: float | None = None
 
 

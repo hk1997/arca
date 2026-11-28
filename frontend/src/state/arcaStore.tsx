@@ -7,6 +7,7 @@ import {
   type CurrencyCode,
   type ExpenseItem,
   type FinancialGoal,
+  type GoalLinkedSource,
   INITIAL_ACCOUNT_TXNS,
   INITIAL_ACCOUNTS,
   INITIAL_AUTOMATIONS,
@@ -14,12 +15,16 @@ import {
   INITIAL_GOALS,
   INITIAL_HOLDINGS,
   INITIAL_RULES,
+  type MonthlyBudget,
+  type MonthlyDigest,
+  type NetWorthPoint,
   PORTFOLIOS,
   type PortfolioHolding,
   type PortfolioSummary,
   type TabId,
   type ViewScope,
   convertCurrency,
+  formatRelativeFreshness,
   setLiveFxRates,
 } from '../data/mockData'
 import { apiFetch, apiUploadCsv } from '../lib/api'
@@ -50,9 +55,21 @@ export interface SyncedPortfolioAccount {
   ownerName: string
   holdingsCount: number
   valueInCurrency: number
+  valueGbp: number
   costInCurrency: number
   pnlInCurrency: number
   pnlPct: number
+}
+
+const VALID_TABS: TabId[] = ['home', 'wealth', 'spend', 'invest', 'hub']
+
+function readUrlState(): { tab: TabId; port: string } {
+  if (typeof window === 'undefined') return { tab: 'home', port: 'all' }
+  const params = new URLSearchParams(window.location.search)
+  const rawTab = params.get('tab') as TabId | null
+  const tab: TabId = rawTab && VALID_TABS.includes(rawTab) ? rawTab : 'home'
+  const port = params.get('port') || 'all'
+  return { tab, port }
 }
 
 interface ArcaContextValue {
@@ -68,6 +85,7 @@ interface ArcaContextValue {
   signInSuccess: (session: CognitoSession) => void
   enterDemo: () => void
   logout: () => void
+  refreshData: () => Promise<void>
   activeTab: TabId
   setActiveTab: (tab: TabId) => void
   selectedInvestPortfolio: string
@@ -82,8 +100,12 @@ interface ArcaContextValue {
   closeQuickAdd: () => void
   quickAddMode: 'expense' | 'transfer' | 'goal'
   accounts: AccountItem[]
+  allAccounts: AccountItem[]
   syncedEquityPortfolios: SyncedPortfolioAccount[]
   equitiesTotalInCurrency: number
+  netWorthHistory: NetWorthPoint[]
+  budget: MonthlyBudget
+  latestDigest: MonthlyDigest | null
   accountTxns: AccountTransaction[]
   expenses: ExpenseItem[]
   rules: CategoryRule[]
@@ -95,8 +117,16 @@ interface ArcaContextValue {
   assetsInCurrency: number
   liabilitiesInCurrency: number
   addExpense: (input: { merchant: string; category: string; amount: number; isJoint: boolean }) => void
+  updateExpense: (
+    expenseId: string,
+    patch: { merchant?: string; category?: string; amount?: number; isJoint?: boolean },
+  ) => Promise<void>
+  deleteExpense: (expenseId: string) => Promise<void>
   categorizeExpense: (expenseId: string, category: string, saveRule?: boolean) => void
-  uploadExpensesCsv: (file: File) => Promise<string>
+  createCategoryRule: (pattern: string, category: string) => Promise<void>
+  deleteCategoryRule: (ruleId: string) => Promise<void>
+  saveBudget: (monthlyLimit: number, categoryLimits?: Record<string, number>) => Promise<void>
+  uploadExpensesCsv: (file: File, isJoint?: boolean) => Promise<string>
   uploadBrokerCsv: (portfolioId: string, file: File) => Promise<string>
   createAccount: (input: {
     name: string
@@ -107,10 +137,55 @@ interface ArcaContextValue {
     currency: CurrencyCode
   }) => Promise<void>
   updateAccountBalance: (accountId: string, balance: number) => Promise<void>
+  updateAccount: (
+    accountId: string,
+    patch: {
+      name?: string
+      institution?: string
+      balance?: number
+      currency?: CurrencyCode
+      accountClass?: AccountItem['accountClass']
+    },
+  ) => Promise<void>
   deleteAccount: (accountId: string) => Promise<void>
   loadAccountTransactions: (accountId: string) => Promise<AccountTransaction[]>
+  addAccountTransaction: (
+    accountId: string,
+    input: {
+      amount: number
+      type: 'income' | 'expense'
+      category: string
+      description: string
+      date?: string
+    },
+  ) => Promise<void>
   createPortfolio: (input: { name: string; broker: string }) => Promise<void>
   deletePortfolio: (portfolioId: string) => Promise<void>
+  upsertHolding: (
+    portfolioId: string,
+    input: {
+      ticker: string
+      name?: string
+      shares: number
+      avgCost: number
+      currency: CurrencyCode
+      market?: 'US' | 'UK' | 'IN'
+    },
+  ) => Promise<void>
+  deleteHolding: (portfolioId: string, ticker: string) => Promise<void>
+  recordManualTrade: (
+    portfolioId: string,
+    input: {
+      action: 'buy' | 'sell' | 'deposit' | 'withdraw' | 'dividend'
+      ticker?: string
+      name?: string
+      shares?: number
+      price?: number
+      total?: number
+      currency: CurrencyCode
+      executedAt?: string
+    },
+  ) => Promise<void>
   createGoal: (input: {
     title: string
     category: string
@@ -118,12 +193,33 @@ interface ArcaContextValue {
     currentAmount: number
     targetDate: string
     linkedLabel: string
+    linkedAccountIds?: string[]
+    linkedPortfolioIds?: string[]
+    isShared?: boolean
+    monthlyContribution?: number
   }) => Promise<void>
+  updateGoal: (
+    goalId: string,
+    patch: {
+      title?: string
+      category?: string
+      targetAmount?: number
+      currentAmount?: number
+      targetDate?: string
+      linkedLabel?: string
+      linkedAccountIds?: string[]
+      linkedPortfolioIds?: string[]
+      isShared?: boolean
+      monthlyContribution?: number
+    },
+  ) => Promise<void>
+  deleteGoal: (goalId: string) => Promise<void>
   addTransfer: (input: { fromId: string; toId: string; amount: number; note: string }) => void
   addGoalContribution: (goalId: string, amount: number) => void
   toggleAutomation: (id: string) => void
   runAutomationNow: (id: string) => void
   createInviteCode: () => Promise<string>
+  joinHousehold: (inviteCode: string) => Promise<void>
 }
 
 const ArcaContext = createContext<ArcaContextValue | null>(null)
@@ -139,8 +235,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     cognitoEnabled ? Boolean(loadSession()) : true,
   )
 
-  const [activeTab, setActiveTab] = useState<TabId>('home')
-  const [selectedInvestPortfolio, setSelectedInvestPortfolio] = useState<string>('all')
+  const initialUrl = readUrlState()
+  const [activeTab, setActiveTabState] = useState<TabId>(initialUrl.tab)
+  const [selectedInvestPortfolio, setSelectedInvestPortfolioState] = useState<string>(initialUrl.port)
   const [currency, setCurrency] = useState<CurrencyCode>('GBP')
   const [scope, setScope] = useState<ViewScope>('household')
   const [quickAddOpen, setQuickAddOpen] = useState(false)
@@ -153,6 +250,58 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [accountTxns, setAccountTxns] = useState<AccountTransaction[]>(INITIAL_ACCOUNT_TXNS)
+  const [expenses, setExpenses] = useState<ExpenseItem[]>(INITIAL_EXPENSES)
+  const [rules, setRules] = useState<CategoryRule[]>(INITIAL_RULES)
+  const [portfolios, setPortfolios] = useState<PortfolioSummary[]>(PORTFOLIOS)
+  const [holdings, setHoldings] = useState<PortfolioHolding[]>(INITIAL_HOLDINGS)
+  const [rawGoals, setRawGoals] = useState<FinancialGoal[]>(INITIAL_GOALS)
+  const [automations, setAutomations] = useState<AutomationJob[]>(INITIAL_AUTOMATIONS)
+  const [netWorthHistory, setNetWorthHistory] = useState<NetWorthPoint[]>([])
+  const [budget, setBudget] = useState<MonthlyBudget>({ monthlyLimitGbp: 0, categoryLimitsGbp: {} })
+  const [latestDigest, setLatestDigest] = useState<MonthlyDigest | null>(null)
+
+  const pushUrlState = useCallback((tab: TabId, port: string) => {
+    if (typeof window === 'undefined' || !window.history?.replaceState) return
+    try {
+      const url = new URL(window.location.href)
+      url.searchParams.set('tab', tab)
+      if (tab === 'invest' && port && port !== 'all') {
+        url.searchParams.set('port', port)
+      } else {
+        url.searchParams.delete('port')
+      }
+      window.history.pushState({ tab, port }, '', url.toString())
+    } catch {
+      // Ignore in restricted environments
+    }
+  }, [])
+
+  const setActiveTab = useCallback(
+    (tab: TabId) => {
+      setActiveTabState(tab)
+      pushUrlState(tab, selectedInvestPortfolio)
+    },
+    [pushUrlState, selectedInvestPortfolio],
+  )
+
+  const setSelectedInvestPortfolio = useCallback(
+    (port: string) => {
+      setSelectedInvestPortfolioState(port)
+      if (activeTab === 'invest') pushUrlState('invest', port)
+    },
+    [activeTab, pushUrlState],
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onPop = () => {
+      const next = readUrlState()
+      setActiveTabState(next.tab)
+      setSelectedInvestPortfolioState(next.port)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
 
   const showToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = Date.now()
@@ -185,34 +334,41 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     },
     [showToast],
   )
-  const [expenses, setExpenses] = useState<ExpenseItem[]>(INITIAL_EXPENSES)
-  const [rules, setRules] = useState<CategoryRule[]>(INITIAL_RULES)
-  const [portfolios, setPortfolios] = useState<PortfolioSummary[]>(PORTFOLIOS)
-  const [holdings, setHoldings] = useState<PortfolioHolding[]>(INITIAL_HOLDINGS)
-  const [goals, setGoals] = useState<FinancialGoal[]>(INITIAL_GOALS)
-  const [automations, setAutomations] = useState<AutomationJob[]>(INITIAL_AUTOMATIONS)
 
   const syncFromApi = useCallback(async () => {
     setBusyCount((c) => c + 1)
     setBusyLabel('Syncing live data...')
     try {
-      const [me, fxResp, accs, exps, rls, unified, gls, autos] = await Promise.all([
-        apiFetch<{ user_id: string; name?: string; email?: string; members?: HouseholdMember[] }>(
-          '/api/v1/me',
-        ),
-        apiFetch<{ rates?: Partial<Record<CurrencyCode, number>> }>('/api/v1/fx').catch(() => ({
-          rates: undefined,
-        })),
-        apiFetch<Array<Record<string, unknown>>>('/api/v1/accounts'),
-        apiFetch<Array<Record<string, unknown>>>('/api/v1/expenses'),
-        apiFetch<Array<Record<string, unknown>>>('/api/v1/category-rules'),
-        apiFetch<{
-          portfolios?: Array<Record<string, unknown>>
-          holdings?: Array<Record<string, unknown>>
-        }>(`/api/v1/portfolios/unified?currency=${currency}`),
-        apiFetch<Array<Record<string, unknown>>>('/api/v1/goals'),
-        apiFetch<Array<Record<string, unknown>>>('/api/v1/automations'),
-      ])
+      const [me, fxResp, accs, exps, rls, unified, gls, autos, nwHist, budResp, digResp] =
+        await Promise.all([
+          apiFetch<{ user_id: string; name?: string; email?: string; members?: HouseholdMember[] }>(
+            '/api/v1/me',
+          ),
+          apiFetch<{ rates?: Partial<Record<CurrencyCode, number>> }>('/api/v1/fx').catch(() => ({
+            rates: undefined,
+          })),
+          apiFetch<Array<Record<string, unknown>>>('/api/v1/accounts'),
+          apiFetch<Array<Record<string, unknown>>>('/api/v1/expenses'),
+          apiFetch<Array<Record<string, unknown>>>('/api/v1/category-rules'),
+          apiFetch<{
+            portfolios?: Array<Record<string, unknown>>
+            holdings?: Array<Record<string, unknown>>
+          }>('/api/v1/portfolios/unified?currency=GBP'),
+          apiFetch<Array<Record<string, unknown>>>('/api/v1/goals'),
+          apiFetch<Array<Record<string, unknown>>>('/api/v1/automations'),
+          apiFetch<Array<Record<string, unknown>>>('/api/v1/net-worth/history?scope=household').catch(
+            () => [],
+          ),
+          apiFetch<{
+            monthly_limit_gbp?: number
+            category_limits_gbp?: Record<string, number>
+          }>('/api/v1/budgets').catch(() => ({ monthly_limit_gbp: 0, category_limits_gbp: {} })),
+          apiFetch<Record<string, unknown>>('/api/v1/digests/latest').catch(
+            (): Record<string, unknown> => ({
+              has_digest: false,
+            }),
+          ),
+        ])
 
       if (fxResp.rates) setLiveFxRates(fxResp.rates)
 
@@ -232,18 +388,22 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       }
 
       setAccounts(
-        accs.map((a) => ({
-          id: String(a.id),
-          name: String(a.name),
-          institution: String(a.institution || ''),
-          classification: a.classification === 'liability' ? 'liability' : 'asset',
-          accountClass: (a.account_class as AccountItem['accountClass']) || 'cash',
-          balance: Number(a.balance || 0),
-          currency: (a.currency as CurrencyCode) || 'GBP',
-          owner: String(a.owner_id || myId) === myId ? 'me' : 'partner',
-          ownerName: resolveOwnerName(a.owner_id),
-          updatedLabel: 'Synced',
-        })),
+        accs.map((a) => {
+          const updatedIso = typeof a.updated_at === 'string' ? a.updated_at : undefined
+          return {
+            id: String(a.id),
+            name: String(a.name),
+            institution: String(a.institution || ''),
+            classification: a.classification === 'liability' ? 'liability' : 'asset',
+            accountClass: (a.account_class as AccountItem['accountClass']) || 'cash',
+            balance: Number(a.balance || 0),
+            currency: (a.currency as CurrencyCode) || 'GBP',
+            owner: String(a.owner_id || myId) === myId ? 'me' : 'partner',
+            ownerName: resolveOwnerName(a.owner_id),
+            updatedAt: updatedIso,
+            updatedLabel: formatRelativeFreshness(updatedIso, 'Synced').label,
+          }
+        }),
       )
 
       setExpenses(
@@ -302,7 +462,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         )
       }
 
-      setGoals(
+      setRawGoals(
         gls.map((g) => ({
           id: String(g.id),
           title: String(g.title),
@@ -311,6 +471,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           currentGbp: Number(g.current_gbp || 0),
           targetDate: String(g.target_date || '2028-01-01'),
           linkedLabel: String(g.linked_label || 'Manual'),
+          linkedAccountIds: Array.isArray(g.linked_account_ids)
+            ? g.linked_account_ids.map(String)
+            : [],
+          linkedPortfolioIds: Array.isArray(g.linked_portfolio_ids)
+            ? g.linked_portfolio_ids.map(String)
+            : [],
           isShared: Boolean(g.is_shared),
           monthlyContributionGbp: Number(g.monthly_contribution_gbp || 0),
         })),
@@ -327,6 +493,53 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           status: j.enabled ? 'healthy' : 'paused',
         })),
       )
+
+      if (Array.isArray(nwHist)) {
+        setNetWorthHistory(
+          nwHist
+            .filter((pt) => Boolean(pt.date))
+            .map((pt) => ({
+              date: String(pt.date),
+              totalAssetsGbp: Number(pt.total_assets_gbp || 0),
+              totalLiabilitiesGbp: Number(pt.total_liabilities_gbp || 0),
+              netWorthGbp: Number(pt.net_worth_gbp || 0),
+            })),
+        )
+      }
+
+      setBudget({
+        monthlyLimitGbp: Number(budResp.monthly_limit_gbp || 0),
+        categoryLimitsGbp: budResp.category_limits_gbp || {},
+      })
+
+      if (digResp && digResp.has_digest) {
+        const rawTop = Array.isArray(digResp.top_categories)
+          ? (digResp.top_categories as Array<Record<string, unknown>>)
+          : []
+        setLatestDigest({
+          hasDigest: true,
+          month: String(digResp.month || ''),
+          prevMonth: digResp.prev_month ? String(digResp.prev_month) : null,
+          spendGbp: Number(digResp.spend_gbp || 0),
+          prevSpendGbp: Number(digResp.prev_spend_gbp || 0),
+          spendMomPct:
+            digResp.spend_mom_pct !== null && digResp.spend_mom_pct !== undefined
+              ? Number(digResp.spend_mom_pct)
+              : null,
+          jointSpendGbp: Number(digResp.joint_spend_gbp || 0),
+          topCategories: rawTop.map((c) => ({
+            category: String(c.category || ''),
+            amountGbp: Number(c.amount_gbp || 0),
+          })),
+          netWorthGbp: Number(digResp.net_worth_gbp || 0),
+          totalAssetsGbp: Number(digResp.total_assets_gbp || 0),
+          totalLiabilitiesGbp: Number(digResp.total_liabilities_gbp || 0),
+          goalsCount: Number(digResp.goals_count || 0),
+          generatedAt: digResp.generated_at ? String(digResp.generated_at) : undefined,
+        })
+      } else {
+        setLatestDigest(null)
+      }
     } catch {
       // Fall back quietly if backend is offline during local UI work
     } finally {
@@ -336,13 +549,22 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         return next
       })
     }
-  }, [currency])
+  }, [])
 
   useEffect(() => {
     if (mode === 'live' && authenticated) {
       void syncFromApi()
     }
   }, [mode, authenticated, syncFromApi])
+
+  const refreshData = useCallback(async () => {
+    if (mode === 'live') {
+      await syncFromApi()
+      showToast('success', 'Live quotes & balances refreshed')
+    } else {
+      showToast('info', 'Demo data refreshed')
+    }
+  }, [mode, syncFromApi, showToast])
 
   const signInSuccess = (newSession: CognitoSession) => {
     setSession(newSession)
@@ -365,39 +587,49 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const openPortfolioInInvest = useCallback((portfolioId: string) => {
-    setSelectedInvestPortfolio(portfolioId)
-    setActiveTab('invest')
-  }, [])
-
-  // Exclude legacy manual brokerage rows so Equity Portfolios are always the single live source of truth
-  const scopedAccounts = useMemo(
-    () =>
-      accounts.filter((a) => {
-        if (a.accountClass === 'brokerage') return false
-        return scope === 'household' || a.owner === 'me'
-      }),
-    [accounts, scope],
+  const openPortfolioInInvest = useCallback(
+    (portfolioId: string) => {
+      setSelectedInvestPortfolioState(portfolioId)
+      setActiveTabState('invest')
+      pushUrlState('invest', portfolioId)
+    },
+    [pushUrlState],
   )
+
+  const nonBrokerageAccounts = useMemo(
+    () => accounts.filter((a) => a.accountClass !== 'brokerage'),
+    [accounts],
+  )
+
+  const scopedAccounts = useMemo(
+    () => nonBrokerageAccounts.filter((a) => scope === 'household' || a.owner === 'me'),
+    [nonBrokerageAccounts, scope],
+  )
+
+  const allPortfolioValuesGbp = useMemo(() => {
+    const byPort = new Map<string, { valueGbp: number; costGbp: number; count: number }>()
+    for (const h of holdings) {
+      const valGbp = convertCurrency(h.shares * h.price, h.currency, 'GBP')
+      const costGbp = convertCurrency(h.shares * h.avgCost, h.currency, 'GBP')
+      const prev = byPort.get(h.portfolioId) ?? { valueGbp: 0, costGbp: 0, count: 0 }
+      prev.valueGbp += valGbp
+      prev.costGbp += costGbp
+      prev.count += 1
+      byPort.set(h.portfolioId, prev)
+    }
+    return byPort
+  }, [holdings])
 
   const syncedEquityPortfolios = useMemo<SyncedPortfolioAccount[]>(() => {
     const visiblePorts =
       scope === 'household' ? portfolios : portfolios.filter((p) => p.owner === 'me')
-    const byPort = new Map<string, { value: number; cost: number; count: number }>()
-    for (const h of holdings) {
-      const val = convertCurrency(h.shares * h.price, h.currency, currency)
-      const cost = convertCurrency(h.shares * h.avgCost, h.currency, currency)
-      const prev = byPort.get(h.portfolioId) ?? { value: 0, cost: 0, count: 0 }
-      prev.value += val
-      prev.cost += cost
-      prev.count += 1
-      byPort.set(h.portfolioId, prev)
-    }
     return visiblePorts
       .map((p): SyncedPortfolioAccount => {
-        const agg = byPort.get(p.id) ?? { value: 0, cost: 0, count: 0 }
-        const pnl = agg.value - agg.cost
-        const pnlPct = agg.cost > 0 ? (pnl / agg.cost) * 100 : 0
+        const agg = allPortfolioValuesGbp.get(p.id) ?? { valueGbp: 0, costGbp: 0, count: 0 }
+        const valCurr = convertCurrency(agg.valueGbp, 'GBP', currency)
+        const costCurr = convertCurrency(agg.costGbp, 'GBP', currency)
+        const pnl = valCurr - costCurr
+        const pnlPct = costCurr > 0 ? (pnl / costCurr) * 100 : 0
         return {
           portfolioId: p.id,
           name: p.name,
@@ -405,15 +637,16 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           owner: p.owner,
           ownerName: p.ownerName || (p.owner === 'me' ? 'You' : 'Partner'),
           holdingsCount: agg.count,
-          valueInCurrency: agg.value,
-          costInCurrency: agg.cost,
+          valueInCurrency: valCurr,
+          valueGbp: agg.valueGbp,
+          costInCurrency: costCurr,
           pnlInCurrency: pnl,
           pnlPct,
         }
       })
       .filter((p) => p.holdingsCount > 0 || p.valueInCurrency > 0)
       .sort((a, b) => b.valueInCurrency - a.valueInCurrency)
-  }, [portfolios, holdings, scope, currency])
+  }, [portfolios, allPortfolioValuesGbp, scope, currency])
 
   const equitiesTotalInCurrency = useMemo(
     () => syncedEquityPortfolios.reduce((sum, p) => sum + p.valueInCurrency, 0),
@@ -434,6 +667,54 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       netWorthInCurrency: assets - liabilities,
     }
   }, [scopedAccounts, equitiesTotalInCurrency, currency])
+
+  // Auto-resolve live balances for any Goal linked to Accounts and/or Equity Portfolios
+  const goals = useMemo<FinancialGoal[]>(() => {
+    const accMap = new Map(nonBrokerageAccounts.map((a) => [a.id, a]))
+    const portMap = new Map(portfolios.map((p) => [p.id, p]))
+    return rawGoals.map((g) => {
+      const linkedAccIds = g.linkedAccountIds ?? []
+      const linkedPortIds = g.linkedPortfolioIds ?? []
+      const sources: GoalLinkedSource[] = []
+
+      for (const accId of linkedAccIds) {
+        const acc = accMap.get(accId)
+        if (!acc) continue
+        const balGbp = convertCurrency(acc.balance, acc.currency, 'GBP')
+        sources.push({
+          id: acc.id,
+          kind: 'account',
+          name: acc.name,
+          valueGbp: acc.classification === 'liability' ? -balGbp : balGbp,
+        })
+      }
+      for (const portId of linkedPortIds) {
+        const port = portMap.get(portId)
+        if (!port) continue
+        const agg = allPortfolioValuesGbp.get(portId)
+        sources.push({
+          id: port.id,
+          kind: 'portfolio',
+          name: port.name,
+          valueGbp: agg?.valueGbp ?? 0,
+        })
+      }
+
+      const hasLinks = sources.length > 0
+      const linkedSum = sources.reduce((s, item) => s + item.valueGbp, 0)
+      const effectiveCurrentGbp = hasLinks ? Math.max(0, linkedSum) : g.currentGbp
+      const computedLabel = hasLinks
+        ? sources.map((s) => s.name).join(' + ')
+        : g.linkedLabel || 'Manual'
+
+      return {
+        ...g,
+        effectiveCurrentGbp,
+        linkedLabel: computedLabel,
+        linkedSources: sources,
+      }
+    })
+  }, [rawGoals, nonBrokerageAccounts, portfolios, allPortfolioValuesGbp])
 
   const openQuickAdd = (initialMode: 'expense' | 'transfer' | 'goal' = 'expense') => {
     setQuickAddMode(initialMode)
@@ -479,6 +760,62 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const updateExpense: ArcaContextValue['updateExpense'] = async (expenseId, patch) => {
+    const amountGbp =
+      patch.amount !== undefined ? convertCurrency(patch.amount, currency, 'GBP') : undefined
+    setExpenses((prev) =>
+      prev.map((e) =>
+        e.id === expenseId
+          ? {
+              ...e,
+              merchant: patch.merchant !== undefined ? patch.merchant.trim() : e.merchant,
+              category: patch.category !== undefined ? patch.category : e.category,
+              uncategorized:
+                patch.category !== undefined
+                  ? patch.category.toLowerCase() === 'uncategorized'
+                  : e.uncategorized,
+              amountGbp: amountGbp !== undefined ? amountGbp : e.amountGbp,
+              isJoint: patch.isJoint !== undefined ? patch.isJoint : e.isJoint,
+            }
+          : e,
+      ),
+    )
+    if (mode === 'live') {
+      await trackAction(
+        'Updating expense...',
+        async () => {
+          await apiFetch(`/api/v1/expenses/${expenseId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              ...(patch.merchant !== undefined ? { merchant: patch.merchant.trim() } : {}),
+              ...(patch.category !== undefined ? { category: patch.category } : {}),
+              ...(amountGbp !== undefined ? { amount: Number(amountGbp.toFixed(2)) } : {}),
+              ...(patch.isJoint !== undefined ? { is_joint: patch.isJoint } : {}),
+            }),
+          })
+        },
+        'Expense updated',
+      )
+    } else {
+      showToast('success', 'Expense updated')
+    }
+  }
+
+  const deleteExpense: ArcaContextValue['deleteExpense'] = async (expenseId) => {
+    setExpenses((prev) => prev.filter((e) => e.id !== expenseId))
+    if (mode === 'live') {
+      await trackAction(
+        'Deleting expense...',
+        async () => {
+          await apiFetch(`/api/v1/expenses/${expenseId}`, { method: 'DELETE' })
+        },
+        'Expense deleted',
+      )
+    } else {
+      showToast('info', 'Expense deleted')
+    }
+  }
+
   const categorizeExpense: ArcaContextValue['categorizeExpense'] = (
     expenseId,
     category,
@@ -513,15 +850,88 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const uploadExpensesCsv = async (file: File): Promise<string> => {
+  const createCategoryRule: ArcaContextValue['createCategoryRule'] = async (pattern, category) => {
+    const cleanPattern = pattern.trim()
+    const cleanCategory = category.trim()
+    if (!cleanPattern || !cleanCategory) return
+    if (mode === 'live') {
+      await trackAction(
+        'Saving regex rule...',
+        async () => {
+          const res = await apiFetch<{ id: string; recategorized?: number }>(
+            '/api/v1/category-rules',
+            {
+              method: 'POST',
+              body: JSON.stringify({ pattern: cleanPattern, category: cleanCategory }),
+            },
+          )
+          await syncFromApi()
+          const extra = res.recategorized ? ` · ${res.recategorized} auto-categorized` : ''
+          showToast('success', `Saved rule /${cleanPattern}/${extra}`)
+        },
+      )
+    } else {
+      setRules((prev) => [
+        { id: `r-${Date.now()}`, pattern: cleanPattern, category: cleanCategory, matches: 0 },
+        ...prev,
+      ])
+      showToast('success', `Saved rule /${cleanPattern}/`)
+    }
+  }
+
+  const deleteCategoryRule: ArcaContextValue['deleteCategoryRule'] = async (ruleId) => {
+    setRules((prev) => prev.filter((r) => r.id !== ruleId))
+    if (mode === 'live') {
+      await trackAction(
+        'Removing rule...',
+        async () => {
+          await apiFetch(`/api/v1/category-rules/${ruleId}`, { method: 'DELETE' })
+        },
+        'Rule removed',
+      )
+    } else {
+      showToast('info', 'Rule removed')
+    }
+  }
+
+  const saveBudget: ArcaContextValue['saveBudget'] = async (monthlyLimit, categoryLimits = {}) => {
+    const limitGbp = convertCurrency(monthlyLimit, currency, 'GBP')
+    const catGbp: Record<string, number> = {}
+    for (const [k, v] of Object.entries(categoryLimits)) {
+      if (v > 0) catGbp[k] = convertCurrency(v, currency, 'GBP')
+    }
+    setBudget({ monthlyLimitGbp: limitGbp, categoryLimitsGbp: catGbp })
+    if (mode === 'live') {
+      await trackAction(
+        'Saving monthly budget...',
+        async () => {
+          await apiFetch('/api/v1/budgets', {
+            method: 'PUT',
+            body: JSON.stringify({
+              monthly_limit: monthlyLimit,
+              currency,
+              category_limits: categoryLimits,
+            }),
+          })
+        },
+        'Budget saved',
+      )
+    } else {
+      showToast('success', 'Budget saved (demo)')
+    }
+  }
+
+  const uploadExpensesCsv = async (file: File, isJoint = false): Promise<string> => {
     if (mode === 'live') {
       return trackAction('Importing bank CSV...', async () => {
-        const res = await apiUploadCsv<{ imported: number; uncategorized: number }>(
-          '/api/v1/expenses/upload',
-          file,
-        )
+        const res = await apiUploadCsv<{
+          imported: number
+          uncategorized: number
+          skipped_duplicates?: number
+        }>(`/api/v1/expenses/upload?is_joint=${isJoint ? 'true' : 'false'}`, file)
         await syncFromApi()
-        const msg = `Imported ${res.imported} expenses (${res.uncategorized} need triage).`
+        const dupNote = res.skipped_duplicates ? `, ${res.skipped_duplicates} duplicates skipped` : ''
+        const msg = `Imported ${res.imported} expenses (${res.uncategorized} need triage${dupNote}).`
         showToast('success', msg)
         return msg
       })
@@ -534,20 +944,11 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const uploadBrokerCsv = async (portfolioId: string, file: File): Promise<string> => {
     if (mode === 'live') {
       return trackAction('Merging broker CSV...', async () => {
-        let targetId = portfolioId
-        if (targetId === 'all') {
-          if (portfolios[0]) {
-            targetId = portfolios[0].id
-          } else {
-            const created = await apiFetch<{ id: string }>('/api/v1/portfolios', {
-              method: 'POST',
-              body: JSON.stringify({ name: 'Main Portfolio', broker: 'CSV Import' }),
-            })
-            targetId = created.id
-          }
+        if (!portfolioId || portfolioId === 'all') {
+          throw new Error('Select a target portfolio before uploading a broker CSV.')
         }
         const res = await apiUploadCsv<{ imported_transactions: number; holdings_count: number }>(
-          `/api/v1/portfolios/${targetId}/import/csv`,
+          `/api/v1/portfolios/${portfolioId}/import/csv`,
           file,
         )
         await syncFromApi()
@@ -563,6 +964,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const createAccount: ArcaContextValue['createAccount'] = async (input) => {
     const tempId = `acc-${Date.now()}`
+    const nowIso = new Date().toISOString()
     const optimistic: AccountItem = {
       id: tempId,
       name: input.name.trim(),
@@ -573,7 +975,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       currency: input.currency,
       owner: 'me',
       ownerName: userName.split(/\s+/)[0] || 'You',
-      updatedLabel: 'Just now',
+      updatedAt: nowIso,
+      updatedLabel: 'Updated today',
     }
     if (mode === 'live') {
       await trackAction(
@@ -594,7 +997,6 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
             {
               ...optimistic,
               id: String(saved.id || tempId),
-              updatedLabel: 'Synced',
             },
             ...prev,
           ])
@@ -607,28 +1009,50 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const updateAccountBalance: ArcaContextValue['updateAccountBalance'] = async (
-    accountId,
-    balance,
-  ) => {
+  const updateAccount: ArcaContextValue['updateAccount'] = async (accountId, patch) => {
+    const nowIso = new Date().toISOString()
     setAccounts((prev) =>
-      prev.map((a) => (a.id === accountId ? { ...a, balance, updatedLabel: 'Just now' } : a)),
+      prev.map((a) =>
+        a.id === accountId
+          ? {
+              ...a,
+              ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+              ...(patch.institution !== undefined ? { institution: patch.institution.trim() } : {}),
+              ...(patch.balance !== undefined ? { balance: patch.balance } : {}),
+              ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
+              ...(patch.accountClass !== undefined ? { accountClass: patch.accountClass } : {}),
+              updatedAt: nowIso,
+              updatedLabel: 'Updated today',
+            }
+          : a,
+      ),
     )
     if (mode === 'live') {
       await trackAction(
-        'Updating balance...',
+        'Updating account...',
         async () => {
           await apiFetch(`/api/v1/accounts/${accountId}`, {
             method: 'PATCH',
-            body: JSON.stringify({ balance }),
+            body: JSON.stringify({
+              ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+              ...(patch.institution !== undefined ? { institution: patch.institution.trim() } : {}),
+              ...(patch.balance !== undefined ? { balance: patch.balance } : {}),
+              ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
+              ...(patch.accountClass !== undefined ? { account_class: patch.accountClass } : {}),
+            }),
           })
         },
-        'Balance updated',
+        'Account updated',
       )
     } else {
-      showToast('success', 'Balance updated')
+      showToast('success', 'Account updated')
     }
   }
+
+  const updateAccountBalance: ArcaContextValue['updateAccountBalance'] = async (
+    accountId,
+    balance,
+  ) => updateAccount(accountId, { balance })
 
   const deleteAccount: ArcaContextValue['deleteAccount'] = async (accountId) => {
     setAccounts((prev) => prev.filter((a) => a.id !== accountId))
@@ -645,24 +1069,78 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const loadAccountTransactions: ArcaContextValue['loadAccountTransactions'] = async (
+  const loadAccountTransactions: ArcaContextValue['loadAccountTransactions'] = useCallback(
+    async (accountId) => {
+      if (mode === 'live') {
+        const rows = await apiFetch<Array<Record<string, unknown>>>(
+          `/api/v1/accounts/${accountId}/transactions`,
+        )
+        return rows.map((t) => ({
+          id: String(t.id),
+          accountId: String(t.account_id || accountId),
+          date: String(t.date || ''),
+          description: String(t.description || t.category || 'Entry'),
+          category: String(t.category || 'General'),
+          amount: Number(t.amount || 0),
+          type: (t.transaction_type as AccountTransaction['type']) || 'expense',
+        }))
+      }
+      return accountTxns.filter((t) => t.accountId === accountId)
+    },
+    [mode, accountTxns],
+  )
+
+  const addAccountTransaction: ArcaContextValue['addAccountTransaction'] = async (
     accountId,
+    input,
   ) => {
+    const signed = input.type === 'income' ? Math.abs(input.amount) : -Math.abs(input.amount)
+    const today = input.date || new Date().toISOString().slice(0, 10)
+    const nowIso = new Date().toISOString()
+    setAccounts((prev) =>
+      prev.map((a) =>
+        a.id === accountId
+          ? {
+              ...a,
+              balance: Number((a.balance + signed).toFixed(2)),
+              updatedAt: nowIso,
+              updatedLabel: 'Updated today',
+            }
+          : a,
+      ),
+    )
+    setAccountTxns((prev) => [
+      {
+        id: `at-${Date.now()}`,
+        accountId,
+        date: today,
+        description: input.description.trim() || input.category,
+        category: input.category,
+        amount: signed,
+        type: input.type,
+      },
+      ...prev,
+    ])
     if (mode === 'live') {
-      const rows = await apiFetch<Array<Record<string, unknown>>>(
-        `/api/v1/accounts/${accountId}/transactions`,
+      await trackAction(
+        'Logging ledger entry...',
+        async () => {
+          await apiFetch(`/api/v1/accounts/${accountId}/transactions`, {
+            method: 'POST',
+            body: JSON.stringify({
+              amount: Math.abs(input.amount),
+              transaction_type: input.type,
+              category: input.category,
+              description: input.description.trim() || input.category,
+              date: today,
+            }),
+          })
+        },
+        'Ledger entry saved',
       )
-      return rows.map((t) => ({
-        id: String(t.id),
-        accountId: String(t.account_id || accountId),
-        date: String(t.date || ''),
-        description: String(t.description || t.category || 'Entry'),
-        category: String(t.category || 'General'),
-        amount: Number(t.amount || 0),
-        type: (t.transaction_type as AccountTransaction['type']) || 'expense',
-      }))
+    } else {
+      showToast('success', 'Ledger entry saved')
     }
-    return accountTxns.filter((t) => t.accountId === accountId)
   }
 
   const createPortfolio: ArcaContextValue['createPortfolio'] = async (input) => {
@@ -719,10 +1197,103 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const upsertHolding: ArcaContextValue['upsertHolding'] = async (portfolioId, input) => {
+    const tk = input.ticker.trim().toUpperCase()
+    const market =
+      input.market ?? (tk.endsWith('.L') ? 'UK' : tk.endsWith('.NS') ? 'IN' : 'US')
+    if (mode === 'live') {
+      await trackAction(
+        `Saving ${tk}...`,
+        async () => {
+          await apiFetch(`/api/v1/portfolios/${portfolioId}/holdings`, {
+            method: 'POST',
+            body: JSON.stringify({
+              ticker: tk,
+              name: input.name?.trim() || tk,
+              shares: input.shares,
+              avg_cost: input.avgCost,
+              currency: input.currency,
+              market,
+            }),
+          })
+          await syncFromApi()
+        },
+        `Saved ${tk} holding`,
+      )
+    } else {
+      setHoldings((prev) => {
+        const rest = prev.filter((h) => !(h.portfolioId === portfolioId && h.ticker === tk))
+        return [
+          {
+            id: `${portfolioId}_${tk}`,
+            portfolioId,
+            ticker: tk,
+            name: input.name?.trim() || tk,
+            market,
+            shares: input.shares,
+            avgCost: input.avgCost,
+            price: input.avgCost,
+            currency: input.currency,
+            dayChangePct: 0,
+            sector: 'Equity',
+          },
+          ...rest,
+        ]
+      })
+      showToast('success', `Saved ${tk} holding (demo)`)
+    }
+  }
+
+  const deleteHolding: ArcaContextValue['deleteHolding'] = async (portfolioId, ticker) => {
+    const tk = ticker.toUpperCase()
+    setHoldings((prev) => prev.filter((h) => !(h.portfolioId === portfolioId && h.ticker === tk)))
+    if (mode === 'live') {
+      await trackAction(
+        `Removing ${tk}...`,
+        async () => {
+          await apiFetch(`/api/v1/portfolios/${portfolioId}/holdings/${encodeURIComponent(tk)}`, {
+            method: 'DELETE',
+          })
+        },
+        `Removed ${tk}`,
+      )
+    } else {
+      showToast('info', `Removed ${tk}`)
+    }
+  }
+
+  const recordManualTrade: ArcaContextValue['recordManualTrade'] = async (portfolioId, input) => {
+    if (mode === 'live') {
+      await trackAction(
+        'Recording trade...',
+        async () => {
+          await apiFetch(`/api/v1/portfolios/${portfolioId}/trades`, {
+            method: 'POST',
+            body: JSON.stringify({
+              action: input.action,
+              ticker: (input.ticker || '').trim().toUpperCase(),
+              name: input.name?.trim() || '',
+              shares: input.shares ?? 0,
+              price: input.price ?? 0,
+              total: input.total ?? 0,
+              currency: input.currency,
+              executed_at: input.executedAt || new Date().toISOString().slice(0, 10),
+            }),
+          })
+          await syncFromApi()
+        },
+        `Recorded ${input.action.toUpperCase()} trade`,
+      )
+    } else {
+      showToast('success', `Recorded ${input.action.toUpperCase()} (demo)`)
+    }
+  }
+
   const createGoal: ArcaContextValue['createGoal'] = async (input) => {
     const tempId = `goal-${Date.now()}`
     const targetGbp = convertCurrency(input.targetAmount, currency, 'GBP')
     const currentGbp = convertCurrency(input.currentAmount, currency, 'GBP')
+    const monthlyGbp = convertCurrency(input.monthlyContribution ?? 0, currency, 'GBP')
     const optimistic: FinancialGoal = {
       id: tempId,
       title: input.title.trim(),
@@ -731,8 +1302,10 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       currentGbp,
       targetDate: input.targetDate,
       linkedLabel: input.linkedLabel.trim() || 'Manual',
-      isShared: true,
-      monthlyContributionGbp: 0,
+      linkedAccountIds: input.linkedAccountIds ?? [],
+      linkedPortfolioIds: input.linkedPortfolioIds ?? [],
+      isShared: input.isShared ?? true,
+      monthlyContributionGbp: monthlyGbp,
     }
     if (mode === 'live') {
       await trackAction(
@@ -748,16 +1321,98 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
               currency,
               target_date: input.targetDate,
               linked_label: input.linkedLabel.trim() || 'Manual',
-              is_shared: true,
+              linked_account_ids: input.linkedAccountIds ?? [],
+              linked_portfolio_ids: input.linkedPortfolioIds ?? [],
+              is_shared: input.isShared ?? true,
+              monthly_contribution: input.monthlyContribution ?? 0,
             }),
           })
-          setGoals((prev) => [{ ...optimistic, id: String(saved.id || tempId) }, ...prev])
+          setRawGoals((prev) => [{ ...optimistic, id: String(saved.id || tempId) }, ...prev])
         },
         `Created goal "${optimistic.title}"`,
       )
     } else {
-      setGoals((prev) => [optimistic, ...prev])
+      setRawGoals((prev) => [optimistic, ...prev])
       showToast('success', `Created goal "${optimistic.title}"`)
+    }
+  }
+
+  const updateGoal: ArcaContextValue['updateGoal'] = async (goalId, patch) => {
+    setRawGoals((prev) =>
+      prev.map((g) =>
+        g.id === goalId
+          ? {
+              ...g,
+              ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+              ...(patch.category !== undefined ? { category: patch.category } : {}),
+              ...(patch.targetAmount !== undefined
+                ? { targetGbp: convertCurrency(patch.targetAmount, currency, 'GBP') }
+                : {}),
+              ...(patch.currentAmount !== undefined
+                ? { currentGbp: convertCurrency(patch.currentAmount, currency, 'GBP') }
+                : {}),
+              ...(patch.targetDate !== undefined ? { targetDate: patch.targetDate } : {}),
+              ...(patch.linkedLabel !== undefined ? { linkedLabel: patch.linkedLabel } : {}),
+              ...(patch.linkedAccountIds !== undefined
+                ? { linkedAccountIds: patch.linkedAccountIds }
+                : {}),
+              ...(patch.linkedPortfolioIds !== undefined
+                ? { linkedPortfolioIds: patch.linkedPortfolioIds }
+                : {}),
+              ...(patch.isShared !== undefined ? { isShared: patch.isShared } : {}),
+              ...(patch.monthlyContribution !== undefined
+                ? { monthlyContributionGbp: convertCurrency(patch.monthlyContribution, currency, 'GBP') }
+                : {}),
+            }
+          : g,
+      ),
+    )
+    if (mode === 'live') {
+      await trackAction(
+        'Updating goal...',
+        async () => {
+          await apiFetch(`/api/v1/goals/${goalId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              currency,
+              ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+              ...(patch.category !== undefined ? { category: patch.category } : {}),
+              ...(patch.targetAmount !== undefined ? { target_amount: patch.targetAmount } : {}),
+              ...(patch.currentAmount !== undefined ? { current_amount: patch.currentAmount } : {}),
+              ...(patch.targetDate !== undefined ? { target_date: patch.targetDate } : {}),
+              ...(patch.linkedLabel !== undefined ? { linked_label: patch.linkedLabel } : {}),
+              ...(patch.linkedAccountIds !== undefined
+                ? { linked_account_ids: patch.linkedAccountIds }
+                : {}),
+              ...(patch.linkedPortfolioIds !== undefined
+                ? { linked_portfolio_ids: patch.linkedPortfolioIds }
+                : {}),
+              ...(patch.isShared !== undefined ? { is_shared: patch.isShared } : {}),
+              ...(patch.monthlyContribution !== undefined
+                ? { monthly_contribution: patch.monthlyContribution }
+                : {}),
+            }),
+          })
+        },
+        'Goal updated',
+      )
+    } else {
+      showToast('success', 'Goal updated')
+    }
+  }
+
+  const deleteGoal: ArcaContextValue['deleteGoal'] = async (goalId) => {
+    setRawGoals((prev) => prev.filter((g) => g.id !== goalId))
+    if (mode === 'live') {
+      await trackAction(
+        'Deleting goal...',
+        async () => {
+          await apiFetch(`/api/v1/goals/${goalId}`, { method: 'DELETE' })
+        },
+        'Goal deleted',
+      )
+    } else {
+      showToast('info', 'Goal deleted')
     }
   }
 
@@ -769,13 +1424,26 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
     const debitFrom = convertCurrency(amount, currency, fromAcc.currency)
     const creditTo = convertCurrency(amount, currency, toAcc.currency)
+    const nowIso = new Date().toISOString()
 
     setAccounts((prev) =>
       prev.map((a) => {
-        if (a.id === fromId) return { ...a, balance: Math.max(0, a.balance - debitFrom), updatedLabel: 'Just now' }
+        if (a.id === fromId) {
+          return {
+            ...a,
+            balance: Math.max(0, a.balance - debitFrom),
+            updatedAt: nowIso,
+            updatedLabel: 'Updated today',
+          }
+        }
         if (a.id === toId) {
           const delta = a.classification === 'liability' ? -creditTo : creditTo
-          return { ...a, balance: Math.max(0, a.balance + delta), updatedLabel: 'Just now' }
+          return {
+            ...a,
+            balance: Math.max(0, a.balance + delta),
+            updatedAt: nowIso,
+            updatedLabel: 'Updated today',
+          }
         }
         return a
       }),
@@ -829,7 +1497,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const addGoalContribution: ArcaContextValue['addGoalContribution'] = (goalId, amount) => {
     const amountGbp = convertCurrency(amount, currency, 'GBP')
-    setGoals((prev) =>
+    setRawGoals((prev) =>
       prev.map((g) => (g.id === goalId ? { ...g, currentGbp: g.currentGbp + amountGbp } : g)),
     )
     if (mode === 'live') {
@@ -883,6 +1551,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         'Running automation...',
         async () => {
           await apiFetch(`/api/v1/automations/${id}/run`, { method: 'POST' })
+          if (id === 'nightly_snapshot' || id === 'monthly_digest' || id === 'fx_quote_cache') {
+            await syncFromApi()
+          }
         },
         'Automation completed',
       )
@@ -907,6 +1578,26 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     return 'ARCA-DEMO'
   }
 
+  const joinHousehold = async (inviteCode: string): Promise<void> => {
+    const code = inviteCode.trim().toUpperCase()
+    if (!code) return
+    if (mode === 'live') {
+      await trackAction(
+        'Joining household...',
+        async () => {
+          await apiFetch('/api/v1/household/join', {
+            method: 'POST',
+            body: JSON.stringify({ invite_code: code }),
+          })
+          await syncFromApi()
+        },
+        'Joined linked household!',
+      )
+    } else {
+      showToast('info', 'Demo mode: sign in on AWS to join a live household.')
+    }
+  }
+
   return (
     <ArcaContext.Provider
       value={{
@@ -922,6 +1613,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         signInSuccess,
         enterDemo,
         logout,
+        refreshData,
         activeTab,
         setActiveTab,
         selectedInvestPortfolio,
@@ -936,8 +1628,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         closeQuickAdd,
         quickAddMode,
         accounts: scopedAccounts,
+        allAccounts: nonBrokerageAccounts,
         syncedEquityPortfolios,
         equitiesTotalInCurrency,
+        netWorthHistory,
+        budget,
+        latestDigest,
         accountTxns,
         expenses: scope === 'household' ? expenses : expenses.filter((e) => e.owner === 'me'),
         rules,
@@ -949,21 +1645,34 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         assetsInCurrency,
         liabilitiesInCurrency,
         addExpense,
+        updateExpense,
+        deleteExpense,
         categorizeExpense,
+        createCategoryRule,
+        deleteCategoryRule,
+        saveBudget,
         uploadExpensesCsv,
         uploadBrokerCsv,
         createAccount,
         updateAccountBalance,
+        updateAccount,
         deleteAccount,
         loadAccountTransactions,
+        addAccountTransaction,
         createPortfolio,
         deletePortfolio,
+        upsertHolding,
+        deleteHolding,
+        recordManualTrade,
         createGoal,
+        updateGoal,
+        deleteGoal,
         addTransfer,
         addGoalContribution,
         toggleAutomation,
         runAutomationNow,
         createInviteCode,
+        joinHousehold,
       }}
     >
       {children}

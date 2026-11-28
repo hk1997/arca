@@ -46,6 +46,20 @@ export function formatMoney(
   return `${sign}${CURRENCY_SYMBOL[currency]}${formatted}`
 }
 
+export function formatRelativeFreshness(
+  iso?: string,
+  fallback = 'Synced',
+): { label: string; isStale: boolean } {
+  if (!iso) return { label: fallback, isStale: false }
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return { label: fallback, isStale: false }
+  const diffDays = Math.floor((Date.now() - ts) / 86_400_000)
+  if (diffDays <= 0) return { label: 'Updated today', isStale: false }
+  if (diffDays === 1) return { label: 'Updated 1d ago', isStale: false }
+  if (diffDays > 30) return { label: `Stale · ${diffDays}d ago`, isStale: true }
+  return { label: `Updated ${diffDays}d ago`, isStale: false }
+}
+
 export interface AccountItem {
   id: string
   name: string
@@ -57,6 +71,35 @@ export interface AccountItem {
   owner: 'me' | 'partner'
   ownerName?: string
   updatedLabel: string
+  updatedAt?: string
+}
+
+export interface NetWorthPoint {
+  date: string
+  totalAssetsGbp: number
+  totalLiabilitiesGbp: number
+  netWorthGbp: number
+}
+
+export interface MonthlyBudget {
+  monthlyLimitGbp: number
+  categoryLimitsGbp: Record<string, number>
+}
+
+export interface MonthlyDigest {
+  hasDigest: boolean
+  month?: string
+  prevMonth?: string | null
+  spendGbp?: number
+  prevSpendGbp?: number
+  spendMomPct?: number | null
+  jointSpendGbp?: number
+  topCategories?: Array<{ category: string; amountGbp: number }>
+  netWorthGbp?: number
+  totalAssetsGbp?: number
+  totalLiabilitiesGbp?: number
+  goalsCount?: number
+  generatedAt?: string
 }
 
 export interface AccountTransaction {
@@ -113,14 +156,25 @@ export interface PortfolioSummary {
   dividendsYtdGbp: number
 }
 
+export interface GoalLinkedSource {
+  id: string
+  kind: 'account' | 'portfolio'
+  name: string
+  valueGbp: number
+}
+
 export interface FinancialGoal {
   id: string
   title: string
   category: string
   targetGbp: number
   currentGbp: number
+  effectiveCurrentGbp?: number
   targetDate: string
   linkedLabel: string
+  linkedAccountIds?: string[]
+  linkedPortfolioIds?: string[]
+  linkedSources?: GoalLinkedSource[]
   isShared: boolean
   monthlyContributionGbp: number
 }
@@ -293,6 +347,8 @@ export const INITIAL_GOALS: FinancialGoal[] = [
     currentGbp: 56400,
     targetDate: '2028-06-01',
     linkedLabel: 'Trading 212 ISA + HSBC Savings',
+    linkedAccountIds: ['acc-2'],
+    linkedPortfolioIds: ['port-t212'],
     isShared: true,
     monthlyContributionGbp: 1600,
   },
@@ -304,6 +360,8 @@ export const INITIAL_GOALS: FinancialGoal[] = [
     currentGbp: 18500,
     targetDate: '2027-02-01',
     linkedLabel: 'HSBC Savings',
+    linkedAccountIds: ['acc-2'],
+    linkedPortfolioIds: [],
     isShared: true,
     monthlyContributionGbp: 500,
   },
@@ -314,7 +372,9 @@ export const INITIAL_GOALS: FinancialGoal[] = [
     targetGbp: 6500,
     currentGbp: 3900,
     targetDate: '2027-10-01',
-    linkedLabel: 'Monzo Joint',
+    linkedLabel: 'Manual',
+    linkedAccountIds: [],
+    linkedPortfolioIds: [],
     isShared: true,
     monthlyContributionGbp: 300,
   },

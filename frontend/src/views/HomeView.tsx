@@ -1,13 +1,31 @@
-import { useState } from 'react'
-import { ArrowUpRight, Bot, CheckCircle2, ChevronRight, PauseCircle, Sparkles } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  Bot,
+  Camera,
+  CheckCircle2,
+  ChevronRight,
+  Link2,
+  PauseCircle,
+  Sparkles,
+} from 'lucide-react'
 import { SparklineChart } from '../components/SparklineChart'
 import { NET_WORTH_SERIES, convertCurrency, formatMoney } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
 type RangeKey = keyof typeof NET_WORTH_SERIES
 
+const RANGE_DAYS: Record<RangeKey, number> = {
+  '1M': 31,
+  '3M': 92,
+  '1Y': 366,
+  ALL: 99999,
+}
+
 export function HomeView() {
   const {
+    mode,
     currency,
     scope,
     accounts,
@@ -15,26 +33,76 @@ export function HomeView() {
     netWorthInCurrency,
     assetsInCurrency,
     liabilitiesInCurrency,
+    netWorthHistory,
     expenses,
     goals,
     automations,
     setActiveTab,
+    runAutomationNow,
   } = useArca()
 
   const cashTotal = accounts
     .filter((a) => a.classification === 'asset' && a.accountClass === 'cash')
     .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
+  const propertyTotal = accounts
+    .filter((a) => a.classification === 'asset' && a.accountClass === 'property')
+    .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
+  const pensionTotal = accounts
+    .filter((a) => a.classification === 'asset' && a.accountClass === 'pension')
+    .reduce((sum, a) => sum + convertCurrency(a.balance, a.currency, currency), 0)
   const otherAssetsTotal = Math.max(0, assetsInCurrency - equitiesTotalInCurrency - cashTotal)
+  const thirdTileLabel =
+    propertyTotal > 0 && pensionTotal > 0
+      ? 'Property & Pension'
+      : pensionTotal > 0 && propertyTotal === 0
+        ? 'Pension'
+        : propertyTotal > 0
+          ? 'Property'
+          : 'Other Assets'
 
   const [range, setRange] = useState<RangeKey>('3M')
-  const series = NET_WORTH_SERIES[range]
-  const scaleFactor = scope === 'household' ? 1 : 0.82
-  const convertedSeries = series.valuesGbp.map((v) =>
-    convertCurrency(v * scaleFactor, 'GBP', currency),
-  )
 
-  const delta = convertedSeries[convertedSeries.length - 1] - convertedSeries[0]
-  const deltaPct = convertedSeries[0] > 0 ? (delta / convertedSeries[0]) * 100 : 0
+  const chartData = useMemo(() => {
+    if (mode !== 'live') {
+      const series = NET_WORTH_SERIES[range]
+      const scaleFactor = scope === 'household' ? 1 : 0.82
+      const values = series.valuesGbp.map((v) => convertCurrency(v * scaleFactor, 'GBP', currency))
+      return { labels: series.labels, values, hasTrend: values.length >= 2 }
+    }
+
+    const cutoffMs = Date.now() - RANGE_DAYS[range] * 86_400_000
+    const filtered = netWorthHistory.filter((pt) => {
+      if (range === 'ALL') return true
+      const ts = Date.parse(pt.date)
+      return !Number.isFinite(ts) || ts >= cutoffMs
+    })
+    const points = filtered.length >= 2 ? filtered : netWorthHistory
+    if (points.length < 2) {
+      return { labels: [], values: [], hasTrend: false }
+    }
+    const lastHhGbp = points[points.length - 1]?.netWorthGbp || 0
+    const currentGbp = convertCurrency(netWorthInCurrency, currency, 'GBP')
+    const soloScale =
+      scope === 'solo' && lastHhGbp > 0 ? currentGbp / lastHhGbp : 1
+    const labels = points.map((p) => {
+      const d = new Date(p.date)
+      return Number.isFinite(d.getTime())
+        ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+        : p.date
+    })
+    const values = points.map((p, idx) =>
+      idx === points.length - 1
+        ? netWorthInCurrency
+        : convertCurrency(p.netWorthGbp * soloScale, 'GBP', currency),
+    )
+    return { labels, values, hasTrend: true }
+  }, [mode, range, scope, currency, netWorthHistory, netWorthInCurrency])
+
+  const delta = chartData.hasTrend
+    ? chartData.values[chartData.values.length - 1] - chartData.values[0]
+    : 0
+  const deltaPct =
+    chartData.hasTrend && chartData.values[0] > 0 ? (delta / chartData.values[0]) * 100 : 0
 
   const latestMonth =
     [...new Set(expenses.map((e) => e.month).filter(Boolean))].sort().at(-1) ??
@@ -59,10 +127,12 @@ export function HomeView() {
   const jointPct = totalSpend > 0 ? Math.round((jointSpend / totalSpend) * 100) : 0
   const uncategorizedCount = expenses.filter((e) => e.uncategorized).length
   const topGoal = goals[0] ?? null
+  const topGoalCurrentGbp = topGoal ? (topGoal.effectiveCurrentGbp ?? topGoal.currentGbp) : 0
   const topGoalPct =
     topGoal && topGoal.targetGbp > 0
-      ? Math.min(100, Math.round((topGoal.currentGbp / topGoal.targetGbp) * 100))
+      ? Math.min(100, Math.round((topGoalCurrentGbp / topGoal.targetGbp) * 100))
       : 0
+  const topGoalIsLinked = Boolean(topGoal?.linkedSources && topGoal.linkedSources.length > 0)
 
   return (
     <div className="space-y-5">
@@ -76,37 +146,74 @@ export function HomeView() {
             <h1 className="mt-1 text-3xl font-semibold tracking-tight tabular-nums sm:text-4xl">
               {formatMoney(netWorthInCurrency, currency)}
             </h1>
-            <p className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-[#22c58b] tabular-nums">
-              <ArrowUpRight className="h-3.5 w-3.5" />
-              {formatMoney(delta, currency, { signed: true })} (+{deltaPct.toFixed(1)}%) · {range}
-            </p>
-          </div>
-
-          <div className="flex gap-1 rounded-lg bg-[#090b0e] p-1">
-            {(['1M', '3M', '1Y', 'ALL'] as RangeKey[]).map((key) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setRange(key)}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                  range === key
-                    ? 'bg-[#171d26] text-[#f3f5f7]'
-                    : 'text-[#687588] hover:text-[#98a4b5]'
+            {chartData.hasTrend ? (
+              <p
+                className={`mt-1.5 inline-flex items-center gap-1 text-xs font-medium tabular-nums ${
+                  delta >= 0 ? 'text-[#22c58b]' : 'text-[#f06464]'
                 }`}
               >
-                {key}
-              </button>
-            ))}
+                {delta >= 0 ? (
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                ) : (
+                  <ArrowDownRight className="h-3.5 w-3.5" />
+                )}
+                {formatMoney(delta, currency, { signed: true })} ({deltaPct >= 0 ? '+' : ''}
+                {deltaPct.toFixed(1)}%) · {range}
+              </p>
+            ) : (
+              <p className="mt-1.5 text-xs text-[#687588]">
+                Live valuation · Nightly snapshots building trend history
+              </p>
+            )}
           </div>
+
+          {chartData.hasTrend && (
+            <div className="flex gap-1 rounded-lg bg-[#090b0e] p-1">
+              {(['1M', '3M', '1Y', 'ALL'] as RangeKey[]).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setRange(key)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    range === key
+                      ? 'bg-[#171d26] text-[#f3f5f7]'
+                      : 'text-[#687588] hover:text-[#98a4b5]'
+                  }`}
+                >
+                  {key}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="mt-4">
-          <SparklineChart
-            labels={series.labels}
-            series={[{ label: 'Net Worth', values: convertedSeries, color: '#22c58b', fill: true }]}
-            formatY={(v) => formatMoney(v, currency, { compact: true })}
-            ariaLabel={`Net worth trend over ${range}`}
-          />
+          {chartData.hasTrend ? (
+            <SparklineChart
+              labels={chartData.labels}
+              series={[
+                { label: 'Net Worth', values: chartData.values, color: '#22c58b', fill: true },
+              ]}
+              formatY={(v) => formatMoney(v, currency, { compact: true })}
+              ariaLabel={`Net worth trend over ${range}`}
+            />
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-[#273140] bg-[#090b0e] px-3.5 py-3 text-xs text-[#98a4b5]">
+              <span>
+                {netWorthHistory.length === 1
+                  ? `1 snapshot captured (${netWorthHistory[0].date}). Trend chart unlocks after the next nightly capture.`
+                  : 'No historical snapshots saved yet — EventBridge captures automatically at 23:59 UTC.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => runAutomationNow('nightly_snapshot')}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1 text-[11px] font-medium text-[#22c58b] hover:border-[#22c58b]/40"
+              >
+                <Camera className="h-3 w-3" />
+                Capture Now
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="mt-4 grid grid-cols-3 gap-2.5 border-t border-[#1f2733] pt-3.5 text-xs">
@@ -143,7 +250,7 @@ export function HomeView() {
           >
             <span className="flex items-center gap-1 text-[11px] text-[#687588]">
               <span className="h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-              Property
+              <span className="truncate">{thirdTileLabel}</span>
             </span>
             <p className="mt-0.5 text-sm font-semibold tabular-nums text-[#f3f5f7]">
               {formatMoney(otherAssetsTotal, currency, { compact: true })}
@@ -153,10 +260,16 @@ export function HomeView() {
 
         <div className="mt-3 flex items-center justify-between text-xs text-[#687588] tabular-nums">
           <span>
-            Assets <strong className="text-[#f3f5f7]">{formatMoney(assetsInCurrency, currency, { compact: true })}</strong>
+            Assets{' '}
+            <strong className="text-[#f3f5f7]">
+              {formatMoney(assetsInCurrency, currency, { compact: true })}
+            </strong>
           </span>
           <span>
-            Liabilities <strong className="text-[#f06464]">{formatMoney(liabilitiesInCurrency, currency, { compact: true })}</strong>
+            Liabilities{' '}
+            <strong className="text-[#f06464]">
+              {formatMoney(liabilitiesInCurrency, currency, { compact: true })}
+            </strong>
           </span>
         </div>
       </section>
@@ -207,12 +320,22 @@ export function HomeView() {
         </section>
 
         <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">{topGoal ? topGoal.title : 'Financial Goals'}</h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="truncate text-sm font-semibold">
+                {topGoal ? topGoal.title : 'Financial Goals'}
+              </h2>
+              {topGoalIsLinked && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#38bdf8]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#38bdf8]">
+                  <Link2 className="h-2.5 w-2.5" />
+                  Live
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setActiveTab('hub')}
-              className="text-xs font-medium text-[#22c58b] hover:underline"
+              className="shrink-0 text-xs font-medium text-[#22c58b] hover:underline"
             >
               {topGoal ? 'All Goals' : 'Set a Goal'}
             </button>
@@ -221,7 +344,7 @@ export function HomeView() {
             <>
               <div className="mt-2 flex items-baseline justify-between">
                 <p className="text-2xl font-semibold tabular-nums">
-                  {formatMoney(convertCurrency(topGoal.currentGbp, 'GBP', currency), currency)}
+                  {formatMoney(convertCurrency(topGoalCurrentGbp, 'GBP', currency), currency)}
                 </p>
                 <span className="text-xs text-[#98a4b5] tabular-nums">
                   of {formatMoney(convertCurrency(topGoal.targetGbp, 'GBP', currency), currency)}
@@ -233,13 +356,14 @@ export function HomeView() {
                   style={{ width: `${topGoalPct}%` }}
                 />
               </div>
-              <p className="mt-2 text-xs text-[#98a4b5]">
-                {topGoalPct}% funded · Linked to {topGoal.linkedLabel}
+              <p className="mt-2 truncate text-xs text-[#98a4b5]">
+                {topGoalPct}% funded · {topGoal.linkedLabel}
               </p>
             </>
           ) : (
             <p className="mt-3 text-xs text-[#687588]">
-              No goals created yet. Open the Hub tab to set your first savings target.
+              No goals created yet. Open the Hub tab to set a target and link accounts or
+              portfolios.
             </p>
           )}
         </section>
@@ -263,7 +387,10 @@ export function HomeView() {
 
         <ul className="mt-3 divide-y divide-[#1f2733]">
           {automations.slice(0, 3).map((job) => (
-            <li key={job.id} className="flex items-center justify-between py-2.5 first:pt-0 last:pb-0">
+            <li
+              key={job.id}
+              className="flex items-center justify-between py-2.5 first:pt-0 last:pb-0"
+            >
               <div>
                 <p className="text-sm font-medium text-[#f3f5f7]">{job.name}</p>
                 <p className="text-xs text-[#687588]">

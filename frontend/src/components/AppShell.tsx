@@ -10,6 +10,7 @@ import {
   LogOut,
   Plus,
   ReceiptText,
+  RefreshCw,
   TrendingUp,
   User,
   Users,
@@ -46,6 +47,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     toast,
     dismissToast,
     logout,
+    refreshData,
     activeTab,
     setActiveTab,
     currency,
@@ -183,6 +185,17 @@ export function AppShell({ children }: { children: ReactNode }) {
                   <span>Solo</span>
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => void refreshData()}
+                disabled={isBusy}
+                aria-label="Refresh live data"
+                title="Refresh live quotes & FX"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-[#1f2733] bg-[#11151b] text-[#98a4b5] transition hover:border-[#2d3848] hover:text-[#f3f5f7] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin text-[#22c58b]' : ''}`} />
+              </button>
 
               <button
                 type="button"
