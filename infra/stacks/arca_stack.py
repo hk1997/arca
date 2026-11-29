@@ -116,6 +116,12 @@ class ArcaStack(Stack):
             "APP_ENV": stage,
             "TABLE_NAME": table.table_name,
         }
+        api_env = {
+            **shared_env,
+            "COGNITO_USER_POOL_ID": user_pool.user_pool_id,
+            "COGNITO_CLIENT_ID": user_pool_client.user_pool_client_id,
+            "PUBLIC_BASE_URL": f"https://{domain_name}" if domain_name else "",
+        }
 
         api_fn = _lambda.Function(
             self,
@@ -127,7 +133,7 @@ class ArcaStack(Stack):
             code=_lambda.Code.from_asset(str(code_path)),
             memory_size=512,
             timeout=Duration.seconds(30),
-            environment=shared_env,
+            environment=api_env,
         )
         table.grant_read_write_data(api_fn)
 
@@ -195,6 +201,42 @@ class ArcaStack(Stack):
             integration=api_integration,
         )
 
+        # Remote Streamable HTTP MCP + OAuth 2.1 Discovery/DCR/Auth routes (Gemini/Claude/ChatGPT)
+        http_api.add_routes(
+            path="/.well-known/{proxy+}",
+            methods=[apigwv2.HttpMethod.GET, apigwv2.HttpMethod.OPTIONS],
+            integration=api_integration,
+        )
+        http_api.add_routes(
+            path="/oauth/{proxy+}",
+            methods=[
+                apigwv2.HttpMethod.GET,
+                apigwv2.HttpMethod.POST,
+                apigwv2.HttpMethod.OPTIONS,
+            ],
+            integration=api_integration,
+        )
+        http_api.add_routes(
+            path="/mcp",
+            methods=[
+                apigwv2.HttpMethod.GET,
+                apigwv2.HttpMethod.POST,
+                apigwv2.HttpMethod.DELETE,
+                apigwv2.HttpMethod.OPTIONS,
+            ],
+            integration=api_integration,
+        )
+        http_api.add_routes(
+            path="/mcp/{proxy+}",
+            methods=[
+                apigwv2.HttpMethod.GET,
+                apigwv2.HttpMethod.POST,
+                apigwv2.HttpMethod.DELETE,
+                apigwv2.HttpMethod.OPTIONS,
+            ],
+            integration=api_integration,
+        )
+
         # ── 5. S3 Frontend Bucket + CloudFront (Single HTTPS Origin) ───────────
         frontend_bucket = s3.Bucket(
             self,
@@ -215,6 +257,17 @@ class ArcaStack(Stack):
                 self, "ArcaCustomCert", certificate_arn
             )
 
+        api_origin = origins.HttpOrigin(api_domain)
+
+        def _api_behavior() -> cloudfront.BehaviorOptions:
+            return cloudfront.BehaviorOptions(
+                origin=api_origin,
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
+                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+            )
+
         distribution = cloudfront.Distribution(
             self,
             "ArcaDistribution",
@@ -226,13 +279,11 @@ class ArcaStack(Stack):
                 cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
             ),
             additional_behaviors={
-                "/api/*": cloudfront.BehaviorOptions(
-                    origin=origins.HttpOrigin(api_domain),
-                    viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                    allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
-                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
-                    origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-                )
+                "/api/*": _api_behavior(),
+                "/.well-known/*": _api_behavior(),
+                "/oauth/*": _api_behavior(),
+                "/mcp": _api_behavior(),
+                "/mcp/*": _api_behavior(),
             },
             error_responses=[
                 cloudfront.ErrorResponse(

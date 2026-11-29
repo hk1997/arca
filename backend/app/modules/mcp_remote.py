@@ -1,0 +1,788 @@
+"""Remote Streamable HTTP MCP Server mounted at `/mcp` on the Arca FastAPI Lambda.
+
+Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
+with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
+all 15 remote Arca tools execute directly in-process against DynamoDB.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+
+from app.db import get_item
+from app.deps import AuthContext, _ensure_user_and_household, hash_api_key
+from app.models import (
+    AccountUpdate,
+    CategoryRuleCreate,
+    ExpenseCreate,
+    ManualTradeCreate,
+    TransferCreate,
+)
+from app.modules import auth, expenses, goals, portfolio, wealth
+from app.modules.oauth import (
+    DEFAULT_SCOPES,
+    MCP_CORS_HEADERS,
+    public_base_url,
+    verify_oauth_access_token,
+)
+
+router = APIRouter(tags=["mcp"])
+
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+
+SERVER_INSTRUCTIONS = (
+    "Arca is the user's household personal finance & wealth OS (UK/India/US multi-currency: "
+    "GBP, USD, INR). Use these tools to inspect live net worth, cash/property/physical gold "
+    "accounts, stock portfolios (Trading 212, Schwab, Morgan Stanley), quant analytics "
+    "(TWR, XIRR, PME vs S&P/NASDAQ/FTSE), UK Tax Year ISA/CGT allowances, monthly expenses, "
+    "and financial goals — or to log expenses, transfers, trades, and balance updates."
+)
+
+
+def _www_authenticate_header(request: Request) -> str:
+    base = public_base_url(request)
+    return (
+        f'Bearer realm="arca-mcp", '
+        f'resource_metadata="{base}/.well-known/oauth-protected-resource", '
+        f'scope="{DEFAULT_SCOPES}"'
+    )
+
+
+def _unauthorized_response(request: Request) -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        content={
+            "error": "unauthorized",
+            "error_description": "OAuth 2.1 Bearer token or Arca API Key required.",
+        },
+        headers={
+            **MCP_CORS_HEADERS,
+            "WWW-Authenticate": _www_authenticate_header(request),
+        },
+    )
+
+
+def _authenticate_mcp(request: Request) -> AuthContext | None:
+    expected_resource = f"{public_base_url(request)}/mcp"
+
+    # 1. Check Authorization: Bearer <oauth_token or arca_api_key>
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok.startswith("arca_at_"):
+            return verify_oauth_access_token(tok, expected_resource)
+        if tok.startswith("arca_"):
+            key_item = get_item(f"APIKEY#{hash_api_key(tok)}", "META")
+            if key_item and not key_item.get("revoked"):
+                return _ensure_user_and_household(
+                    str(key_item["user_id"]),
+                    str(key_item.get("email", "api-key@arca.app")),
+                )
+
+    # 2. Check X-API-Key header (for direct CLI / Antigravity / curl usage)
+    x_key = (request.headers.get("x-api-key") or "").strip()
+    if x_key.startswith("arca_"):
+        key_item = get_item(f"APIKEY#{hash_api_key(x_key)}", "META")
+        if key_item and not key_item.get("revoked"):
+            return _ensure_user_and_household(
+                str(key_item["user_id"]),
+                str(key_item.get("email", "api-key@arca.app")),
+            )
+
+    return None
+
+
+# ── Tool Registry (15 Remote Arca Tools) ─────────────────────────────────────
+
+
+def _ro_annotations() -> dict[str, bool]:
+    return {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+
+
+def _write_annotations(idempotent: bool = False) -> dict[str, bool]:
+    return {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": idempotent,
+        "openWorldHint": False,
+    }
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "get_net_worth",
+        "description": (
+            "Get live household or personal net worth, assets, liabilities, equities, cash, "
+            "physical gold, property, pension, and live FX rates."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "list_accounts",
+        "description": (
+            "List all cash, savings, property, pension, physical gold/silver, and liability "
+            "accounts with live balances."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "update_account_balance",
+        "description": (
+            "Update the balance of a cash/property/liability account, or weight_grams of a "
+            "physical gold/silver account."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string", "description": "Account ID from list_accounts"},
+                "balance": {"type": "number", "description": "New account balance"},
+                "weight_grams": {
+                    "type": "number",
+                    "description": "New weight in grams for physical gold/silver accounts",
+                },
+            },
+            "required": ["account_id"],
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "get_account_ledger",
+        "description": (
+            "Fetch recent ledger transactions (transfers, interest, deposits) and totals for a "
+            "specific account."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string", "description": "Account ID from list_accounts"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+            },
+            "required": ["account_id"],
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "log_transfer",
+        "description": (
+            "Transfer money between two accounts (automatically handles cross-currency conversion)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_account_id": {"type": "string"},
+                "to_account_id": {"type": "string"},
+                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "note": {"type": "string", "default": ""},
+            },
+            "required": ["from_account_id", "to_account_id", "amount"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "get_commodity_prices",
+        "description": (
+            "Get live per-gram spot prices for Physical Gold (24K, 22K, 18K) and Silver in "
+            "GBP, USD, and INR."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "list_expenses",
+        "description": (
+            "List expenses (optionally filtered by YYYY-MM month and category) with category "
+            "breakdown and joint totals."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "month": {"type": "string", "description": "Optional YYYY-MM filter"},
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+                "category": {"type": "string", "description": "Optional category filter"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "add_expense",
+        "description": "Log a new household or personal expense into Arca.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "merchant": {"type": "string"},
+                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "category": {"type": "string", "default": "Outing"},
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "is_joint": {"type": "boolean", "default": True},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+            },
+            "required": ["merchant", "amount"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "create_category_rule",
+        "description": (
+            "Create a regex auto-categorization rule (also retro-applies to uncategorized "
+            "expenses)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "category": {"type": "string"},
+            },
+            "required": ["pattern", "category"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "get_portfolios",
+        "description": (
+            "Get all equity portfolios and live-quoted holdings with unrealized P&L and weights."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "get_portfolio_analytics",
+        "description": (
+            "Get institutional quant analytics: TWR vs S&P/NASDAQ/FTSE, XIRR, PME, "
+            "Sharpe/Sortino, realized P&L, and UK Tax summary."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "portfolio_id": {"type": "string", "default": "all"},
+                "horizon": {"type": "string", "enum": ["all", "1y"], "default": "all"},
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "get_uk_tax_summary",
+        "description": (
+            "Get current UK Tax Year (6 Apr - 5 Apr) ISA £20k allowance and Taxable CGT £3k "
+            "summary."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "list_trades",
+        "description": (
+            "Fetch paginated BUY, SELL, DEPOSIT, and DIVIDEND trade history across portfolios."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "portfolio_id": {"type": "string", "default": "all"},
+                "action": {
+                    "type": "string",
+                    "enum": ["all", "buy", "sell", "deposit", "dividend"],
+                    "default": "all",
+                },
+                "search": {"type": "string", "default": ""},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "record_trade",
+        "description": (
+            "Record a manual BUY, SELL, DEPOSIT, WITHDRAW, or DIVIDEND in a portfolio "
+            "(updates holdings & realized P&L)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "portfolio_id": {"type": "string"},
+                "action": {
+                    "type": "string",
+                    "enum": ["buy", "sell", "deposit", "withdraw", "dividend"],
+                },
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "USD"},
+                "ticker": {"type": "string", "default": ""},
+                "shares": {"type": "number", "default": 0.0},
+                "price": {"type": "number", "default": 0.0},
+                "total": {"type": "number", "default": 0.0},
+                "executed_at": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+            },
+            "required": ["portfolio_id", "action"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "list_goals",
+        "description": (
+            "List all household financial goals including live-linked accounts and portfolios."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": _ro_annotations(),
+    },
+]
+
+
+def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
+    if name == "get_net_worth":
+        scope = str(args.get("scope") or "household")
+        currency = str(args.get("currency") or "GBP")
+        boot = auth.get_bootstrap(ctx=ctx)
+        fx = boot.get("fx", {}).get("rates", {"GBP": 1.0, "USD": 1.27, "INR": 107.4})
+        rate = float(fx.get(currency, 1.0))
+        me = boot.get("me", {})
+        my_id = str(me.get("user_id", ""))
+
+        def conv(val: float, from_curr: str) -> float:
+            fr = float(fx.get(from_curr, 1.0)) or 1.0
+            return (val / fr) * rate
+
+        accounts = boot.get("accounts", [])
+        if scope == "solo":
+            accounts = [a for a in accounts if str(a.get("owner_id", "")) == my_id]
+        portfolios = boot.get("unified", {}).get("portfolios", [])
+        if scope == "solo":
+            portfolios = [p for p in portfolios if str(p.get("owner_id", "")) == my_id]
+        visible_pids = {str(p.get("id")) for p in portfolios}
+        holdings = [
+            h
+            for h in boot.get("unified", {}).get("holdings", [])
+            if str(h.get("portfolio_id")) in visible_pids
+        ]
+        equities = sum(conv(float(h.get("value", 0.0)), "GBP") for h in holdings)
+
+        buckets: dict[str, float] = {
+            "equities": equities,
+            "cash": 0.0,
+            "property": 0.0,
+            "gold": 0.0,
+            "pension": 0.0,
+        }
+        liabilities = 0.0
+        for a in accounts:
+            if a.get("account_class") == "brokerage":
+                continue
+            v = conv(float(a.get("balance", 0.0)), str(a.get("currency", "GBP")))
+            if a.get("classification") == "liability":
+                liabilities += v
+            else:
+                cls = str(a.get("account_class", "cash"))
+                buckets[cls if cls in buckets else "cash"] += v
+
+        assets = sum(buckets.values())
+        return {
+            "user": me.get("name"),
+            "scope": scope,
+            "currency": currency,
+            "net_worth": round(assets - liabilities, 2),
+            "total_assets": round(assets, 2),
+            "total_liabilities": round(liabilities, 2),
+            "breakdown": {k: round(v, 2) for k, v in buckets.items()},
+            "fx_from_gbp": fx,
+            "gold_24k_per_gram": boot.get("commodity_prices", {}).get("gold_24k"),
+            "gold_22k_per_gram": boot.get("commodity_prices", {}).get("gold_22k"),
+        }
+
+    if name == "list_accounts":
+        rows = wealth.list_accounts(scope=str(args.get("scope") or "household"), ctx=ctx)
+        return [
+            {
+                "id": a.get("id"),
+                "name": a.get("name"),
+                "institution": a.get("institution"),
+                "classification": a.get("classification"),
+                "account_class": a.get("account_class"),
+                "balance": a.get("balance"),
+                "currency": a.get("currency"),
+                "commodity_type": a.get("commodity_type"),
+                "weight_grams": a.get("weight_grams"),
+                "updated_at": a.get("updated_at"),
+            }
+            for a in rows
+            if a.get("account_class") != "brokerage"
+        ]
+
+    if name == "update_account_balance":
+        account_id = str(args["account_id"])
+        payload_data: dict[str, Any] = {}
+        if args.get("balance") is not None:
+            payload_data["balance"] = float(args["balance"])
+        if args.get("weight_grams") is not None:
+            payload_data["weight_grams"] = float(args["weight_grams"])
+        if not payload_data:
+            raise ValueError("Provide either balance or weight_grams")
+        return wealth.update_account(
+            account_id=account_id,
+            payload=AccountUpdate(**payload_data),
+            ctx=ctx,
+        )
+
+    if name == "get_account_ledger":
+        account_id = str(args["account_id"])
+        limit = max(1, min(int(args.get("limit") or 30), 100))
+        rows = wealth.list_account_transactions(account_id=account_id, ctx=ctx)
+        total_in = round(
+            sum(float(t.get("amount", 0.0)) for t in rows if float(t.get("amount", 0.0)) > 0), 2
+        )
+        total_out = round(
+            sum(abs(float(t.get("amount", 0.0))) for t in rows if float(t.get("amount", 0.0)) < 0),
+            2,
+        )
+        interest = round(
+            sum(
+                float(t.get("amount", 0.0))
+                for t in rows
+                if str(t.get("category", "")).lower() == "interest"
+            ),
+            2,
+        )
+        return {
+            "account_id": account_id,
+            "total_entries": len(rows),
+            "total_in": total_in,
+            "total_out": total_out,
+            "interest_earned": interest,
+            "recent": rows[:limit],
+        }
+
+    if name == "log_transfer":
+        return wealth.transfer_between_accounts(
+            payload=TransferCreate(
+                from_account_id=str(args["from_account_id"]),
+                to_account_id=str(args["to_account_id"]),
+                amount=float(args["amount"]),
+                currency=str(args.get("currency") or "GBP"),  # type: ignore[arg-type]
+                note=str(args.get("note") or ""),
+            ),
+            ctx=ctx,
+        )
+
+    if name == "get_commodity_prices":
+        return wealth.commodity_prices()
+
+    if name == "list_expenses":
+        month = args.get("month")
+        scope = str(args.get("scope") or "household")
+        category = args.get("category")
+        limit = max(1, min(int(args.get("limit") or 50), 100))
+        rows = expenses.list_expenses(
+            month=str(month) if month else None,
+            scope=scope,
+            ctx=ctx,
+        )
+        if category:
+            rows = [r for r in rows if str(r.get("category", "")).lower() == str(category).lower()]
+        by_cat: dict[str, float] = {}
+        total_gbp = 0.0
+        joint_gbp = 0.0
+        for r in rows:
+            amt = float(r.get("amount_gbp", r.get("amount", 0.0)))
+            total_gbp += amt
+            if r.get("is_joint"):
+                joint_gbp += amt
+            c = str(r.get("category", "Uncategorized"))
+            by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+        return {
+            "count": len(rows),
+            "total_gbp": round(total_gbp, 2),
+            "joint_gbp": round(joint_gbp, 2),
+            "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
+            "items": rows[:limit],
+        }
+
+    if name == "add_expense":
+        exp_kwargs: dict[str, Any] = {
+            "merchant": str(args["merchant"]),
+            "amount": float(args["amount"]),
+            "category": str(args.get("category") or "Outing"),
+            "currency": str(args.get("currency") or "GBP"),
+            "is_joint": bool(args.get("is_joint", True)),
+        }
+        if args.get("date"):
+            exp_kwargs["date"] = str(args["date"])
+        return expenses.create_expense(payload=ExpenseCreate(**exp_kwargs), ctx=ctx)
+
+    if name == "create_category_rule":
+        return expenses.create_category_rule(
+            payload=CategoryRuleCreate(
+                pattern=str(args["pattern"]),
+                category=str(args["category"]),
+            ),
+            ctx=ctx,
+        )
+
+    if name == "get_portfolios":
+        return portfolio.unified_portfolio(
+            currency=str(args.get("currency") or "GBP"),
+            scope=str(args.get("scope") or "household"),
+            ctx=ctx,
+        )
+
+    if name == "get_portfolio_analytics":
+        data = portfolio.unified_portfolio_analytics(
+            portfolio_id=str(args.get("portfolio_id") or "all"),
+            currency=str(args.get("currency") or "GBP"),
+            scope=str(args.get("scope") or "household"),
+            horizon=str(args.get("horizon") or "all"),
+            ctx=ctx,
+        )
+        # Keep response compact for LLM context windows
+        data = dict(data)
+        data.pop("series", None)
+        if isinstance(data.get("realized"), dict):
+            realized = dict(data["realized"])
+            realized["recent_sells"] = list(realized.get("recent_sells", []))[:20]
+            data["realized"] = realized
+        return data
+
+    if name == "get_uk_tax_summary":
+        return portfolio.uk_tax_summary(
+            currency=str(args.get("currency") or "GBP"),
+            scope=str(args.get("scope") or "household"),
+            ctx=ctx,
+        )
+
+    if name == "list_trades":
+        return portfolio.unified_portfolio_trades(
+            portfolio_id=str(args.get("portfolio_id") or "all"),
+            currency=str(args.get("currency") or "GBP"),
+            scope=str(args.get("scope") or "household"),
+            action=str(args.get("action") or "all"),
+            search=str(args.get("search") or ""),
+            page=max(1, int(args.get("page") or 1)),
+            page_size=max(1, min(int(args.get("page_size") or 25), 100)),
+            ctx=ctx,
+        )
+
+    if name == "record_trade":
+        trade_kwargs: dict[str, Any] = {
+            "action": str(args["action"]),
+            "currency": str(args.get("currency") or "USD"),
+            "ticker": str(args.get("ticker") or ""),
+            "shares": float(args.get("shares") or 0.0),
+            "price": float(args.get("price") or 0.0),
+            "total": float(args.get("total") or 0.0),
+        }
+        if args.get("executed_at"):
+            trade_kwargs["executed_at"] = str(args["executed_at"])
+        return portfolio.record_manual_trade(
+            portfolio_id=str(args["portfolio_id"]),
+            payload=ManualTradeCreate(**trade_kwargs),
+            ctx=ctx,
+        )
+
+    if name == "list_goals":
+        return goals.list_goals(ctx=ctx)
+
+    raise KeyError(f"Unknown tool: {name}")
+
+
+# ── JSON-RPC 2.0 Streamable HTTP Handler ─────────────────────────────────────
+
+
+def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _handle_jsonrpc_message(
+    msg: dict[str, Any], ctx: AuthContext
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
+        return _jsonrpc_error(None, -32600, "Invalid JSON-RPC 2.0 request"), None
+
+    method = str(msg["method"])
+    has_id = "id" in msg and msg["id"] is not None
+    req_id = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    # Notifications have no id and expect no JSON-RPC reply
+    if method.startswith("notifications/") or not has_id:
+        return None, None
+
+    if method == "initialize":
+        client_ver = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+        negotiated = (
+            client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        )
+        session_id = f"arca_sess_{secrets.token_hex(12)}"
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "arca", "version": "1.0.0"},
+                    "instructions": SERVER_INSTRUCTIONS,
+                },
+            },
+            session_id,
+        )
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}, None
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}}, None
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        tool_args = params.get("arguments")
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        try:
+            result = _execute_tool(tool_name, tool_args, ctx)
+            structured = result if isinstance(result, dict) else {"items": result}
+            return (
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(result, default=str)}],
+                        "structuredContent": structured,
+                        "isError": False,
+                    },
+                },
+                None,
+            )
+        except KeyError as exc:
+            return _jsonrpc_error(req_id, -32602, str(exc)), None
+        except HTTPException as exc:
+            return (
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error: {exc.detail}"}],
+                        "isError": True,
+                    },
+                },
+                None,
+            )
+        except Exception as exc:
+            return (
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "isError": True,
+                    },
+                },
+                None,
+            )
+
+    if method in {"resources/list", "prompts/list"}:
+        key = "resources" if method.startswith("resources") else "prompts"
+        return {"jsonrpc": "2.0", "id": req_id, "result": {key: []}}, None
+
+    return _jsonrpc_error(req_id, -32601, f"Method not found: {method}"), None
+
+
+@router.options("/mcp")
+@router.options("/mcp/")
+def mcp_options() -> Response:
+    return Response(status_code=204, headers=MCP_CORS_HEADERS)
+
+
+@router.get("/mcp")
+@router.get("/mcp/")
+def mcp_get(request: Request) -> Response:
+    ctx = _authenticate_mcp(request)
+    if not ctx:
+        return _unauthorized_response(request)
+    # Stateless Lambda Streamable HTTP server: server-initiated SSE stream not offered
+    return Response(
+        status_code=405,
+        headers={**MCP_CORS_HEADERS, "Allow": "POST, DELETE, OPTIONS"},
+    )
+
+
+@router.delete("/mcp")
+@router.delete("/mcp/")
+def mcp_delete(request: Request) -> Response:
+    ctx = _authenticate_mcp(request)
+    if not ctx:
+        return _unauthorized_response(request)
+    return Response(status_code=204, headers=MCP_CORS_HEADERS)
+
+
+@router.post("/mcp")
+@router.post("/mcp/")
+async def mcp_post(request: Request) -> Response:
+    ctx = _authenticate_mcp(request)
+    if not ctx:
+        return _unauthorized_response(request)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content=_jsonrpc_error(None, -32700, "Parse error: invalid JSON"),
+            headers=MCP_CORS_HEADERS,
+        )
+
+    headers = dict(MCP_CORS_HEADERS)
+    if isinstance(payload, list):
+        responses: list[dict[str, Any]] = []
+        for item in payload:
+            reply, sid = _handle_jsonrpc_message(item, ctx)
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+            if reply is not None:
+                responses.append(reply)
+        if not responses:
+            return Response(status_code=202, headers=headers)
+        return JSONResponse(content=responses, headers=headers)
+
+    reply, sid = _handle_jsonrpc_message(payload, ctx)
+    if sid:
+        headers["Mcp-Session-Id"] = sid
+    if reply is None:
+        return Response(status_code=202, headers=headers)
+    return JSONResponse(content=reply, headers=headers)

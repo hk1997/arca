@@ -106,13 +106,18 @@ export function HubView() {
   const [joining, setJoining] = useState(false)
   const [platformOpen, setPlatformOpen] = useState(false)
 
-  // Personal API Keys for Gemini CLI MCP
+  // Personal API Keys for Gemini CLI & Remote MCP
   const [apiKeys, setApiKeys] = useState<
     Array<{ id: string; name: string; prefix: string; created_at: string }>
   >([])
   const [newKeyName, setNewKeyName] = useState('Gemini CLI MCP')
   const [creatingKey, setCreatingKey] = useState(false)
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null)
+  const [copiedMcpUrl, setCopiedMcpUrl] = useState(false)
+  const remoteMcpUrl =
+    typeof window !== 'undefined' && window.location.hostname !== 'localhost'
+      ? `${window.location.origin}/mcp`
+      : 'https://arca.hardikkhandelwal.com/mcp'
 
   // Create / Edit Goal Modal State (supports linking Accounts & Portfolios!)
   const [goalModalOpen, setGoalModalOpen] = useState(false)
@@ -674,19 +679,46 @@ export function HubView() {
         </form>
       </section>
 
-      {/* Gemini CLI MCP & Personal API Keys */}
+      {/* Gemini App / CLI MCP & Personal API Keys */}
       <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <KeyRound className="h-4 w-4 text-[#38bdf8]" />
-            Gemini CLI MCP &amp; API Keys
+            Gemini App / CLI MCP &amp; API Keys
           </div>
           <span className="text-xs text-[#687588]">{apiKeys.length} active</span>
         </div>
-        <p className="mt-1.5 text-xs text-[#687588]">
-          Generate a revocable key so Gemini CLI (via local{' '}
-          <code className="font-mono text-[#98a4b5]">arca-mcp</code>) can query &amp; update your
-          Arca account securely.
+
+        <div className="mt-2.5 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/5 p-3 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-[#bae6fd]">
+              Remote MCP Connector (Gemini App, Claude, ChatGPT)
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(remoteMcpUrl)
+                setCopiedMcpUrl(true)
+                window.setTimeout(() => setCopiedMcpUrl(false), 1800)
+              }}
+              className="rounded-md border border-[#38bdf8]/35 bg-[#090b0e] px-2 py-0.5 text-[11px] font-medium text-[#38bdf8] hover:bg-[#171d26]"
+            >
+              {copiedMcpUrl ? 'Copied!' : 'Copy URL'}
+            </button>
+          </div>
+          <code className="mt-1.5 block break-all rounded bg-[#090b0e] px-2.5 py-1.5 font-mono text-[11px] text-[#f3f5f7]">
+            {remoteMcpUrl}
+          </code>
+          <p className="mt-1.5 text-[11px] text-[#98a4b5]">
+            In <strong className="text-[#f3f5f7]">gemini.google.com</strong> &rarr; Settings &rarr;
+            Connected Apps &rarr; <strong className="text-[#f3f5f7]">Add a custom app</strong>,
+            paste this URL and sign in with your Arca email code, password, or API key.
+          </p>
+        </div>
+
+        <p className="mt-3 text-xs text-[#687588]">
+          Or generate a revocable Personal API Key for local Gemini CLI (
+          <code className="font-mono text-[#98a4b5]">arca-mcp</code>):
         </p>
 
         <form onSubmit={(e) => void handleCreateApiKey(e)} className="mt-3 flex gap-2">

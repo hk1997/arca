@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     aws_region: str = "eu-north-1"
     table_name: str = "ArcaTable"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    cognito_user_pool_id: str = ""
+    cognito_client_id: str = ""
+    public_base_url: str = ""
 
 
 @lru_cache
