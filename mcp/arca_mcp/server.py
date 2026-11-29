@@ -1,0 +1,453 @@
+"""Local stdio MCP server for Arca Personal Finance & Wealth OS.
+
+Connects Gemini CLI (or any MCP client) to your live Arca API using a revocable Personal API Key
+(`ARCA_API_KEY`) against `/api/key/v1/*`.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+DEFAULT_API_URL = "https://arca.hardikkhandelwal.com/api/key/v1"
+
+mcp = FastMCP(
+    "arca",
+    instructions=(
+        "Arca is the user's household personal finance & wealth OS (UK/India/US multi-currency: "
+        "GBP, USD, INR). Use these tools to inspect net worth, cash/property/physical gold "
+        "accounts, stock portfolios (Trading 212, Schwab, Morgan Stanley), quant analytics "
+        "(TWR, XIRR, PME vs S&P/NASDAQ/FTSE), UK Tax Year ISA/CGT allowances, monthly expenses, "
+        "and financial goals — or to log expenses, transfers, trades, balance updates, and import "
+        "local bank/broker CSV statements."
+    ),
+)
+
+
+def _api_base() -> str:
+    return os.environ.get("ARCA_API_URL", DEFAULT_API_URL).rstrip("/")
+
+
+def _headers() -> dict[str, str]:
+    api_key = os.environ.get("ARCA_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError(
+            "ARCA_API_KEY is not set. Generate one in Arca → Hub → MCP & API Keys and configure "
+            "it in ~/.gemini/settings.json."
+        )
+    return {"X-API-Key": api_key, "User-Agent": "ArcaMCP/0.1"}
+
+
+def _request(
+    method: str,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 25.0,
+) -> Any:
+    url = f"{_api_base()}/{path.lstrip('/')}"
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.request(method, url, headers=_headers(), params=params, json=json_body)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Arca API error ({resp.status_code}): {resp.text}")
+    return resp.json()
+
+
+def _upload_file(
+    path: str,
+    file_path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> Any:
+    p = Path(file_path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"CSV file not found: {p}")
+    url = f"{_api_base()}/{path.lstrip('/')}"
+    with p.open("rb") as fh, httpx.Client(timeout=timeout) as client:
+        resp = client.post(
+            url,
+            headers=_headers(),
+            params=params,
+            files={"file": (p.name, fh, "text/csv")},
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Arca upload error ({resp.status_code}): {resp.text}")
+    return resp.json()
+
+
+# ── Wealth, Net Worth & Commodities ───────────────────────────────────────────
+
+
+@mcp.tool()
+def get_net_worth(
+    scope: Literal["household", "solo"] = "household",
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+) -> dict[str, Any]:
+    """Get live household or personal net worth, assets, liabilities, equities, cash, gold & FX."""
+    boot = _request("GET", "/bootstrap")
+    fx = boot.get("fx", {}).get("rates", {"GBP": 1.0, "USD": 1.27, "INR": 107.4})
+    rate = float(fx.get(currency, 1.0))
+    me = boot.get("me", {})
+    my_id = str(me.get("user_id", ""))
+
+    def conv(val: float, from_curr: str) -> float:
+        fr = float(fx.get(from_curr, 1.0)) or 1.0
+        return (val / fr) * rate
+
+    accounts = boot.get("accounts", [])
+    if scope == "solo":
+        accounts = [a for a in accounts if str(a.get("owner_id", "")) == my_id]
+
+    portfolios = boot.get("unified", {}).get("portfolios", [])
+    if scope == "solo":
+        portfolios = [p for p in portfolios if str(p.get("owner_id", "")) == my_id]
+    visible_pids = {str(p.get("id")) for p in portfolios}
+
+    holdings = [
+        h for h in boot.get("unified", {}).get("holdings", []) if str(h.get("portfolio_id")) in visible_pids
+    ]
+    equities = sum(conv(float(h.get("value", 0.0)), "GBP") for h in holdings)
+
+    buckets: dict[str, float] = {"equities": equities, "cash": 0.0, "property": 0.0, "gold": 0.0, "pension": 0.0}
+    liabilities = 0.0
+    for a in accounts:
+        if a.get("account_class") == "brokerage":
+            continue
+        v = conv(float(a.get("balance", 0.0)), str(a.get("currency", "GBP")))
+        if a.get("classification") == "liability":
+            liabilities += v
+        else:
+            cls = str(a.get("account_class", "cash"))
+            if cls in buckets:
+                buckets[cls] += v
+            else:
+                buckets["cash"] += v
+
+    assets = sum(buckets.values())
+    return {
+        "user": me.get("name"),
+        "scope": scope,
+        "currency": currency,
+        "net_worth": round(assets - liabilities, 2),
+        "total_assets": round(assets, 2),
+        "total_liabilities": round(liabilities, 2),
+        "breakdown": {k: round(v, 2) for k, v in buckets.items()},
+        "fx_from_gbp": fx,
+        "gold_24k_per_gram": boot.get("commodity_prices", {}).get("gold_24k"),
+        "gold_22k_per_gram": boot.get("commodity_prices", {}).get("gold_22k"),
+    }
+
+
+@mcp.tool()
+def list_accounts(scope: Literal["household", "solo"] = "household") -> list[dict[str, Any]]:
+    """List all cash, savings, property, pension, physical gold/silver, and liability accounts."""
+    rows = _request("GET", "/accounts", params={"scope": scope})
+    return [
+        {
+            "id": a.get("id"),
+            "name": a.get("name"),
+            "institution": a.get("institution"),
+            "classification": a.get("classification"),
+            "account_class": a.get("account_class"),
+            "balance": a.get("balance"),
+            "currency": a.get("currency"),
+            "commodity_type": a.get("commodity_type"),
+            "weight_grams": a.get("weight_grams"),
+            "updated_at": a.get("updated_at"),
+        }
+        for a in rows
+        if a.get("account_class") != "brokerage"
+    ]
+
+
+@mcp.tool()
+def update_account_balance(
+    account_id: str,
+    balance: float | None = None,
+    weight_grams: float | None = None,
+) -> dict[str, Any]:
+    """Update the balance of a cash/property/liability account, or weight_grams of a gold account."""
+    payload: dict[str, Any] = {}
+    if balance is not None:
+        payload["balance"] = balance
+    if weight_grams is not None:
+        payload["weight_grams"] = weight_grams
+    if not payload:
+        raise ValueError("Provide either balance or weight_grams")
+    return _request("PATCH", f"/accounts/{account_id}", json_body=payload)
+
+
+@mcp.tool()
+def get_account_ledger(account_id: str, limit: int = 30) -> dict[str, Any]:
+    """Fetch recent ledger transactions (transfers, interest, deposits) for a specific account."""
+    rows = _request("GET", f"/accounts/{account_id}/transactions")
+    total_in = round(sum(float(t.get("amount", 0.0)) for t in rows if float(t.get("amount", 0.0)) > 0), 2)
+    total_out = round(
+        sum(abs(float(t.get("amount", 0.0))) for t in rows if float(t.get("amount", 0.0)) < 0), 2
+    )
+    interest = round(
+        sum(float(t.get("amount", 0.0)) for t in rows if str(t.get("category", "")).lower() == "interest"),
+        2,
+    )
+    return {
+        "account_id": account_id,
+        "total_entries": len(rows),
+        "total_in": total_in,
+        "total_out": total_out,
+        "interest_earned": interest,
+        "recent": rows[: max(1, min(limit, 100))],
+    }
+
+
+@mcp.tool()
+def log_transfer(
+    from_account_id: str,
+    to_account_id: str,
+    amount: float,
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    note: str = "",
+) -> dict[str, Any]:
+    """Transfer money between two accounts (automatically handles cross-currency conversion)."""
+    return _request(
+        "POST",
+        "/accounts/transfer",
+        json_body={
+            "from_account_id": from_account_id,
+            "to_account_id": to_account_id,
+            "amount": amount,
+            "currency": currency,
+            "note": note,
+        },
+    )
+
+
+@mcp.tool()
+def get_commodity_prices() -> dict[str, Any]:
+    """Get live per-gram spot prices for Physical Gold (24K, 22K, 18K) and Silver in GBP, USD, INR."""
+    return _request("GET", "/commodities/prices")
+
+
+# ── Spending & Rules ──────────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def list_expenses(
+    month: str | None = None,
+    scope: Literal["household", "solo"] = "household",
+    category: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List expenses (optionally filtered by YYYY-MM month and category) with category totals."""
+    params: dict[str, Any] = {"scope": scope}
+    if month:
+        params["month"] = month
+    rows = _request("GET", "/expenses", params=params)
+    if category:
+        rows = [r for r in rows if str(r.get("category", "")).lower() == category.lower()]
+    by_cat: dict[str, float] = {}
+    total_gbp = 0.0
+    joint_gbp = 0.0
+    for r in rows:
+        amt = float(r.get("amount_gbp", r.get("amount", 0.0)))
+        total_gbp += amt
+        if r.get("is_joint"):
+            joint_gbp += amt
+        c = str(r.get("category", "Uncategorized"))
+        by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+    return {
+        "count": len(rows),
+        "total_gbp": round(total_gbp, 2),
+        "joint_gbp": round(joint_gbp, 2),
+        "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
+        "items": rows[: max(1, min(limit, 100))],
+    }
+
+
+@mcp.tool()
+def add_expense(
+    merchant: str,
+    amount: float,
+    category: str = "Outing",
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    is_joint: bool = True,
+    date: str | None = None,
+) -> dict[str, Any]:
+    """Log a new household or personal expense into Arca."""
+    payload: dict[str, Any] = {
+        "merchant": merchant,
+        "amount": amount,
+        "category": category,
+        "currency": currency,
+        "is_joint": is_joint,
+    }
+    if date:
+        payload["date"] = date
+    return _request("POST", "/expenses", json_body=payload)
+
+
+@mcp.tool()
+def create_category_rule(pattern: str, category: str) -> dict[str, Any]:
+    """Create a regex auto-categorization rule (also retro-applies to uncategorized expenses)."""
+    return _request("POST", "/category-rules", json_body={"pattern": pattern, "category": category})
+
+
+# ── Stock Portfolios, Quant Analytics & UK Tax ────────────────────────────────
+
+
+@mcp.tool()
+def get_portfolios(
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    scope: Literal["household", "solo"] = "household",
+) -> dict[str, Any]:
+    """Get all equity portfolios and live-quoted holdings with unrealized P&L and weights."""
+    return _request("GET", "/portfolios/unified", params={"currency": currency, "scope": scope})
+
+
+@mcp.tool()
+def get_portfolio_analytics(
+    portfolio_id: str = "all",
+    horizon: Literal["all", "1y"] = "all",
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    scope: Literal["household", "solo"] = "household",
+) -> dict[str, Any]:
+    """Get institutional quant analytics: TWR vs S&P/NASDAQ/FTSE, XIRR, PME, Sharpe/Sortino, realized P&L, and UK Tax summary."""
+    data = _request(
+        "GET",
+        "/portfolios/unified/analytics",
+        params={
+            "portfolio_id": portfolio_id,
+            "horizon": horizon,
+            "currency": currency,
+            "scope": scope,
+        },
+        timeout=30.0,
+    )
+    # Trim verbose daily chart points to keep LLM context crisp
+    data.pop("series", None)
+    if "realized" in data and isinstance(data["realized"], dict):
+        sells = data["realized"].get("recent_sells", [])
+        data["realized"]["recent_sells"] = sells[:20]
+    return data
+
+
+@mcp.tool()
+def get_uk_tax_summary(
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    scope: Literal["household", "solo"] = "household",
+) -> dict[str, Any]:
+    """Get current UK Tax Year (6 Apr - 5 Apr) ISA £20k allowance & Taxable CGT £3k summary."""
+    return _request("GET", "/tax/uk-summary", params={"currency": currency, "scope": scope})
+
+
+@mcp.tool()
+def list_trades(
+    portfolio_id: str = "all",
+    action: Literal["all", "buy", "sell", "deposit", "dividend"] = "all",
+    search: str = "",
+    page: int = 1,
+    page_size: int = 25,
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    scope: Literal["household", "solo"] = "household",
+) -> dict[str, Any]:
+    """Fetch paginated BUY, SELL, DEPOSIT, and DIVIDEND trade history across portfolios."""
+    return _request(
+        "GET",
+        "/portfolios/unified/trades",
+        params={
+            "portfolio_id": portfolio_id,
+            "action": action,
+            "search": search,
+            "page": page,
+            "page_size": page_size,
+            "currency": currency,
+            "scope": scope,
+        },
+    )
+
+
+@mcp.tool()
+def record_trade(
+    portfolio_id: str,
+    action: Literal["buy", "sell", "deposit", "withdraw", "dividend"],
+    currency: Literal["GBP", "USD", "INR"] = "USD",
+    ticker: str = "",
+    shares: float = 0.0,
+    price: float = 0.0,
+    total: float = 0.0,
+    executed_at: str | None = None,
+) -> dict[str, Any]:
+    """Record a manual BUY, SELL, DEPOSIT, WITHDRAW, or DIVIDEND in a portfolio (updates holdings & realized P&L)."""
+    payload: dict[str, Any] = {
+        "action": action,
+        "ticker": ticker,
+        "shares": shares,
+        "price": price,
+        "total": total,
+        "currency": currency,
+    }
+    if executed_at:
+        payload["executed_at"] = executed_at
+    return _request("POST", f"/portfolios/{portfolio_id}/trades", json_body=payload)
+
+
+# ── Goals & Local CSV Importer ────────────────────────────────────────────────
+
+
+@mcp.tool()
+def list_goals() -> list[dict[str, Any]]:
+    """List all household financial goals including linked accounts and portfolios."""
+    return _request("GET", "/goals")
+
+
+@mcp.tool()
+def import_local_csv(
+    kind: Literal["account_statement", "broker", "expenses_preview", "expenses_upload"],
+    file_path: str,
+    target_id: str = "",
+    is_joint: bool = False,
+    apply_balance: bool = False,
+) -> dict[str, Any]:
+    """Import a local CSV file (e.g. from ~/Downloads) into Arca.
+
+    - kind='account_statement': HSBC UK / bank CSV into Wealth account ledger (requires target_id=account_id)
+    - kind='broker': Trading 212 / Schwab RSU CSV into Invest portfolio (requires target_id=portfolio_id)
+    - kind='expenses_preview': Preview Amex/HSBC/Monzo/Revolut CSV before committing to Spend
+    - kind='expenses_upload': Directly import Amex/HSBC/Monzo/Revolut CSV into Spend (auto-deduped)
+    """
+    if kind == "account_statement":
+        if not target_id:
+            raise ValueError("target_id (account_id) is required for account_statement import")
+        return _upload_file(
+            f"/accounts/{target_id}/import/csv",
+            file_path,
+            params={"apply_balance": str(apply_balance).lower()},
+        )
+    if kind == "broker":
+        if not target_id:
+            raise ValueError("target_id (portfolio_id) is required for broker CSV import")
+        return _upload_file(f"/portfolios/{target_id}/import/csv", file_path)
+    if kind == "expenses_preview":
+        return _upload_file(
+            "/expenses/preview",
+            file_path,
+            params={"is_joint": str(is_joint).lower()},
+        )
+    return _upload_file(
+        "/expenses/upload",
+        file_path,
+        params={"is_joint": str(is_joint).lower()},
+    )
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

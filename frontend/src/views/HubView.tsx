@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   FileBarChart2,
+  KeyRound,
   Landmark,
   LineChart,
   Link2,
@@ -24,6 +25,7 @@ import {
   X,
 } from 'lucide-react'
 import { type FinancialGoal, convertCurrency, formatMoney } from '../data/mockData'
+import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
 
 interface HealthInfo {
@@ -103,6 +105,14 @@ export function HubView() {
   const [joinCode, setJoinCode] = useState('')
   const [joining, setJoining] = useState(false)
   const [platformOpen, setPlatformOpen] = useState(false)
+
+  // Personal API Keys for Gemini CLI MCP
+  const [apiKeys, setApiKeys] = useState<
+    Array<{ id: string; name: string; prefix: string; created_at: string }>
+  >([])
+  const [newKeyName, setNewKeyName] = useState('Gemini CLI MCP')
+  const [creatingKey, setCreatingKey] = useState(false)
+  const [freshApiKey, setFreshApiKey] = useState<string | null>(null)
 
   // Create / Edit Goal Modal State (supports linking Accounts & Portfolios!)
   const [goalModalOpen, setGoalModalOpen] = useState(false)
@@ -252,10 +262,51 @@ export function HubView() {
         if (active && data) setHealth(data)
       })
       .catch(() => {})
+    if (mode === 'live') {
+      apiFetch<Array<{ id: string; name: string; prefix: string; created_at: string }>>(
+        '/api/v1/api-keys',
+      )
+        .then((keys) => {
+          if (active && Array.isArray(keys)) setApiKeys(keys)
+        })
+        .catch(() => {})
+    }
     return () => {
       active = false
     }
-  }, [])
+  }, [mode])
+
+  const handleCreateApiKey = async (e: FormEvent) => {
+    e.preventDefault()
+    if (creatingKey || mode !== 'live') return
+    setCreatingKey(true)
+    try {
+      const res = await apiFetch<{
+        id: string
+        name: string
+        prefix: string
+        api_key: string
+        created_at: string
+      }>('/api/v1/api-keys', {
+        method: 'POST',
+        body: JSON.stringify({ name: newKeyName.trim() || 'Gemini CLI MCP' }),
+      })
+      setFreshApiKey(res.api_key)
+      setApiKeys((prev) => [
+        { id: res.id, name: res.name, prefix: res.prefix, created_at: res.created_at },
+        ...prev,
+      ])
+    } finally {
+      setCreatingKey(false)
+    }
+  }
+
+  const handleRevokeApiKey = async (keyId: string) => {
+    setApiKeys((prev) => prev.filter((k) => k.id !== keyId))
+    if (mode === 'live') {
+      await apiFetch(`/api/v1/api-keys/${keyId}`, { method: 'DELETE' }).catch(() => {})
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -621,6 +672,69 @@ export function HubView() {
             {joining ? 'Joining...' : 'Join'}
           </button>
         </form>
+      </section>
+
+      {/* Gemini CLI MCP & Personal API Keys */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <KeyRound className="h-4 w-4 text-[#38bdf8]" />
+            Gemini CLI MCP &amp; API Keys
+          </div>
+          <span className="text-xs text-[#687588]">{apiKeys.length} active</span>
+        </div>
+        <p className="mt-1.5 text-xs text-[#687588]">
+          Generate a revocable key so Gemini CLI (via local{' '}
+          <code className="font-mono text-[#98a4b5]">arca-mcp</code>) can query &amp; update your
+          Arca account securely.
+        </p>
+
+        <form onSubmit={(e) => void handleCreateApiKey(e)} className="mt-3 flex gap-2">
+          <input
+            placeholder="Key label e.g. Gemini CLI Mac"
+            value={newKeyName}
+            onChange={(e) => setNewKeyName(e.target.value)}
+            className="flex-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-3 py-1.5 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+          />
+          <button
+            type="submit"
+            disabled={creatingKey || mode !== 'live'}
+            className="rounded-lg bg-[#22c58b] px-3 py-1.5 text-xs font-semibold text-[#06130e] disabled:opacity-40"
+          >
+            {creatingKey ? 'Creating...' : 'Generate Key'}
+          </button>
+        </form>
+
+        {freshApiKey && (
+          <div className="mt-2.5 rounded-lg border border-[#22c58b]/35 bg-[#22c58b]/10 p-3 text-xs">
+            <p className="font-medium text-[#22c58b]">
+              Copy your new API key now (shown once only):
+            </p>
+            <code className="mt-1 block break-all rounded bg-[#090b0e] px-2.5 py-1.5 font-mono text-[11px] text-[#f3f5f7]">
+              {freshApiKey}
+            </code>
+          </div>
+        )}
+
+        {apiKeys.length > 0 && (
+          <ul className="mt-3 divide-y divide-[#1f2733] rounded-lg border border-[#1f2733] bg-[#090b0e]">
+            {apiKeys.map((k) => (
+              <li key={k.id} className="flex items-center justify-between px-3 py-2 text-xs">
+                <div>
+                  <span className="font-medium text-[#f3f5f7]">{k.name}</span>
+                  <span className="ml-2 font-mono text-[11px] text-[#687588]">{k.prefix}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRevokeApiKey(k.id)}
+                  className="text-[11px] font-medium text-[#f06464] hover:underline"
+                >
+                  Revoke
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       {/* Collapsible Platform Roadmap & AWS Diagnostics */}

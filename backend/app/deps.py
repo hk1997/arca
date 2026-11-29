@@ -1,7 +1,9 @@
+import hashlib
 from dataclasses import dataclass
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 
+from app.config import get_settings
 from app.db import get_item, put_item
 from app.models import utc_now_iso
 
@@ -13,6 +15,22 @@ class AuthContext:
     name: str
     household_id: str
     default_currency: str
+
+
+def hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+
+
+def _extract_api_key(request: Request) -> str | None:
+    direct = request.headers.get("x-api-key")
+    if direct and direct.strip():
+        return direct.strip()
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        if tok.startswith("arca_"):
+            return tok
+    return None
 
 
 def _ensure_user_and_household(user_id: str, email: str) -> AuthContext:
@@ -66,7 +84,22 @@ def _ensure_user_and_household(user_id: str, email: str) -> AuthContext:
 
 
 def get_auth_context(request: Request) -> AuthContext:
-    """Resolve Cognito JWT claims from API Gateway, with local dev fallback."""
+    """Resolve Cognito JWT claims or Personal API Key (for MCP / CLI), with local dev fallback."""
+    is_key_route = bool(request.scope.get("arca_api_key_route"))
+    raw_key = _extract_api_key(request)
+
+    if is_key_route or raw_key:
+        if not raw_key or not raw_key.startswith("arca_"):
+            raise HTTPException(status_code=401, detail="Missing or invalid API key")
+        key_hash = hash_api_key(raw_key)
+        key_item = get_item(f"APIKEY#{key_hash}", "META")
+        if not key_item or key_item.get("revoked"):
+            raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+        return _ensure_user_and_household(
+            str(key_item["user_id"]),
+            str(key_item.get("email", "api-key@arca.app")),
+        )
+
     aws_event = request.scope.get("aws.event", {})
     claims = (
         aws_event.get("requestContext", {})
@@ -74,6 +107,15 @@ def get_auth_context(request: Request) -> AuthContext:
         .get("jwt", {})
         .get("claims", {})
     )
-    user_id = claims.get("sub") or request.headers.get("x-dev-user-id") or "local-dev-user"
-    email = claims.get("email") or request.headers.get("x-dev-user-email") or "dev@arca.local"
+    if claims.get("sub"):
+        return _ensure_user_and_household(
+            str(claims["sub"]),
+            str(claims.get("email", "user@arca.app")),
+        )
+
+    if get_settings().app_env == "prod":
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    user_id = request.headers.get("x-dev-user-id") or "local-dev-user"
+    email = request.headers.get("x-dev-user-email") or "dev@arca.local"
     return _ensure_user_and_household(str(user_id), str(email))

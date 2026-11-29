@@ -18,6 +18,30 @@ def test_household_invite_and_partner_join(client: TestClient) -> None:
     assert joined.json()["household_id"] == me_a["household_id"]
     assert len(joined.json()["members"]) == 2
 
+    # Personal API Key creation, /api/key/v1/* authentication, and revocation
+    created_key = client.post(
+        "/api/v1/api-keys",
+        json={"name": "Gemini CLI"},
+        headers=user_a,
+    )
+    assert created_key.status_code == 200
+    raw_key = created_key.json()["api_key"]
+    key_id = created_key.json()["id"]
+    assert raw_key.startswith("arca_")
+
+    # Valid key succeeds on /api/key/v1/me
+    me_via_key = client.get("/api/key/v1/me", headers={"x-api-key": raw_key})
+    assert me_via_key.status_code == 200
+    assert me_via_key.json()["user_id"] == "user-a"
+
+    # Missing or bogus key is rejected with 401 on /api/key/v1/*
+    assert client.get("/api/key/v1/me").status_code == 401
+    assert client.get("/api/key/v1/me", headers={"x-api-key": "arca_bogus"}).status_code == 401
+
+    # Revoking key immediately blocks access
+    assert client.delete(f"/api/v1/api-keys/{key_id}", headers=user_a).status_code == 200
+    assert client.get("/api/key/v1/me", headers={"x-api-key": raw_key}).status_code == 401
+
 
 def test_accounts_transfer_and_net_worth_snapshot(client: TestClient) -> None:
     acc1 = client.post(

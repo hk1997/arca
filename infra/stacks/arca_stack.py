@@ -180,12 +180,19 @@ class ArcaStack(Stack):
             integration=api_integration,
         )
 
-        # Authenticated API routes
+        # Authenticated API routes (Web app via Cognito JWT)
         http_api.add_routes(
             path="/api/v1/{proxy+}",
             methods=[apigwv2.HttpMethod.ANY],
             integration=api_integration,
             authorizer=jwt_authorizer,
+        )
+
+        # Personal API Key routes (MCP / Gemini CLI / Shortcuts — SHA-256 key verified in FastAPI)
+        http_api.add_routes(
+            path="/api/key/v1/{proxy+}",
+            methods=[apigwv2.HttpMethod.ANY],
+            integration=api_integration,
         )
 
         # ── 5. S3 Frontend Bucket + CloudFront (Single HTTPS Origin) ───────────

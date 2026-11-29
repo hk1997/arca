@@ -24,6 +24,14 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
 
+    @app.middleware("http")
+    async def rewrite_api_key_prefix(request, call_next):  # type: ignore[no-untyped-def]
+        path = request.scope.get("path", "")
+        if path.startswith("/api/key/v1/"):
+            request.scope["arca_api_key_route"] = True
+            request.scope["path"] = "/api/v1/" + path[len("/api/key/v1/") :]
+        return await call_next(request)
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {

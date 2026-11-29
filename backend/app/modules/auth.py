@@ -5,9 +5,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.db import get_item, put_item, query_prefix
-from app.deps import AuthContext, get_auth_context
-from app.models import JoinHouseholdRequest, UpdateProfileRequest, utc_now_iso
+from app.db import delete_item, get_item, put_item, query_prefix
+from app.deps import AuthContext, get_auth_context, hash_api_key
+from app.models import ApiKeyCreate, JoinHouseholdRequest, UpdateProfileRequest, utc_now_iso
 from app.modules.automations import get_latest_digest, list_automations
 from app.modules.expenses import get_budget, list_category_rules, list_expenses
 from app.modules.goals import list_goals
@@ -164,3 +164,77 @@ def join_household(
         put_item(profile)
 
     return {"household_id": target_hh_id, "members": members}
+
+
+@router.get("/api-keys")
+def list_api_keys(ctx: AuthContext = Depends(get_auth_context)) -> list[dict[str, Any]]:
+    items = query_prefix(f"USER#{ctx.user_id}", "APIKEY#")
+    return [
+        {
+            "id": str(i.get("id", "")),
+            "name": str(i.get("name", "API Key")),
+            "prefix": str(i.get("prefix", "arca_...")),
+            "created_at": str(i.get("created_at", "")),
+        }
+        for i in items
+    ]
+
+
+@router.post("/api-keys")
+def create_api_key(
+    payload: ApiKeyCreate,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    raw_key = f"arca_{secrets.token_urlsafe(32)}"
+    key_hash = hash_api_key(raw_key)
+    key_id = f"key_{secrets.token_hex(6)}"
+    prefix = raw_key[:13] + "..."
+    now = utc_now_iso()
+
+    put_item(
+        {
+            "pk": f"APIKEY#{key_hash}",
+            "sk": "META",
+            "id": key_id,
+            "user_id": ctx.user_id,
+            "email": ctx.email,
+            "household_id": ctx.household_id,
+            "name": payload.name.strip(),
+            "prefix": prefix,
+            "revoked": False,
+            "created_at": now,
+        }
+    )
+    put_item(
+        {
+            "pk": f"USER#{ctx.user_id}",
+            "sk": f"APIKEY#{key_id}",
+            "id": key_id,
+            "key_hash": key_hash,
+            "name": payload.name.strip(),
+            "prefix": prefix,
+            "created_at": now,
+        }
+    )
+    return {
+        "id": key_id,
+        "name": payload.name.strip(),
+        "prefix": prefix,
+        "api_key": raw_key,
+        "created_at": now,
+    }
+
+
+@router.delete("/api-keys/{key_id}")
+def revoke_api_key(
+    key_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, str]:
+    rec = get_item(f"USER#{ctx.user_id}", f"APIKEY#{key_id}")
+    if not rec:
+        raise HTTPException(status_code=404, detail="API key not found")
+    key_hash = str(rec.get("key_hash", ""))
+    if key_hash:
+        delete_item(f"APIKEY#{key_hash}", "META")
+    delete_item(f"USER#{ctx.user_id}", f"APIKEY#{key_id}")
+    return {"status": "revoked", "id": key_id}

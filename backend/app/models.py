@@ -32,6 +32,10 @@ class JoinHouseholdRequest(BaseModel):
     invite_code: str = Field(min_length=4, max_length=32)
 
 
+class ApiKeyCreate(BaseModel):
+    name: str = Field(default="Gemini CLI MCP", min_length=1, max_length=80)
+
+
 # ── Accounts & Ledger ─────────────────────────────────────────────────────────
 class AccountCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
