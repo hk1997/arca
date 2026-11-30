@@ -633,7 +633,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "metadata": {
                     "type": "object",
-                    "description": "Structured fields (priority/recurrence or workout exercises)",
+                    "description": "Structured fields for todos or workouts",
+                    "properties": {
+                        "priority": {
+                            "type": "string",
+                            "enum": ["low", "medium", "high"],
+                            "description": "Todo priority",
+                        },
+                        "recurrence": {
+                            "type": "string",
+                            "enum": ["daily", "weekly", "monthly"],
+                            "description": "Optional todo recurrence",
+                        },
+                        "workout_type": {
+                            "type": "string",
+                            "enum": ["strength", "run", "cardio", "mobility", "sport", "other"],
+                        },
+                        "duration_min": {"type": "integer", "minimum": 1},
+                        "rpe": {"type": "integer", "minimum": 1, "maximum": 10},
+                        "calories": {"type": "integer", "minimum": 1},
+                        "exercises": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "sets": {"type": "integer", "minimum": 1},
+                                    "reps": {"type": "integer", "minimum": 1},
+                                    "weight_kg": {"type": "number", "minimum": 0},
+                                    "distance_km": {"type": "number", "minimum": 0},
+                                    "duration_sec": {"type": "integer", "minimum": 1},
+                                    "notes": {"type": "string"},
+                                },
+                                "required": ["name"],
+                            },
+                        },
+                    },
                 },
             },
         },
@@ -1102,8 +1137,8 @@ def _handle_jsonrpc_message(
                 "id": req_id,
                 "result": {
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "arca", "version": "1.0.0"},
+                    "capabilities": {"tools": {"listChanged": True}},
+                    "serverInfo": {"name": "arca", "version": "1.2.0"},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             },
