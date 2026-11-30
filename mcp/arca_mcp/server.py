@@ -7,6 +7,7 @@ Connects Gemini CLI (or any MCP client) to your live Arca API using a revocable 
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,12 +19,13 @@ DEFAULT_API_URL = "https://arca.hardikkhandelwal.com/api/key/v1"
 mcp = FastMCP(
     "arca",
     instructions=(
-        "Arca is the user's household personal finance & wealth OS (UK/India/US multi-currency: "
-        "GBP, USD, INR). Use these tools to inspect net worth, cash/property/physical gold "
+        "Arca is the user's household personal finance & wealth OS (UK/India/US/EU multi-currency: "
+        "GBP, USD, INR, EUR). Use these tools to inspect net worth, cash/property/physical gold "
         "accounts, stock portfolios (Trading 212, Schwab, Morgan Stanley), quant analytics "
         "(TWR, XIRR, PME vs S&P/NASDAQ/FTSE), UK Tax Year ISA/CGT allowances, monthly expenses, "
-        "and financial goals — or to log expenses, transfers, trades, balance updates, and import "
-        "local bank/broker CSV statements."
+        "and financial goals — and to log transactions: single or bulk expenses, expense "
+        "edits/deletions, bank account ledger transactions, transfers, trades, goal contributions, "
+        "balance updates, and local bank/broker CSV imports."
     ),
 )
 
@@ -206,25 +208,46 @@ def get_account_ledger(account_id: str, limit: int = 30) -> dict[str, Any]:
 
 
 @mcp.tool()
+def log_account_transaction(
+    account_id: str,
+    amount: float,
+    transaction_type: Literal["income", "expense", "transfer_in", "transfer_out"] = "expense",
+    category: str = "General",
+    description: str = "",
+    date: str | None = None,
+) -> dict[str, Any]:
+    """Log a ledger transaction (income, deposit, withdrawal, interest, debit) onto an account."""
+    payload: dict[str, Any] = {
+        "amount": amount,
+        "transaction_type": transaction_type,
+        "category": category,
+        "description": description,
+    }
+    if date:
+        payload["date"] = date
+    return _request("POST", f"/accounts/{account_id}/transactions", json_body=payload)
+
+
+@mcp.tool()
 def log_transfer(
     from_account_id: str,
     to_account_id: str,
     amount: float,
-    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
     note: str = "",
+    date: str | None = None,
 ) -> dict[str, Any]:
     """Transfer money between two accounts (automatically handles cross-currency conversion)."""
-    return _request(
-        "POST",
-        "/accounts/transfer",
-        json_body={
-            "from_account_id": from_account_id,
-            "to_account_id": to_account_id,
-            "amount": amount,
-            "currency": currency,
-            "note": note,
-        },
-    )
+    payload: dict[str, Any] = {
+        "from_account_id": from_account_id,
+        "to_account_id": to_account_id,
+        "amount": amount,
+        "currency": currency,
+        "note": note,
+    }
+    if date:
+        payload["date"] = date
+    return _request("POST", "/accounts/transfer", json_body=payload)
 
 
 @mcp.tool()
@@ -273,8 +296,8 @@ def list_expenses(
 def add_expense(
     merchant: str,
     amount: float,
-    category: str = "Outing",
-    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    category: str = "Uncategorized",
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
     is_joint: bool = True,
     date: str | None = None,
 ) -> dict[str, Any]:
@@ -289,6 +312,61 @@ def add_expense(
     if date:
         payload["date"] = date
     return _request("POST", "/expenses", json_body=payload)
+
+
+@mcp.tool()
+def log_expenses_bulk(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Batch-log multiple expenses in one call with dedup and auto-categorization rules.
+
+    Each item: {merchant, amount, date?, category?, currency?, is_joint?}.
+    """
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    normalized = [
+        {
+            "date": str(entry.get("date") or today),
+            "merchant": str(entry["merchant"]).strip(),
+            "amount": float(entry["amount"]),
+            "currency": str(entry.get("currency") or "GBP"),
+            "category": str(entry.get("category") or "Uncategorized").strip() or "Uncategorized",
+            "is_joint": bool(entry.get("is_joint", True)),
+        }
+        for entry in items
+    ]
+    return _request("POST", "/expenses/commit", json_body={"items": normalized})
+
+
+@mcp.tool()
+def update_expense(
+    expense_id: str,
+    merchant: str | None = None,
+    category: str | None = None,
+    amount: float | None = None,
+    is_joint: bool | None = None,
+    save_rule: bool = False,
+) -> dict[str, Any]:
+    """Edit or recategorize an existing expense (optionally saving a regex rule)."""
+    payload: dict[str, Any] = {"save_rule": save_rule}
+    if merchant is not None:
+        payload["merchant"] = merchant
+    if category is not None:
+        payload["category"] = category
+    if amount is not None:
+        payload["amount"] = amount
+    if is_joint is not None:
+        payload["is_joint"] = is_joint
+    return _request("PATCH", f"/expenses/{expense_id}", json_body=payload)
+
+
+@mcp.tool()
+def delete_expense(expense_id: str) -> dict[str, Any]:
+    """Delete an expense by expense_id."""
+    return _request("DELETE", f"/expenses/{expense_id}")
+
+
+@mcp.tool()
+def list_category_rules() -> list[dict[str, Any]]:
+    """List household regex auto-categorization rules for expenses."""
+    return _request("GET", "/category-rules")
 
 
 @mcp.tool()
@@ -375,8 +453,9 @@ def list_trades(
 def record_trade(
     portfolio_id: str,
     action: Literal["buy", "sell", "deposit", "withdraw", "dividend"],
-    currency: Literal["GBP", "USD", "INR"] = "USD",
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "USD",
     ticker: str = "",
+    name: str = "",
     shares: float = 0.0,
     price: float = 0.0,
     total: float = 0.0,
@@ -386,6 +465,7 @@ def record_trade(
     payload: dict[str, Any] = {
         "action": action,
         "ticker": ticker,
+        "name": name,
         "shares": shares,
         "price": price,
         "total": total,
@@ -403,6 +483,25 @@ def record_trade(
 def list_goals() -> list[dict[str, Any]]:
     """List all household financial goals including linked accounts and portfolios."""
     return _request("GET", "/goals")
+
+
+@mcp.tool()
+def log_goal_contribution(
+    goal_id: str,
+    amount: float,
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
+    note: str = "",
+    date: str | None = None,
+) -> dict[str, Any]:
+    """Record a contribution toward a household financial goal and update its saved amount."""
+    payload: dict[str, Any] = {
+        "amount": amount,
+        "currency": currency,
+        "note": note,
+    }
+    if date:
+        payload["date"] = date
+    return _request("POST", f"/goals/{goal_id}/contributions", json_body=payload)
 
 
 @mcp.tool()

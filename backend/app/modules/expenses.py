@@ -58,15 +58,18 @@ def create_expense(
     month = exp_date[:7]
     rates = get_fx_rates()
     amount_gbp = convert_amount(payload.amount, payload.currency, "GBP", rates)
+    merchant = payload.merchant.strip()
+    dk = _expense_dedup_key(exp_date, merchant, payload.amount, payload.currency)
 
     item = {
         "pk": f"HH#{ctx.household_id}",
         "sk": f"EXP#{month}#{exp_date}#{exp_id}",
         "id": exp_id,
+        "dedup_key": dk,
         "owner_id": ctx.user_id,
         "date": exp_date,
         "month": month,
-        "merchant": payload.merchant.strip(),
+        "merchant": merchant,
         "category": payload.category.strip(),
         "amount": payload.amount,
         "currency": payload.currency,
@@ -290,8 +293,22 @@ def commit_previewed_expenses(
 ) -> dict[str, Any]:
     """Persist user-selected rows from CSV import preview with deterministic dedup."""
     rates = get_fx_rates()
+    rules = query_prefix(f"HH#{ctx.household_id}", "RULE#")
     existing = query_prefix(f"HH#{ctx.household_id}", "EXP#")
-    seen_keys: set[str] = {str(e["dedup_key"]) for e in existing if e.get("dedup_key")}
+    seen_keys: set[str] = set()
+    for e in existing:
+        dk = str(e.get("dedup_key") or "")
+        if dk:
+            seen_keys.add(dk)
+        else:
+            seen_keys.add(
+                _expense_dedup_key(
+                    str(e.get("date", "")),
+                    str(e.get("merchant", "")),
+                    float(e.get("amount", e.get("amount_gbp", 0.0))),
+                    str(e.get("currency", "GBP")),
+                )
+            )
     imported = 0
     skipped_duplicates = 0
     uncategorized_count = 0
@@ -303,7 +320,11 @@ def commit_previewed_expenses(
             skipped_duplicates += 1
             continue
         seen_keys.add(dk)
-        cat = row.category.strip() or "Uncategorized"
+        raw_cat = row.category.strip()
+        if not raw_cat or raw_cat.lower() == "uncategorized":
+            cat = _match_rule(row.merchant, rules) or "Uncategorized"
+        else:
+            cat = raw_cat
         is_uncat = cat.lower() == "uncategorized"
         if is_uncat:
             uncategorized_count += 1

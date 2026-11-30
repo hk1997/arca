@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 15 remote tools with readOnlyHint annotations
+    # tools/list returns all 21 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,10 +255,14 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 15
+    assert len(tools) == 21
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_net_worth"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["list_category_rules"]["annotations"]["readOnlyHint"] is True
     assert tool_map["add_expense"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["log_account_transaction"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["log_expenses_bulk"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["delete_expense"]["annotations"]["destructiveHint"] is True
 
     # Call get_net_worth
     nw_res = client.post(
@@ -409,3 +413,185 @@ def test_oauth_cognito_otp_flow(client: TestClient, monkeypatch: pytest.MonkeyPa
     )
     assert ping.status_code == 200
     assert ping.json()["result"] == {}
+
+
+def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
+    """Verify account ledger txns, bulk expenses, dedup, auto-rules, edit/delete, and goals."""
+    key_resp = client.post("/api/v1/api-keys", json={"name": "MCP Txn Test"})
+    assert key_resp.status_code == 200
+    headers = {"X-API-Key": key_resp.json()["api_key"]}
+
+    def call_tool(req_id: int, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()["result"]
+        assert body["isError"] is False, body
+        return json.loads(body["content"][0]["text"])
+
+    # Seed two accounts + a financial goal
+    acc1 = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "HSBC Current",
+            "balance": 1000.0,
+            "currency": "GBP",
+            "account_class": "cash",
+        },
+    ).json()
+    acc2 = client.post(
+        "/api/v1/accounts",
+        json={"name": "HSBC Saver", "balance": 2000.0, "currency": "GBP", "account_class": "cash"},
+    ).json()
+    goal = client.post(
+        "/api/v1/goals",
+        json={
+            "title": "Winter Trip Fund",
+            "target_amount": 3000.0,
+            "current_amount": 500.0,
+            "currency": "GBP",
+            "target_date": "2026-12-31",
+        },
+    ).json()
+
+    # 1. log_account_transaction (income + expense update live account balance)
+    inc = call_tool(
+        1,
+        "log_account_transaction",
+        {
+            "account_id": acc1["id"],
+            "amount": 3500.0,
+            "transaction_type": "income",
+            "category": "Salary",
+            "description": "Nov Payroll",
+            "date": "2026-11-28",
+        },
+    )
+    assert inc["amount"] == 3500.0
+    assert inc["account_balance"] == 4500.0
+
+    debit = call_tool(
+        2,
+        "log_account_transaction",
+        {
+            "account_id": acc1["id"],
+            "amount": 250.0,
+            "transaction_type": "expense",
+            "category": "Bills",
+            "description": "Council Tax",
+            "date": "2026-11-29",
+        },
+    )
+    assert debit["amount"] == -250.0
+    assert debit["account_balance"] == 4250.0
+
+    # 2. log_transfer with explicit date
+    tfr = call_tool(
+        3,
+        "log_transfer",
+        {
+            "from_account_id": acc1["id"],
+            "to_account_id": acc2["id"],
+            "amount": 500.0,
+            "currency": "GBP",
+            "note": "Monthly save",
+            "date": "2026-11-30",
+        },
+    )
+    assert tfr["from_account"]["balance"] == 3750.0
+    assert tfr["to_account"]["balance"] == 2500.0
+    assert tfr["out_tx"]["date"] == "2026-11-30"
+
+    # 3. Category rule + list_category_rules + add_expense auto-categorization
+    call_tool(4, "create_category_rule", {"pattern": "SAINSBURY|TESCO", "category": "Groceries"})
+    rules = call_tool(5, "list_category_rules", {})
+    assert any(r["category"] == "Groceries" for r in rules)
+
+    auto_exp = call_tool(
+        6,
+        "add_expense",
+        {
+            "merchant": "SAINSBURYS LOCAL",
+            "amount": 34.2,
+            "currency": "GBP",
+            "date": "2026-12-01",
+            "is_joint": True,
+        },
+    )
+    assert auto_exp["category"] == "Groceries"
+
+    # 4. log_expenses_bulk (dedups SAINSBURYS LOCAL + auto-categorizes TESCO + logs Rent)
+    bulk = call_tool(
+        7,
+        "log_expenses_bulk",
+        {
+            "items": [
+                {
+                    "merchant": "SAINSBURYS LOCAL",
+                    "amount": 34.2,
+                    "date": "2026-12-01",
+                    "currency": "GBP",
+                    "is_joint": True,
+                },
+                {
+                    "merchant": "TESCO EXPRESS",
+                    "amount": 18.5,
+                    "date": "2026-12-01",
+                    "currency": "GBP",
+                    "is_joint": True,
+                },
+                {
+                    "merchant": "Rent",
+                    "amount": 1900.0,
+                    "date": "2026-12-01",
+                    "category": "Rent",
+                    "currency": "GBP",
+                    "is_joint": True,
+                },
+            ]
+        },
+    )
+    assert bulk["imported"] == 2
+    assert bulk["skipped_duplicates"] == 1
+    assert bulk["uncategorized"] == 0
+
+    # 5. update_expense + delete_expense
+    listed = call_tool(8, "list_expenses", {"month": "2026-12"})
+    assert listed["count"] == 3
+    tesco = next(i for i in listed["items"] if i["merchant"] == "TESCO EXPRESS")
+    assert tesco["category"] == "Groceries"
+
+    updated = call_tool(
+        9,
+        "update_expense",
+        {"expense_id": tesco["id"], "category": "Shopping", "amount": 20.0, "save_rule": True},
+    )
+    assert updated["category"] == "Shopping"
+    assert updated["amount"] == 20.0
+
+    deleted = call_tool(10, "delete_expense", {"expense_id": tesco["id"]})
+    assert deleted["status"] == "deleted"
+    after_del = call_tool(11, "list_expenses", {"month": "2026-12"})
+    assert after_del["count"] == 2
+
+    # 6. log_goal_contribution
+    contrib = call_tool(
+        12,
+        "log_goal_contribution",
+        {
+            "goal_id": goal["id"],
+            "amount": 250.0,
+            "currency": "GBP",
+            "note": "Dec savings",
+            "date": "2026-12-01",
+        },
+    )
+    assert contrib["goal"]["current_gbp"] == 750.0

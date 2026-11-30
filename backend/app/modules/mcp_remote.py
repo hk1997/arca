@@ -2,13 +2,14 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 15 remote Arca tools execute directly in-process against DynamoDB.
+all 21 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
 
 import json
 import secrets
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -17,9 +18,14 @@ from fastapi.responses import JSONResponse
 from app.db import get_item
 from app.deps import AuthContext, _ensure_user_and_household, hash_api_key
 from app.models import (
+    AccountTransactionCreate,
     AccountUpdate,
     CategoryRuleCreate,
+    ExpenseCommitItem,
+    ExpenseCommitRequest,
     ExpenseCreate,
+    ExpenseUpdate,
+    GoalContributionCreate,
     ManualTradeCreate,
     TransferCreate,
 )
@@ -37,11 +43,14 @@ SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-1
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
 SERVER_INSTRUCTIONS = (
-    "Arca is the user's household personal finance & wealth OS (UK/India/US multi-currency: "
-    "GBP, USD, INR). Use these tools to inspect live net worth, cash/property/physical gold "
+    "Arca is the user's household personal finance & wealth OS (UK/India/US/EU multi-currency: "
+    "GBP, USD, INR, EUR). Use these tools to inspect live net worth, cash/property/physical gold "
     "accounts, stock portfolios (Trading 212, Schwab, Morgan Stanley), quant analytics "
     "(TWR, XIRR, PME vs S&P/NASDAQ/FTSE), UK Tax Year ISA/CGT allowances, monthly expenses, "
-    "and financial goals — or to log expenses, transfers, trades, and balance updates."
+    "and financial goals — and to log transactions: single or bulk expenses (with dedup and "
+    "auto-categorization), expense edits/deletions, bank account ledger transactions (income, "
+    "deposits, withdrawals, interest), cross-currency transfers, portfolio trades, goal "
+    "contributions, and balance updates."
 )
 
 
@@ -98,7 +107,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (15 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (21 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -114,6 +123,15 @@ def _write_annotations(idempotent: bool = False) -> dict[str, bool]:
     return {
         "readOnlyHint": False,
         "destructiveHint": False,
+        "idempotentHint": idempotent,
+        "openWorldHint": False,
+    }
+
+
+def _destructive_annotations(idempotent: bool = False) -> dict[str, bool]:
+    return {
+        "readOnlyHint": False,
+        "destructiveHint": True,
         "idempotentHint": idempotent,
         "openWorldHint": False,
     }
@@ -186,6 +204,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": _ro_annotations(),
     },
     {
+        "name": "log_account_transaction",
+        "description": (
+            "Log a ledger transaction (income, salary, interest, deposit, withdrawal, or debit) "
+            "directly onto a bank/savings/liability account and automatically update its balance."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string", "description": "Account ID from list_accounts"},
+                "amount": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Positive transaction amount in the account's currency",
+                },
+                "transaction_type": {
+                    "type": "string",
+                    "enum": ["income", "expense", "transfer_in", "transfer_out"],
+                    "default": "expense",
+                },
+                "category": {
+                    "type": "string",
+                    "default": "General",
+                    "description": "Category e.g. Salary, Interest, Deposit, Bills, Withdrawal",
+                },
+                "description": {"type": "string", "default": ""},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+            },
+            "required": ["account_id", "amount"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
         "name": "log_transfer",
         "description": (
             "Transfer money between two accounts (automatically handles cross-currency conversion)."
@@ -196,8 +246,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "from_account_id": {"type": "string"},
                 "to_account_id": {"type": "string"},
                 "amount": {"type": "number", "exclusiveMinimum": 0},
-                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "GBP",
+                },
                 "note": {"type": "string", "default": ""},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
             },
             "required": ["from_account_id", "to_account_id", "amount"],
         },
@@ -231,20 +286,113 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "add_expense",
-        "description": "Log a new household or personal expense into Arca.",
+        "description": (
+            "Log a new household or personal expense into Arca. If category is omitted, "
+            "automatically matches household regex category rules."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "merchant": {"type": "string"},
                 "amount": {"type": "number", "exclusiveMinimum": 0},
-                "category": {"type": "string", "default": "Outing"},
-                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "category": {
+                    "type": "string",
+                    "description": "Optional category; auto-matched from rules if omitted",
+                },
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "GBP",
+                },
                 "is_joint": {"type": "boolean", "default": True},
                 "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
             },
             "required": ["merchant", "amount"],
         },
         "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "log_expenses_bulk",
+        "description": (
+            "Batch-log multiple expenses in a single call with deterministic deduplication and "
+            "automatic regex category-rule matching."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "merchant": {"type": "string"},
+                            "amount": {"type": "number", "exclusiveMinimum": 0},
+                            "date": {
+                                "type": "string",
+                                "description": "Optional YYYY-MM-DD date (defaults to today)",
+                            },
+                            "category": {
+                                "type": "string",
+                                "description": "Optional category; auto-matched if omitted",
+                            },
+                            "currency": {
+                                "type": "string",
+                                "enum": ["GBP", "USD", "INR", "EUR"],
+                                "default": "GBP",
+                            },
+                            "is_joint": {"type": "boolean", "default": True},
+                        },
+                        "required": ["merchant", "amount"],
+                    },
+                },
+            },
+            "required": ["items"],
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "update_expense",
+        "description": (
+            "Edit or recategorize an existing expense (optionally saving a regex rule for the "
+            "merchant)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "expense_id": {"type": "string", "description": "Expense ID from list_expenses"},
+                "merchant": {"type": "string"},
+                "category": {"type": "string"},
+                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "is_joint": {"type": "boolean"},
+                "save_rule": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Save a regex auto-categorization rule for this merchant",
+                },
+            },
+            "required": ["expense_id"],
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "delete_expense",
+        "description": "Delete an expense by expense_id (e.g. to remove a duplicate or mistake).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "expense_id": {"type": "string", "description": "Expense ID from list_expenses"},
+            },
+            "required": ["expense_id"],
+        },
+        "annotations": _destructive_annotations(idempotent=True),
+    },
+    {
+        "name": "list_category_rules",
+        "description": "List household regex auto-categorization rules for expenses.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": _ro_annotations(),
     },
     {
         "name": "create_category_rule",
@@ -345,8 +493,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["buy", "sell", "deposit", "withdraw", "dividend"],
                 },
-                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "USD"},
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "USD",
+                },
                 "ticker": {"type": "string", "default": ""},
+                "name": {"type": "string", "default": ""},
                 "shares": {"type": "number", "default": 0.0},
                 "price": {"type": "number", "default": 0.0},
                 "total": {"type": "number", "default": 0.0},
@@ -363,6 +516,28 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": _ro_annotations(),
+    },
+    {
+        "name": "log_goal_contribution",
+        "description": (
+            "Record a contribution toward a household financial goal and update its saved amount."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal_id": {"type": "string", "description": "Goal ID from list_goals"},
+                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "GBP",
+                },
+                "note": {"type": "string", "default": ""},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+            },
+            "required": ["goal_id", "amount"],
+        },
+        "annotations": _write_annotations(idempotent=False),
     },
 ]
 
@@ -489,15 +664,33 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             "recent": rows[:limit],
         }
 
+    if name == "log_account_transaction":
+        tx_kwargs: dict[str, Any] = {
+            "amount": float(args["amount"]),
+            "transaction_type": str(args.get("transaction_type") or "expense"),
+            "category": str(args.get("category") or "General"),
+            "description": str(args.get("description") or ""),
+        }
+        if args.get("date"):
+            tx_kwargs["date"] = str(args["date"])
+        return wealth.add_account_transaction(
+            account_id=str(args["account_id"]),
+            payload=AccountTransactionCreate(**tx_kwargs),
+            ctx=ctx,
+        )
+
     if name == "log_transfer":
+        tfr_kwargs: dict[str, Any] = {
+            "from_account_id": str(args["from_account_id"]),
+            "to_account_id": str(args["to_account_id"]),
+            "amount": float(args["amount"]),
+            "currency": str(args.get("currency") or "GBP"),
+            "note": str(args.get("note") or ""),
+        }
+        if args.get("date"):
+            tfr_kwargs["date"] = str(args["date"])
         return wealth.transfer_between_accounts(
-            payload=TransferCreate(
-                from_account_id=str(args["from_account_id"]),
-                to_account_id=str(args["to_account_id"]),
-                amount=float(args["amount"]),
-                currency=str(args.get("currency") or "GBP"),  # type: ignore[arg-type]
-                note=str(args.get("note") or ""),
-            ),
+            payload=TransferCreate(**tfr_kwargs),
             ctx=ctx,
         )
 
@@ -535,16 +728,70 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         }
 
     if name == "add_expense":
+        merchant = str(args["merchant"]).strip()
+        raw_cat = str(args.get("category") or "").strip()
+        if not raw_cat:
+            rules = expenses.list_category_rules(ctx=ctx)
+            raw_cat = expenses._match_rule(merchant, rules) or "Uncategorized"
         exp_kwargs: dict[str, Any] = {
-            "merchant": str(args["merchant"]),
+            "merchant": merchant,
             "amount": float(args["amount"]),
-            "category": str(args.get("category") or "Outing"),
+            "category": raw_cat,
             "currency": str(args.get("currency") or "GBP"),
             "is_joint": bool(args.get("is_joint", True)),
         }
         if args.get("date"):
             exp_kwargs["date"] = str(args["date"])
         return expenses.create_expense(payload=ExpenseCreate(**exp_kwargs), ctx=ctx)
+
+    if name == "log_expenses_bulk":
+        raw_items = args.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("Provide a non-empty items array")
+        if len(raw_items) > 200:
+            raise ValueError("Maximum 200 items per bulk call")
+        today = datetime.now(UTC).strftime("%Y-%m-%d")
+        commit_items: list[ExpenseCommitItem] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                raise ValueError("Each item must be an object")
+            commit_items.append(
+                ExpenseCommitItem(
+                    date=str(entry.get("date") or today),
+                    merchant=str(entry["merchant"]).strip(),
+                    amount=float(entry["amount"]),
+                    currency=str(entry.get("currency") or "GBP"),  # type: ignore[arg-type]
+                    category=str(entry.get("category") or "Uncategorized").strip()
+                    or "Uncategorized",
+                    is_joint=bool(entry.get("is_joint", True)),
+                )
+            )
+        return expenses.commit_previewed_expenses(
+            payload=ExpenseCommitRequest(items=commit_items),
+            ctx=ctx,
+        )
+
+    if name == "update_expense":
+        upd_kwargs: dict[str, Any] = {"save_rule": bool(args.get("save_rule", False))}
+        if args.get("merchant") is not None:
+            upd_kwargs["merchant"] = str(args["merchant"])
+        if args.get("category") is not None:
+            upd_kwargs["category"] = str(args["category"])
+        if args.get("amount") is not None:
+            upd_kwargs["amount"] = float(args["amount"])
+        if args.get("is_joint") is not None:
+            upd_kwargs["is_joint"] = bool(args["is_joint"])
+        return expenses.update_expense(
+            expense_id=str(args["expense_id"]),
+            payload=ExpenseUpdate(**upd_kwargs),
+            ctx=ctx,
+        )
+
+    if name == "delete_expense":
+        return expenses.delete_expense(expense_id=str(args["expense_id"]), ctx=ctx)
+
+    if name == "list_category_rules":
+        return expenses.list_category_rules(ctx=ctx)
 
     if name == "create_category_rule":
         return expenses.create_category_rule(
@@ -603,6 +850,7 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             "action": str(args["action"]),
             "currency": str(args.get("currency") or "USD"),
             "ticker": str(args.get("ticker") or ""),
+            "name": str(args.get("name") or ""),
             "shares": float(args.get("shares") or 0.0),
             "price": float(args.get("price") or 0.0),
             "total": float(args.get("total") or 0.0),
@@ -617,6 +865,20 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
 
     if name == "list_goals":
         return goals.list_goals(ctx=ctx)
+
+    if name == "log_goal_contribution":
+        contrib_kwargs: dict[str, Any] = {
+            "amount": float(args["amount"]),
+            "currency": str(args.get("currency") or "GBP"),
+            "note": str(args.get("note") or ""),
+        }
+        if args.get("date"):
+            contrib_kwargs["date"] = str(args["date"])
+        return goals.add_goal_contribution(
+            goal_id=str(args["goal_id"]),
+            payload=GoalContributionCreate(**contrib_kwargs),
+            ctx=ctx,
+        )
 
     raise KeyError(f"Unknown tool: {name}")
 

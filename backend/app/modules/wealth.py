@@ -298,7 +298,7 @@ def add_account_transaction(
     acc["balance"] = round(float(acc.get("balance", 0.0)) + signed_amount, 2)
     acc["updated_at"] = utc_now_iso()
     put_item(acc)
-    return tx_item
+    return {**tx_item, "account_balance": acc["balance"]}
 
 
 def _statement_dedup_key(date_str: str, raw_desc: str, amount: float, seq: int) -> str:
