@@ -392,7 +392,7 @@ export function QuickAddSheet() {
               </div>
 
               <label className="flex items-center justify-between rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm">
-                <span className="text-[#98a4b5]">Split as Joint Household Expense</span>
+                <span className="text-[#98a4b5]">Joint Payment (Household)</span>
                 <input
                   type="checkbox"
                   checked={isJoint}

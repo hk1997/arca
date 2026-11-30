@@ -26,7 +26,7 @@ describe('Arca Interactive Mock', () => {
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Spend' })[0])
     expect(screen.getByText(/Uncategorized Triage/i)).toBeInTheDocument()
-    expect(screen.getByText(/Joint Spend Split/i)).toBeInTheDocument()
+    expect(screen.getByText(/Joint vs Individual Payments/i)).toBeInTheDocument()
 
     const triageShoppingBtn = screen.getAllByRole('button', { name: 'Shopping' })[0]
     fireEvent.click(triageShoppingBtn)

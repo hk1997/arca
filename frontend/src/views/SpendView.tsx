@@ -54,8 +54,6 @@ export function SpendView() {
     budget,
     currency,
     scope,
-    userName,
-    householdMembers,
     categorizeExpense,
     updateExpense,
     deleteExpense,
@@ -215,42 +213,35 @@ export function SpendView() {
     return [...map.entries()].sort((a, b) => b[1] - a[1])
   }, [monthFiltered])
 
-  // Couple Joint Split / Settlement for selected month
-  const jointSettlement = useMemo(() => {
-    if (scope !== 'household') return null
-    const jointRows = expenses.filter((e) => e.month === month && !e.uncategorized && e.isJoint)
-    if (jointRows.length === 0) return null
-    let mePaidGbp = 0
-    let partnerPaidGbp = 0
-    let partnerLabel = 'Partner'
-    const myFirst = userName.trim().split(/\s+/)[0] || 'You'
-    for (const m of householdMembers) {
-      const first = (m.name || m.email || '').trim().split(/\s+/)[0]
-      if (first && first.toLowerCase() !== myFirst.toLowerCase()) {
-        partnerLabel = first
-        break
+  // Joint vs Individual payments breakdown for selected month
+  const paymentBreakdown = useMemo(() => {
+    const monthRows = expenses.filter((e) => e.month === month && !e.uncategorized)
+    if (monthRows.length === 0) return null
+    let jointGbp = 0
+    let jointCount = 0
+    let individualGbp = 0
+    let individualCount = 0
+    for (const e of monthRows) {
+      if (e.isJoint) {
+        jointGbp += e.amountGbp
+        jointCount += 1
+      } else {
+        individualGbp += e.amountGbp
+        individualCount += 1
       }
     }
-    for (const e of jointRows) {
-      if (e.owner === 'me') mePaidGbp += e.amountGbp
-      else {
-        partnerPaidGbp += e.amountGbp
-        if (e.ownerName) partnerLabel = e.ownerName
-      }
-    }
-    const totalJoint = mePaidGbp + partnerPaidGbp
-    const fairHalf = totalJoint / 2
-    const diffGbp = mePaidGbp - fairHalf // >0 means partner owes me; <0 means I owe partner
+    const total = jointGbp + individualGbp
+    const jointPct = total > 0 ? Math.round((jointGbp / total) * 100) : 0
+    const individualPct = total > 0 ? 100 - jointPct : 0
     return {
-      meLabel: myFirst,
-      partnerLabel,
-      mePaidGbp,
-      partnerPaidGbp,
-      totalJoint,
-      diffGbp,
-      count: jointRows.length,
+      jointGbp,
+      jointCount,
+      jointPct,
+      individualGbp,
+      individualCount,
+      individualPct,
     }
-  }, [expenses, month, scope, userName, householdMembers])
+  }, [expenses, month])
 
   // Multi-month Trends Analytics
   const trendsData = useMemo(() => {
@@ -687,39 +678,49 @@ export function SpendView() {
             </div>
           </section>
 
-          {/* Couple Joint Split / Settlement Card */}
-          {jointSettlement && (
+          {/* Joint vs Individual Payments Card */}
+          {paymentBreakdown && (
             <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#f3f5f7]">
                   <Scale className="h-3.5 w-3.5 text-[#38bdf8]" />
-                  Joint Spend Split · {jointSettlement.count} shared items
+                  Joint vs Individual Payments
                 </div>
-                <span className="rounded-full bg-[#38bdf8]/15 px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-[#38bdf8]">
-                  {Math.abs(jointSettlement.diffGbp) < 1
-                    ? 'Even 50/50'
-                    : jointSettlement.diffGbp > 0
-                      ? `${jointSettlement.partnerLabel} owes ${jointSettlement.meLabel} ${formatMoney(convertCurrency(jointSettlement.diffGbp, 'GBP', currency), currency)}`
-                      : `${jointSettlement.meLabel} owes ${jointSettlement.partnerLabel} ${formatMoney(convertCurrency(Math.abs(jointSettlement.diffGbp), 'GBP', currency), currency)}`}
+                <span className="text-[11px] tabular-nums text-[#98a4b5]">
+                  {paymentBreakdown.jointPct}% joint · {paymentBreakdown.individualPct}% individual
                 </span>
+              </div>
+              <div className="mt-2.5 flex h-1.5 overflow-hidden rounded-full bg-[#171d26]">
+                <div
+                  className="bg-[#38bdf8] transition-all"
+                  style={{ width: `${paymentBreakdown.jointPct}%` }}
+                />
+                <div
+                  className="bg-[#22c58b] transition-all"
+                  style={{ width: `${paymentBreakdown.individualPct}%` }}
+                />
               </div>
               <div className="mt-2.5 grid grid-cols-2 gap-2.5 text-xs tabular-nums">
                 <div className="rounded-lg bg-[#090b0e] px-3 py-2">
-                  <span className="text-[11px] text-[#687588]">{jointSettlement.meLabel} paid</span>
+                  <div className="flex items-center justify-between text-[11px] text-[#687588]">
+                    <span className="text-[#38bdf8]">Joint Payments</span>
+                    <span>{paymentBreakdown.jointCount} items</span>
+                  </div>
                   <p className="mt-0.5 font-semibold text-[#f3f5f7]">
                     {formatMoney(
-                      convertCurrency(jointSettlement.mePaidGbp, 'GBP', currency),
+                      convertCurrency(paymentBreakdown.jointGbp, 'GBP', currency),
                       currency,
                     )}
                   </p>
                 </div>
                 <div className="rounded-lg bg-[#090b0e] px-3 py-2">
-                  <span className="text-[11px] text-[#687588]">
-                    {jointSettlement.partnerLabel} paid
-                  </span>
+                  <div className="flex items-center justify-between text-[11px] text-[#687588]">
+                    <span className="text-[#22c58b]">Individual Payments</span>
+                    <span>{paymentBreakdown.individualCount} items</span>
+                  </div>
                   <p className="mt-0.5 font-semibold text-[#f3f5f7]">
                     {formatMoney(
-                      convertCurrency(jointSettlement.partnerPaidGbp, 'GBP', currency),
+                      convertCurrency(paymentBreakdown.individualGbp, 'GBP', currency),
                       currency,
                     )}
                   </p>
