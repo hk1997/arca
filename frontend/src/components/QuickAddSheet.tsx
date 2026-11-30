@@ -1,7 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ArrowRightLeft, ReceiptText, Target, X } from 'lucide-react'
+import {
+  ArrowRightLeft,
+  Brain,
+  CheckSquare,
+  Dumbbell,
+  ReceiptText,
+  Target,
+  X,
+} from 'lucide-react'
 import { CURRENCY_SYMBOL } from '../data/mockData'
-import { useArca } from '../state/arcaStore'
+import { type QuickAddMode, useArca } from '../state/arcaStore'
 
 export function QuickAddSheet() {
   const {
@@ -15,9 +23,10 @@ export function QuickAddSheet() {
     addExpense,
     addTransfer,
     addGoalContribution,
+    upsertBrainItem,
   } = useArca()
 
-  const [mode, setMode] = useState<'expense' | 'transfer' | 'goal'>(quickAddMode)
+  const [mode, setMode] = useState<QuickAddMode>(quickAddMode)
   const [amount, setAmount] = useState('')
   const [merchant, setMerchant] = useState('')
   const [category, setCategory] = useState('Groceries')
@@ -26,6 +35,16 @@ export function QuickAddSheet() {
   const [fromId, setFromId] = useState('')
   const [toId, setToId] = useState('')
   const [goalId, setGoalId] = useState('')
+  // Second Brain quick capture state
+  const [brainTitle, setBrainTitle] = useState('')
+  const [brainNotes, setBrainNotes] = useState('')
+  const [brainTags, setBrainTags] = useState('')
+  const [brainDate, setBrainDate] = useState('')
+  const [brainPinned, setBrainPinned] = useState(false)
+  const [brainShared, setBrainShared] = useState(false)
+  const [brainDuration, setBrainDuration] = useState('45')
+  const [brainWorkoutType, setBrainWorkoutType] = useState('strength')
+  const [brainPriority, setBrainPriority] = useState<'low' | 'medium' | 'high'>('medium')
 
   // Fix stale-state bug: always sync mode & valid account/goal IDs when sheet opens or data refreshes
   useEffect(() => {
@@ -41,21 +60,65 @@ export function QuickAddSheet() {
 
   if (!quickAddOpen) return null
 
+  const isBrainMode = mode === 'todo' || mode === 'workout' || mode === 'memory'
+
   const selectedGoal = goals.find((g) => g.id === goalId)
   const isSelectedGoalLinked =
     selectedGoal &&
     ((selectedGoal.linkedAccountIds?.length ?? 0) > 0 ||
       (selectedGoal.linkedPortfolioIds?.length ?? 0) > 0)
 
-  const canSubmit =
-    mode === 'expense' ||
-    (mode === 'transfer' && accounts.length >= 2 && Boolean(fromId) && Boolean(toId) && fromId !== toId) ||
-    (mode === 'goal' && goals.length > 0 && Boolean(goalId))
+  const canSubmit = isBrainMode
+    ? Boolean(brainTitle.trim())
+    : mode === 'expense' ||
+      (mode === 'transfer' &&
+        accounts.length >= 2 &&
+        Boolean(fromId) &&
+        Boolean(toId) &&
+        fromId !== toId) ||
+      (mode === 'goal' && goals.length > 0 && Boolean(goalId))
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
+    if (!canSubmit) return
+
+    if (isBrainMode) {
+      const tags = brainTags
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean)
+      const metadata: Record<string, unknown> =
+        mode === 'todo'
+          ? { priority: brainPriority }
+          : mode === 'workout'
+            ? {
+                workout_type: brainWorkoutType,
+                duration_min: Number(brainDuration) > 0 ? Number(brainDuration) : undefined,
+              }
+            : {}
+      void upsertBrainItem({
+        type: mode,
+        title: brainTitle.trim(),
+        content: brainNotes.trim(),
+        date:
+          brainDate.trim() || (mode === 'workout' ? new Date().toISOString().slice(0, 10) : null),
+        pinned: mode === 'memory' ? brainPinned : false,
+        tags,
+        visibility: brainShared ? 'household' : 'solo',
+        metadata,
+      })
+      setBrainTitle('')
+      setBrainNotes('')
+      setBrainTags('')
+      setBrainDate('')
+      setBrainPinned(false)
+      setBrainShared(false)
+      closeQuickAdd()
+      return
+    }
+
     const num = Number(amount)
-    if (!Number.isFinite(num) || num <= 0 || !canSubmit) return
+    if (!Number.isFinite(num) || num <= 0) return
 
     if (mode === 'expense') {
       const finalCategory = customCategory.trim() || category
@@ -92,13 +155,16 @@ export function QuickAddSheet() {
           </button>
         </div>
 
-        {/* Mode Switcher */}
+        {/* Mode Switcher (Finance + Second Brain) */}
         <div className="mt-4 grid grid-cols-3 gap-1.5 rounded-xl bg-[#090b0e] p-1">
           {(
             [
               { id: 'expense', label: 'Expense', icon: ReceiptText },
               { id: 'transfer', label: 'Transfer', icon: ArrowRightLeft },
               { id: 'goal', label: 'Goal', icon: Target },
+              { id: 'todo', label: 'Todo', icon: CheckSquare },
+              { id: 'workout', label: 'Workout', icon: Dumbbell },
+              { id: 'memory', label: 'Memory', icon: Brain },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button
@@ -116,29 +182,168 @@ export function QuickAddSheet() {
         </div>
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
-          {/* Amount Input */}
-          <div>
-            <label htmlFor="qa-amount" className="block text-xs font-medium text-[#98a4b5]">
-              Amount ({currency})
-            </label>
-            <div className="mt-1.5 flex items-center rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 focus-within:border-[#22c58b]">
-              <span className="mr-2 text-lg font-semibold text-[#687588]">
-                {CURRENCY_SYMBOL[currency]}
-              </span>
-              <input
-                id="qa-amount"
-                type="number"
-                inputMode="decimal"
-                step="0.01"
-                min="0.01"
-                required
-                placeholder="0.00"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                className="w-full bg-transparent text-2xl font-semibold tabular-nums text-[#f3f5f7] outline-none placeholder:text-[#455061]"
-              />
+          {/* Amount Input (Finance modes only) */}
+          {!isBrainMode && (
+            <div>
+              <label htmlFor="qa-amount" className="block text-xs font-medium text-[#98a4b5]">
+                Amount ({currency})
+              </label>
+              <div className="mt-1.5 flex items-center rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 focus-within:border-[#22c58b]">
+                <span className="mr-2 text-lg font-semibold text-[#687588]">
+                  {CURRENCY_SYMBOL[currency]}
+                </span>
+                <input
+                  id="qa-amount"
+                  type="number"
+                  inputMode="decimal"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  placeholder="0.00"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  className="w-full bg-transparent text-2xl font-semibold tabular-nums text-[#f3f5f7] outline-none placeholder:text-[#455061]"
+                />
+              </div>
             </div>
-          </div>
+          )}
+
+          {isBrainMode && (
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="qa-brain-title" className="block text-xs font-medium text-[#98a4b5]">
+                  {mode === 'todo' ? 'Task' : mode === 'workout' ? 'Workout Title' : 'Memory Title'}
+                </label>
+                <input
+                  id="qa-brain-title"
+                  type="text"
+                  required
+                  placeholder={
+                    mode === 'todo'
+                      ? 'e.g. Renew passport, Book MOT'
+                      : mode === 'workout'
+                        ? 'e.g. Push Day, 5K Run'
+                        : 'e.g. Wi-Fi password, Coffee preference'
+                  }
+                  value={brainTitle}
+                  onChange={(e) => setBrainTitle(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="qa-brain-notes" className="block text-xs font-medium text-[#98a4b5]">
+                  Details / Notes
+                </label>
+                <textarea
+                  id="qa-brain-notes"
+                  rows={2}
+                  placeholder={
+                    mode === 'workout'
+                      ? 'e.g. Bench 3x8 @ 72.5kg, felt strong'
+                      : 'Optional details for Gemini to recall...'
+                  }
+                  value={brainNotes}
+                  onChange={(e) => setBrainNotes(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2 text-sm text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+
+              {mode === 'todo' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#98a4b5]">Due Date</label>
+                    <input
+                      type="date"
+                      value={brainDate}
+                      onChange={(e) => setBrainDate(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs text-[#f3f5f7]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#98a4b5]">Priority</label>
+                    <select
+                      value={brainPriority}
+                      onChange={(e) =>
+                        setBrainPriority(e.target.value as 'low' | 'medium' | 'high')
+                      }
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs text-[#f3f5f7]"
+                    >
+                      <option value="high">High</option>
+                      <option value="medium">Medium</option>
+                      <option value="low">Low</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {mode === 'workout' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#98a4b5]">Type</label>
+                    <select
+                      value={brainWorkoutType}
+                      onChange={(e) => setBrainWorkoutType(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs capitalize text-[#f3f5f7]"
+                    >
+                      <option value="strength">Strength</option>
+                      <option value="run">Run</option>
+                      <option value="cardio">Cardio</option>
+                      <option value="mobility">Mobility</option>
+                      <option value="sport">Sport</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#98a4b5]">Duration (min)</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={brainDuration}
+                      onChange={(e) => setBrainDuration(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs text-[#f3f5f7]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="qa-brain-tags" className="block text-xs font-medium text-[#98a4b5]">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  id="qa-brain-tags"
+                  type="text"
+                  placeholder="e.g. gym, travel, admin"
+                  value={brainTags}
+                  onChange={(e) => setBrainTags(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-xs text-[#f3f5f7] outline-none focus:border-[#22c58b]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 text-xs">
+                <label className="flex items-center gap-2 text-[#98a4b5]">
+                  <input
+                    type="checkbox"
+                    checked={brainShared}
+                    onChange={(e) => setBrainShared(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#22c58b]"
+                  />
+                  Share with Household
+                </label>
+                {mode === 'memory' && (
+                  <label className="flex items-center gap-2 text-[#98a4b5]">
+                    <input
+                      type="checkbox"
+                      checked={brainPinned}
+                      onChange={(e) => setBrainPinned(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#38bdf8]"
+                    />
+                    Pin for Gemini
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
 
           {mode === 'expense' && (
             <>
@@ -307,7 +512,13 @@ export function QuickAddSheet() {
               ? 'Save Expense'
               : mode === 'transfer'
                 ? 'Log Transfer'
-                : 'Add Contribution'}
+                : mode === 'goal'
+                  ? 'Add Contribution'
+                  : mode === 'todo'
+                    ? 'Add Todo'
+                    : mode === 'workout'
+                      ? 'Log Workout'
+                      : 'Save Memory'}
           </button>
         </form>
       </div>

@@ -3,17 +3,24 @@ import {
   type AccountItem,
   type AccountTransaction,
   type AutomationJob,
+  type BrainItem,
+  type BrainItemType,
+  type BrainStatus,
+  type BrainVisibility,
+  type BrainWorkoutStats,
   type CategoryRule,
   type CommodityPriceMap,
   type CommodityType,
   type CurrencyCode,
   DEFAULT_COMMODITY_PRICES,
+  EMPTY_WORKOUT_STATS,
   type ExpenseItem,
   type FinancialGoal,
   type GoalLinkedSource,
   INITIAL_ACCOUNT_TXNS,
   INITIAL_ACCOUNTS,
   INITIAL_AUTOMATIONS,
+  INITIAL_BRAIN_ITEMS,
   INITIAL_EXPENSES,
   INITIAL_GOALS,
   INITIAL_HOLDINGS,
@@ -65,7 +72,156 @@ export interface SyncedPortfolioAccount {
   pnlPct: number
 }
 
-const VALID_TABS: TabId[] = ['home', 'wealth', 'spend', 'invest', 'hub']
+export type QuickAddMode = 'expense' | 'transfer' | 'goal' | 'todo' | 'workout' | 'memory'
+
+export interface BrainUpsertInput {
+  id?: string
+  type: BrainItemType
+  title: string
+  content?: string
+  status?: BrainStatus
+  date?: string | null
+  pinned?: boolean
+  tags?: string[]
+  searchKeywords?: string[]
+  visibility?: BrainVisibility
+  metadata?: Record<string, unknown>
+}
+
+export interface BrainPatchInput {
+  type?: BrainItemType
+  title?: string
+  content?: string
+  status?: BrainStatus
+  date?: string | null
+  pinned?: boolean
+  tags?: string[]
+  searchKeywords?: string[]
+  visibility?: BrainVisibility
+  metadata?: Record<string, unknown>
+}
+
+interface RawBrainItem {
+  id: string
+  type: BrainItemType
+  title: string
+  content?: string
+  status?: BrainStatus
+  date?: string | null
+  pinned?: boolean
+  tags?: string[]
+  search_keywords?: string[]
+  visibility?: BrainVisibility
+  source?: 'web' | 'gemini' | 'cli' | 'mcp'
+  metadata?: Record<string, unknown>
+  owner_id?: string
+  created_at?: string
+  updated_at?: string
+  completed_at?: string
+}
+
+function mapRawBrainItem(raw: RawBrainItem): BrainItem {
+  return {
+    id: raw.id,
+    type: raw.type || 'memory',
+    title: raw.title || '',
+    content: raw.content || '',
+    status: raw.status || (raw.type === 'todo' ? 'open' : 'active'),
+    date: raw.date ?? null,
+    pinned: Boolean(raw.pinned),
+    tags: Array.isArray(raw.tags) ? raw.tags : [],
+    searchKeywords: Array.isArray(raw.search_keywords) ? raw.search_keywords : [],
+    visibility: raw.visibility || 'solo',
+    source: raw.source || 'web',
+    metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+    ownerId: raw.owner_id,
+    createdAt: raw.created_at,
+    updatedAt: raw.updated_at,
+    completedAt: raw.completed_at,
+  }
+}
+
+function computeDemoWorkoutStats(items: BrainItem[]): BrainWorkoutStats {
+  const workouts = items.filter((i) => i.type === 'workout' && i.status !== 'archived')
+  if (workouts.length === 0) return EMPTY_WORKOUT_STATS
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const dayMs = 86_400_000
+  const todayTs = Date.parse(todayIso)
+  const cut7 = new Date(todayTs - 6 * dayMs).toISOString().slice(0, 10)
+  const cut30 = new Date(todayTs - 29 * dayMs).toISOString().slice(0, 10)
+  const dateSet = new Set<string>()
+  let w7 = 0
+  let w30 = 0
+  const prMap = new Map<
+    string,
+    {
+      exercise: string
+      max_weight_kg?: number | null
+      best_reps?: number | null
+      best_sets?: number | null
+      max_distance_km?: number | null
+      sessions: number
+      last_date: string
+    }
+  >()
+  for (const w of workouts) {
+    const d = (w.date || '').slice(0, 10)
+    if (d) dateSet.add(d)
+    if (d >= cut7) w7 += 1
+    if (d >= cut30) w30 += 1
+    const exs = Array.isArray(w.metadata?.exercises)
+      ? (w.metadata.exercises as Array<Record<string, unknown>>)
+      : []
+    for (const ex of exs) {
+      const name = String(ex.name || '').trim()
+      if (!name) continue
+      const key = name.toLowerCase()
+      const wt = typeof ex.weight_kg === 'number' ? ex.weight_kg : null
+      const dist = typeof ex.distance_km === 'number' ? ex.distance_km : null
+      const reps = typeof ex.reps === 'number' ? ex.reps : null
+      const sets = typeof ex.sets === 'number' ? ex.sets : null
+      const prev = prMap.get(key)
+      if (!prev) {
+        prMap.set(key, {
+          exercise: name,
+          max_weight_kg: wt,
+          best_reps: reps,
+          best_sets: sets,
+          max_distance_km: dist,
+          sessions: 1,
+          last_date: d,
+        })
+      } else {
+        prev.sessions += 1
+        if (d > prev.last_date) prev.last_date = d
+        if (wt !== null && (prev.max_weight_kg == null || wt > prev.max_weight_kg)) {
+          prev.max_weight_kg = wt
+          prev.best_reps = reps
+          prev.best_sets = sets
+        }
+        if (dist !== null && (prev.max_distance_km == null || dist > prev.max_distance_km)) {
+          prev.max_distance_km = dist
+        }
+      }
+    }
+  }
+  let currentStreak = 0
+  let cursor = dateSet.has(todayIso) ? todayTs : todayTs - dayMs
+  while (dateSet.has(new Date(cursor).toISOString().slice(0, 10))) {
+    currentStreak += 1
+    cursor -= dayMs
+  }
+  return {
+    total_workouts: workouts.length,
+    workouts_7d: w7,
+    workouts_30d: w30,
+    current_streak_days: currentStreak,
+    best_streak_days: Math.max(currentStreak, dateSet.size > 0 ? 1 : 0),
+    exercise_prs: [...prMap.values()].sort((a, b) => b.sessions - a.sessions).slice(0, 12),
+  }
+}
+
+const VALID_TABS: TabId[] = ['home', 'wealth', 'spend', 'invest', 'brain', 'hub']
 
 function readUrlState(): { tab: TabId; port: string } {
   if (typeof window === 'undefined') return { tab: 'home', port: 'all' }
@@ -124,9 +280,16 @@ interface ArcaContextValue {
   scope: ViewScope
   setScope: (s: ViewScope) => void
   quickAddOpen: boolean
-  openQuickAdd: (initialMode?: 'expense' | 'transfer' | 'goal') => void
+  openQuickAdd: (initialMode?: QuickAddMode) => void
   closeQuickAdd: () => void
-  quickAddMode: 'expense' | 'transfer' | 'goal'
+  quickAddMode: QuickAddMode
+  brainItems: BrainItem[]
+  brainWorkoutStats: BrainWorkoutStats
+  brainLoading: boolean
+  loadBrain: () => Promise<void>
+  upsertBrainItem: (input: BrainUpsertInput) => Promise<BrainItem | null>
+  patchBrainItem: (itemId: string, patch: BrainPatchInput) => Promise<void>
+  deleteBrainItem: (itemId: string) => Promise<void>
   accounts: AccountItem[]
   allAccounts: AccountItem[]
   syncedEquityPortfolios: SyncedPortfolioAccount[]
@@ -293,7 +456,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [currency, setCurrency] = useState<CurrencyCode>('GBP')
   const [scope, setScope] = useState<ViewScope>('household')
   const [quickAddOpen, setQuickAddOpen] = useState(false)
-  const [quickAddMode, setQuickAddMode] = useState<'expense' | 'transfer' | 'goal'>('expense')
+  const [quickAddMode, setQuickAddMode] = useState<QuickAddMode>('expense')
+  const [brainItems, setBrainItems] = useState<BrainItem[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_BRAIN_ITEMS,
+  )
+  const [brainWorkoutStats, setBrainWorkoutStats] = useState<BrainWorkoutStats>(() =>
+    initialMode === 'live' ? EMPTY_WORKOUT_STATS : computeDemoWorkoutStats(INITIAL_BRAIN_ITEMS),
+  )
+  const [brainLoading, setBrainLoading] = useState(false)
 
   // Never seed live signed-in sessions with dummy/demo data
   const [accounts, setAccounts] = useState<AccountItem[]>(() =>
@@ -680,6 +850,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setRawGoals([])
     setRules([])
     setAutomations([])
+    setBrainItems([])
+    setBrainWorkoutStats(EMPTY_WORKOUT_STATS)
     setUserName(newSession.email?.split('@')[0] || 'Account')
     setMode('live')
     setAuthenticated(true)
@@ -694,6 +866,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setHoldings(INITIAL_HOLDINGS)
     setRawGoals(INITIAL_GOALS)
     setAutomations(INITIAL_AUTOMATIONS)
+    setBrainItems(INITIAL_BRAIN_ITEMS)
+    setBrainWorkoutStats(computeDemoWorkoutStats(INITIAL_BRAIN_ITEMS))
     setUserName('Demo User')
     setMode('demo')
     setAuthenticated(true)
@@ -838,7 +1012,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     })
   }, [rawGoals, nonBrokerageAccounts, portfolios, allPortfolioValuesGbp])
 
-  const openQuickAdd = (initialMode: 'expense' | 'transfer' | 'goal' = 'expense') => {
+  const openQuickAdd = (initialMode: QuickAddMode = 'expense') => {
     setQuickAddMode(initialMode)
     setQuickAddOpen(true)
   }
@@ -1875,6 +2049,179 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const loadBrain = useCallback(async (): Promise<void> => {
+    if (mode !== 'live') {
+      setBrainWorkoutStats(computeDemoWorkoutStats(brainItems))
+      return
+    }
+    setBrainLoading(true)
+    try {
+      const [itemsRes, briefRes] = await Promise.all([
+        apiFetch<{ count: number; items: RawBrainItem[] }>(
+          `/api/v1/brain/items?scope=${encodeURIComponent(scope)}&limit=200`,
+        ),
+        apiFetch<{ workout_stats?: BrainWorkoutStats }>(
+          `/api/v1/brain/briefing?scope=${encodeURIComponent(scope)}`,
+        ),
+      ])
+      const mapped = (itemsRes.items || []).map(mapRawBrainItem)
+      setBrainItems(mapped)
+      setBrainWorkoutStats(briefRes.workout_stats ?? computeDemoWorkoutStats(mapped))
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load Second Brain')
+    } finally {
+      setBrainLoading(false)
+    }
+  }, [mode, scope, showToast, brainItems])
+
+  useEffect(() => {
+    if (mode === 'live' && authenticated && activeTab === 'brain') {
+      void loadBrain()
+    }
+    // Only refetch automatically on tab switch, scope change, or auth mode change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, authenticated, activeTab, scope])
+
+  const upsertBrainItem = async (input: BrainUpsertInput): Promise<BrainItem | null> => {
+    const title = input.title.trim()
+    if (!title) return null
+    if (mode === 'live') {
+      return trackAction(
+        input.id ? 'Updating Brain entry...' : 'Saving to Brain...',
+        async () => {
+          const saved = await apiFetch<RawBrainItem>('/api/v1/brain/items', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: input.id,
+              type: input.type,
+              title,
+              content: input.content ?? '',
+              status: input.status,
+              date: input.date ?? undefined,
+              pinned: Boolean(input.pinned),
+              tags: input.tags ?? [],
+              search_keywords: input.searchKeywords ?? [],
+              visibility: input.visibility ?? 'solo',
+              source: 'web',
+              metadata: input.metadata ?? {},
+            }),
+          })
+          const mapped = mapRawBrainItem(saved)
+          setBrainItems((prev) => {
+            const exists = prev.some((i) => i.id === mapped.id)
+            const next = exists ? prev.map((i) => (i.id === mapped.id ? mapped : i)) : [mapped, ...prev]
+            setBrainWorkoutStats(computeDemoWorkoutStats(next))
+            return next
+          })
+          return mapped
+        },
+        input.id ? 'Updated Brain entry' : 'Saved to Second Brain',
+      )
+    }
+
+    const nowIso = new Date().toISOString()
+    const itemId = input.id || `br_local_${Date.now().toString(36)}`
+    const nextItem: BrainItem = {
+      id: itemId,
+      type: input.type,
+      title,
+      content: input.content ?? '',
+      status: input.status || (input.type === 'todo' ? 'open' : 'active'),
+      date: input.date ?? (input.type === 'workout' ? nowIso.slice(0, 10) : null),
+      pinned: Boolean(input.pinned),
+      tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+      searchKeywords: (input.searchKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean),
+      visibility: input.visibility ?? 'solo',
+      source: 'web',
+      metadata: input.metadata ?? {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    setBrainItems((prev) => {
+      const exists = prev.some((i) => i.id === itemId)
+      const next = exists ? prev.map((i) => (i.id === itemId ? nextItem : i)) : [nextItem, ...prev]
+      setBrainWorkoutStats(computeDemoWorkoutStats(next))
+      return next
+    })
+    showToast('success', input.id ? 'Updated Brain entry' : 'Saved to Second Brain')
+    return nextItem
+  }
+
+  const patchBrainItem = async (itemId: string, patch: BrainPatchInput): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Updating Brain entry...',
+        async () => {
+          const body: Record<string, unknown> = {}
+          if (patch.type !== undefined) body.type = patch.type
+          if (patch.title !== undefined) body.title = patch.title
+          if (patch.content !== undefined) body.content = patch.content
+          if (patch.status !== undefined) body.status = patch.status
+          if (patch.date !== undefined) body.date = patch.date
+          if (patch.pinned !== undefined) body.pinned = patch.pinned
+          if (patch.tags !== undefined) body.tags = patch.tags
+          if (patch.searchKeywords !== undefined) body.search_keywords = patch.searchKeywords
+          if (patch.visibility !== undefined) body.visibility = patch.visibility
+          if (patch.metadata !== undefined) body.metadata = patch.metadata
+
+          const updated = await apiFetch<RawBrainItem>(`/api/v1/brain/items/${itemId}`, {
+            method: 'PATCH',
+            body: JSON.stringify(body),
+          })
+          const mapped = mapRawBrainItem(updated)
+          setBrainItems((prev) => {
+            const next = prev.map((i) => (i.id === mapped.id ? mapped : i))
+            setBrainWorkoutStats(computeDemoWorkoutStats(next))
+            return next
+          })
+        },
+        'Saved',
+      )
+      return
+    }
+
+    setBrainItems((prev) => {
+      const next = prev.map((i) => {
+        if (i.id !== itemId) return i
+        return {
+          ...i,
+          ...patch,
+          tags: patch.tags ?? i.tags,
+          searchKeywords: patch.searchKeywords ?? i.searchKeywords,
+          metadata: patch.metadata ? { ...i.metadata, ...patch.metadata } : i.metadata,
+          updatedAt: new Date().toISOString(),
+        }
+      })
+      setBrainWorkoutStats(computeDemoWorkoutStats(next))
+      return next
+    })
+  }
+
+  const deleteBrainItem = async (itemId: string): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Deleting Brain entry...',
+        async () => {
+          await apiFetch(`/api/v1/brain/items/${itemId}`, { method: 'DELETE' })
+          setBrainItems((prev) => {
+            const next = prev.filter((i) => i.id !== itemId)
+            setBrainWorkoutStats(computeDemoWorkoutStats(next))
+            return next
+          })
+        },
+        'Deleted from Brain',
+      )
+      return
+    }
+
+    setBrainItems((prev) => {
+      const next = prev.filter((i) => i.id !== itemId)
+      setBrainWorkoutStats(computeDemoWorkoutStats(next))
+      return next
+    })
+    showToast('success', 'Deleted from Brain')
+  }
+
   const availableCategories = useMemo(() => {
     const counts = new Map<string, number>()
     for (const e of expenses) {
@@ -1937,6 +2284,16 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         openQuickAdd,
         closeQuickAdd,
         quickAddMode,
+        brainItems:
+          scope === 'household'
+            ? brainItems
+            : brainItems.filter((i) => i.visibility === 'solo' || mode === 'live'),
+        brainWorkoutStats,
+        brainLoading,
+        loadBrain,
+        upsertBrainItem,
+        patchBrainItem,
+        deleteBrainItem,
         accounts: scopedAccounts,
         allAccounts: nonBrokerageAccounts,
         syncedEquityPortfolios,

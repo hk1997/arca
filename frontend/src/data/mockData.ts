@@ -1,6 +1,6 @@
 export type CurrencyCode = 'GBP' | 'USD' | 'INR'
 export type ViewScope = 'household' | 'solo'
-export type TabId = 'home' | 'wealth' | 'spend' | 'invest' | 'hub'
+export type TabId = 'home' | 'wealth' | 'spend' | 'invest' | 'brain' | 'hub'
 
 export const CURRENCY_SYMBOL: Record<CurrencyCode, string> = {
   GBP: '£',
@@ -491,5 +491,150 @@ export const INITIAL_AUTOMATIONS: AutomationJob[] = [
     enabled: true,
     lastRun: 'Yesterday',
     status: 'healthy',
+  },
+]
+
+// ── Second Brain (Unified Knowledge Base) ─────────────────────────────────────
+
+export type BrainItemType = 'memory' | 'todo' | 'workout' | 'note'
+export type BrainStatus = 'active' | 'open' | 'done' | 'archived'
+export type BrainVisibility = 'solo' | 'household'
+
+export interface BrainExercise {
+  name: string
+  sets?: number
+  reps?: number
+  weight_kg?: number
+  distance_km?: number
+  duration_sec?: number
+  notes?: string
+}
+
+export interface BrainItem {
+  id: string
+  type: BrainItemType
+  title: string
+  content: string
+  status: BrainStatus
+  date?: string | null
+  pinned: boolean
+  tags: string[]
+  searchKeywords: string[]
+  visibility: BrainVisibility
+  source: 'web' | 'gemini' | 'cli' | 'mcp'
+  metadata: Record<string, unknown>
+  ownerId?: string
+  createdAt?: string
+  updatedAt?: string
+  completedAt?: string
+}
+
+export interface BrainWorkoutPr {
+  exercise: string
+  max_weight_kg?: number | null
+  best_reps?: number | null
+  best_sets?: number | null
+  max_distance_km?: number | null
+  sessions: number
+  last_date: string
+}
+
+export interface BrainWorkoutStats {
+  total_workouts: number
+  workouts_7d: number
+  workouts_30d: number
+  current_streak_days: number
+  best_streak_days: number
+  exercise_prs: BrainWorkoutPr[]
+}
+
+export const EMPTY_WORKOUT_STATS: BrainWorkoutStats = {
+  total_workouts: 0,
+  workouts_7d: 0,
+  workouts_30d: 0,
+  current_streak_days: 0,
+  best_streak_days: 0,
+  exercise_prs: [],
+}
+
+export const INITIAL_BRAIN_ITEMS: BrainItem[] = [
+  {
+    id: 'br_demo_mem1',
+    type: 'memory',
+    title: 'UK Passport & Travel Docs',
+    content: 'Passport valid until Nov 2031. Always book aisle seats on long-haul flights.',
+    status: 'active',
+    date: '2026-11-28',
+    pinned: true,
+    tags: ['travel', 'admin'],
+    searchKeywords: ['documents', 'id', 'expiry', 'flights', 'visa'],
+    visibility: 'solo',
+    source: 'gemini',
+    metadata: {},
+  },
+  {
+    id: 'br_demo_mem2',
+    type: 'memory',
+    title: 'Boiler & Utility Info',
+    content: 'Annual boiler service due every October. Octopus Energy tariff resets April.',
+    status: 'active',
+    date: '2026-11-20',
+    pinned: true,
+    tags: ['home', 'utilities'],
+    searchKeywords: ['heating', 'maintenance', 'electricity', 'flat'],
+    visibility: 'household',
+    source: 'web',
+    metadata: {},
+  },
+  {
+    id: 'br_demo_todo1',
+    type: 'todo',
+    title: 'Check-in EasyJet Winter Trip',
+    content: 'Select seats together 48 hours before departure',
+    status: 'open',
+    date: '2026-12-03',
+    pinned: false,
+    tags: ['winter-trip', 'travel'],
+    searchKeywords: ['flight', 'boarding', 'airport'],
+    visibility: 'household',
+    source: 'gemini',
+    metadata: { priority: 'high' },
+  },
+  {
+    id: 'br_demo_todo2',
+    type: 'todo',
+    title: 'Renew gym locker & order whey protein',
+    content: 'Vanilla or unflavoured 2.5kg pouch',
+    status: 'open',
+    date: '2026-12-05',
+    pinned: false,
+    tags: ['gym', 'health'],
+    searchKeywords: ['supplements', 'fitness'],
+    visibility: 'solo',
+    source: 'web',
+    metadata: { priority: 'medium' },
+  },
+  {
+    id: 'br_demo_w1',
+    type: 'workout',
+    title: 'Push Day (Chest & Shoulders)',
+    content: 'Felt strong on top set; move to 75kg next session.',
+    status: 'active',
+    date: new Date().toISOString().slice(0, 10),
+    pinned: false,
+    tags: ['gym', 'push'],
+    searchKeywords: ['chest', 'bench', 'triceps', 'strength'],
+    visibility: 'solo',
+    source: 'gemini',
+    metadata: {
+      workout_type: 'strength',
+      duration_min: 48,
+      rpe: 8,
+      exercises: [
+        { name: 'Bench Press', sets: 3, reps: 8, weight_kg: 72.5 },
+        { name: 'Incline DB Press', sets: 3, reps: 10, weight_kg: 24 },
+        { name: 'Lateral Raises', sets: 4, reps: 15, weight_kg: 10 },
+      ],
+    },
   },
 ]

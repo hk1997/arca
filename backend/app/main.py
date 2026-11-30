@@ -7,7 +7,17 @@ from mangum import Mangum
 
 from app.config import get_settings
 from app.db import check_table_health
-from app.modules import auth, automations, expenses, goals, mcp_remote, oauth, portfolio, wealth
+from app.modules import (
+    auth,
+    automations,
+    brain,
+    expenses,
+    goals,
+    mcp_remote,
+    oauth,
+    portfolio,
+    wealth,
+)
 
 
 def create_app() -> FastAPI:
@@ -50,6 +60,7 @@ def create_app() -> FastAPI:
     app.include_router(portfolio.router)
     app.include_router(goals.router)
     app.include_router(automations.router)
+    app.include_router(brain.router)
 
     return app
 

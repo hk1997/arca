@@ -84,4 +84,28 @@ describe('Arca Interactive Mock', () => {
       expect(screen.getByText('Household Net Worth')).toBeInTheDocument()
     })
   })
+
+  it('navigates to Second Brain, searches by recall keyword, and adds a todo', () => {
+    render(<App />)
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Brain' })[0])
+    expect(screen.getByText('Second Brain')).toBeInTheDocument()
+    expect(screen.getByText('Push Day (Chest & Shoulders)')).toBeInTheDocument()
+
+    // Search via hidden recall keyword ("flights" -> UK Passport & Travel Docs)
+    fireEvent.change(screen.getByLabelText('Search Second Brain'), {
+      target: { value: 'flights' },
+    })
+    expect(screen.getByText('UK Passport & Travel Docs')).toBeInTheDocument()
+    expect(screen.queryByText('Push Day (Chest & Shoulders)')).not.toBeInTheDocument()
+
+    // Clear search and add a new todo via modal
+    fireEvent.change(screen.getByLabelText('Search Second Brain'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: /New Entry/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'todo' }))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Pack winter jacket' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save to Second Brain' }))
+
+    expect(screen.getByText('Pack winter jacket')).toBeInTheDocument()
+  })
 })

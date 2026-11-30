@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 21 remote Arca tools execute directly in-process against DynamoDB.
+all 25 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from app.deps import AuthContext, _ensure_user_and_household, hash_api_key
 from app.models import (
     AccountTransactionCreate,
     AccountUpdate,
+    BrainItemPatch,
+    BrainItemUpsert,
     CategoryRuleCreate,
     ExpenseCommitItem,
     ExpenseCommitRequest,
@@ -29,7 +31,7 @@ from app.models import (
     ManualTradeCreate,
     TransferCreate,
 )
-from app.modules import auth, expenses, goals, portfolio, wealth
+from app.modules import auth, brain, expenses, goals, portfolio, wealth
 from app.modules.oauth import (
     DEFAULT_SCOPES,
     MCP_CORS_HEADERS,
@@ -43,14 +45,14 @@ SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-1
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
 SERVER_INSTRUCTIONS = (
-    "Arca is the user's household personal finance & wealth OS (UK/India/US/EU multi-currency: "
-    "GBP, USD, INR, EUR). Use these tools to inspect live net worth, cash/property/physical gold "
-    "accounts, stock portfolios (Trading 212, Schwab, Morgan Stanley), quant analytics "
-    "(TWR, XIRR, PME vs S&P/NASDAQ/FTSE), UK Tax Year ISA/CGT allowances, monthly expenses, "
-    "and financial goals — and to log transactions: single or bulk expenses (with dedup and "
-    "auto-categorization), expense edits/deletions, bank account ledger transactions (income, "
-    "deposits, withdrawals, interest), cross-currency transfers, portfolio trades, goal "
-    "contributions, and balance updates."
+    "Arca is the user's household personal finance, wealth, and Second Brain OS (UK/India/US/EU "
+    "multi-currency: GBP, USD, INR, EUR). Use finance tools to inspect net worth, accounts, "
+    "portfolios, quant analytics, UK tax allowances, expenses, and goals — and to log single or "
+    "bulk expenses, account ledger transactions, transfers, trades, and goal contributions. "
+    "Use Second Brain tools (brain_briefing, brain_search, brain_upsert, brain_delete) to store "
+    "and search memories, notes, todos, and workouts: call brain_briefing for pinned core facts, "
+    "open todos, and workout streaks/PRs; when saving with brain_upsert, always populate 3-8 "
+    "synonym search_keywords for high recall and use structured metadata for workouts/todos."
 )
 
 
@@ -107,7 +109,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (21 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (25 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -539,6 +541,116 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _write_annotations(idempotent=False),
     },
+    {
+        "name": "brain_briefing",
+        "description": (
+            "Get a 1-call Second Brain context snapshot: pinned core memories, open/due todos, "
+            "recent workouts, and deterministic workout streaks & exercise PRs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "brain_search",
+        "description": (
+            "Search and filter the Second Brain knowledge base across memories, todos, workouts, "
+            "and notes using ranked BM25 + keyword search and structured filters."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "", "description": "Search query text"},
+                "type": {
+                    "type": "string",
+                    "enum": ["memory", "todo", "workout", "note"],
+                    "description": "Optional entry type filter",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "open", "done", "archived"],
+                    "description": "Optional status filter (e.g. 'open' for active todos)",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of tags (all must match)",
+                },
+                "date_from": {"type": "string", "description": "Optional YYYY-MM-DD lower bound"},
+                "date_to": {"type": "string", "description": "Optional YYYY-MM-DD upper bound"},
+                "pinned": {"type": "boolean", "description": "Optional filter for pinned items"},
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "brain_upsert",
+        "description": (
+            "Create or update any Second Brain item (memory, todo, workout, or note). Omit `id` "
+            "to create (requires `title`); pass `id` to partially update (e.g. mark a todo "
+            "`status='done'`, pin/archive a memory, or edit workout notes). Always supply 3-8 "
+            "`search_keywords` synonyms on create for strong recall. Conventions for `metadata`: "
+            "todo -> {priority: 'low'|'medium'|'high', recurrence?: 'daily'|'weekly'|'monthly'}; "
+            "workout -> {workout_type: 'strength'|'run'|'cardio'|'mobility'|'sport'|'other', "
+            "duration_min, rpe, exercises: [{name, sets, reps, weight_kg, distance_km}]}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Existing item ID to update/patch"},
+                "type": {
+                    "type": "string",
+                    "enum": ["memory", "todo", "workout", "note"],
+                    "default": "memory",
+                },
+                "title": {"type": "string", "description": "Required when creating a new item"},
+                "content": {"type": "string", "description": "Markdown details or notes"},
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "open", "done", "archived"],
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD (due date for todos, date for workouts)",
+                },
+                "pinned": {"type": "boolean", "description": "Pin core facts for brain_briefing"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "search_keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "3-8 related terms/synonyms for better future recall",
+                },
+                "visibility": {
+                    "type": "string",
+                    "enum": ["solo", "household"],
+                    "default": "solo",
+                },
+                "metadata": {
+                    "type": "object",
+                    "description": "Structured fields (priority/recurrence or workout exercises)",
+                },
+            },
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "brain_delete",
+        "description": "Permanently delete a Second Brain item by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Item ID from brain_search or briefing"},
+            },
+            "required": ["id"],
+        },
+        "annotations": _destructive_annotations(idempotent=True),
+    },
 ]
 
 
@@ -879,6 +991,79 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             payload=GoalContributionCreate(**contrib_kwargs),
             ctx=ctx,
         )
+
+    if name == "brain_briefing":
+        return brain.get_brain_briefing(
+            scope=str(args.get("scope") or "household"),
+            ctx=ctx,
+        )
+
+    if name == "brain_search":
+        raw_tags = args.get("tags")
+        tags_csv = (
+            ",".join(str(t) for t in raw_tags if str(t).strip())
+            if isinstance(raw_tags, list)
+            else (str(raw_tags) if raw_tags else None)
+        )
+        return brain.search_brain_items(
+            q=str(args.get("query") or ""),
+            type=str(args["type"]) if args.get("type") else None,
+            status=str(args["status"]) if args.get("status") else None,
+            tags=tags_csv,
+            date_from=str(args["date_from"]) if args.get("date_from") else None,
+            date_to=str(args["date_to"]) if args.get("date_to") else None,
+            pinned=bool(args["pinned"]) if args.get("pinned") is not None else None,
+            scope=str(args.get("scope") or "household"),
+            limit=max(1, min(int(args.get("limit") or 30), 100)),
+            ctx=ctx,
+        )
+
+    if name == "brain_upsert":
+        item_id = str(args.get("id") or "").strip()
+        if item_id:
+            patch_kwargs: dict[str, Any] = {}
+            for key in (
+                "type",
+                "title",
+                "content",
+                "status",
+                "date",
+                "pinned",
+                "tags",
+                "search_keywords",
+                "visibility",
+                "metadata",
+            ):
+                if key in args and args[key] is not None:
+                    patch_kwargs[key] = args[key]
+            return brain.patch_brain_item(
+                item_id=item_id,
+                payload=BrainItemPatch(**patch_kwargs),
+                ctx=ctx,
+            )
+
+        title = str(args.get("title") or "").strip()
+        if not title:
+            raise ValueError("title is required when creating a new Second Brain item")
+        upsert_kwargs: dict[str, Any] = {
+            "type": str(args.get("type") or "memory"),
+            "title": title,
+            "content": str(args.get("content") or ""),
+            "pinned": bool(args.get("pinned", False)),
+            "tags": list(args.get("tags") or []),
+            "search_keywords": list(args.get("search_keywords") or []),
+            "visibility": str(args.get("visibility") or "solo"),
+            "source": "gemini",
+            "metadata": dict(args.get("metadata") or {}),
+        }
+        if args.get("status"):
+            upsert_kwargs["status"] = str(args["status"])
+        if args.get("date"):
+            upsert_kwargs["date"] = str(args["date"])
+        return brain.upsert_brain_item(payload=BrainItemUpsert(**upsert_kwargs), ctx=ctx)
+
+    if name == "brain_delete":
+        return brain.delete_brain_item(item_id=str(args["id"]), ctx=ctx)
 
     raise KeyError(f"Unknown tool: {name}")
 

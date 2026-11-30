@@ -185,3 +185,37 @@ class GoalContributionCreate(BaseModel):
 
 class AutomationToggle(BaseModel):
     enabled: bool
+
+
+# ── Second Brain (Unified Knowledge Base) ─────────────────────────────────────
+BrainItemType = Literal["memory", "todo", "workout", "note"]
+BrainVisibility = Literal["solo", "household"]
+BrainStatus = Literal["active", "open", "done", "archived"]
+
+
+class BrainItemUpsert(BaseModel):
+    id: str | None = None
+    type: BrainItemType = "memory"
+    title: str = Field(min_length=1, max_length=240)
+    content: str = Field(default="", max_length=16000)
+    status: BrainStatus | None = None
+    date: str | None = None
+    pinned: bool = False
+    tags: list[str] = Field(default_factory=list)
+    search_keywords: list[str] = Field(default_factory=list)
+    visibility: BrainVisibility = "solo"
+    source: Literal["web", "gemini", "cli", "mcp"] = "web"
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class BrainItemPatch(BaseModel):
+    type: BrainItemType | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    content: str | None = Field(default=None, max_length=16000)
+    status: BrainStatus | None = None
+    date: str | None = None
+    pinned: bool | None = None
+    tags: list[str] | None = None
+    search_keywords: list[str] | None = None
+    visibility: BrainVisibility | None = None
+    metadata: dict[str, object] | None = None

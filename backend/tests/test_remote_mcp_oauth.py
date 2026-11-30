@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 21 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 25 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,14 +255,18 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 21
+    assert len(tools) == 25
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_net_worth"]["annotations"]["readOnlyHint"] is True
     assert tool_map["list_category_rules"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["brain_briefing"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["brain_search"]["annotations"]["readOnlyHint"] is True
     assert tool_map["add_expense"]["annotations"]["readOnlyHint"] is False
     assert tool_map["log_account_transaction"]["annotations"]["readOnlyHint"] is False
     assert tool_map["log_expenses_bulk"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["brain_upsert"]["annotations"]["readOnlyHint"] is False
     assert tool_map["delete_expense"]["annotations"]["destructiveHint"] is True
+    assert tool_map["brain_delete"]["annotations"]["destructiveHint"] is True
 
     # Call get_net_worth
     nw_res = client.post(

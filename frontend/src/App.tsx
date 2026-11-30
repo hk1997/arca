@@ -3,6 +3,7 @@ import { ErrorBoundary } from './components/ErrorBoundary'
 import { QuickAddSheet } from './components/QuickAddSheet'
 import { ArcaProvider, useArca } from './state/arcaStore'
 import { AuthView } from './views/AuthView'
+import { BrainView } from './views/BrainView'
 import { HomeView } from './views/HomeView'
 import { HubView } from './views/HubView'
 import { InvestView } from './views/InvestView'
@@ -18,6 +19,8 @@ function ActiveScreen() {
       return <SpendView />
     case 'invest':
       return <InvestView />
+    case 'brain':
+      return <BrainView />
     case 'hub':
       return <HubView />
     default:

@@ -1,0 +1,654 @@
+"""Unified Second Brain module: memories, todos, workouts, and notes.
+
+Stores all entries in Arca's existing single-table DynamoDB under `pk = HH#{household_id}`,
+`sk = BRAIN#{id}` with solo/household visibility, per-type metadata normalization,
+deterministic workout streak/PR analytics, and pure-Python BM25 + keyword search.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from app.db import delete_item, get_item, put_item, query_prefix
+from app.deps import AuthContext, get_auth_context
+from app.models import BrainItemPatch, BrainItemUpsert, utc_now_iso
+
+router = APIRouter(prefix="/api/v1", tags=["brain"])
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_VALID_WORKOUT_TYPES = {"strength", "run", "cardio", "mobility", "sport", "other"}
+_VALID_PRIORITIES = {"low", "medium", "high"}
+_VALID_RECURRENCES = {"", "daily", "weekly", "monthly"}
+
+
+def _clean_str_list(values: list[str] | None, *, limit: int = 24) -> list[str]:
+    if not values:
+        return []
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in values:
+        val = str(raw).strip().lower()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        cleaned.append(val[:60])
+        if len(cleaned) >= limit:
+            break
+    return cleaned
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    match = re.search(r"-?\d+(?:\.\d+)?", str(val))
+    return float(match.group(0)) if match else None
+
+
+def _safe_int(val: Any) -> int | None:
+    num = _safe_float(val)
+    return int(round(num)) if num is not None else None
+
+
+def _normalize_exercise(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        name = raw.strip()
+        return {"name": name} if name else None
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or raw.get("exercise") or raw.get("title") or "").strip()
+    if not name:
+        return None
+    out: dict[str, Any] = {"name": name[:120]}
+    sets = _safe_int(raw.get("sets"))
+    reps = _safe_int(raw.get("reps"))
+    weight_kg = _safe_float(raw.get("weight_kg", raw.get("weight")))
+    distance_km = _safe_float(raw.get("distance_km", raw.get("distance")))
+    duration_sec = _safe_int(raw.get("duration_sec", raw.get("duration")))
+    notes = str(raw.get("notes") or "").strip()
+    if sets is not None and sets > 0:
+        out["sets"] = sets
+    if reps is not None and reps > 0:
+        out["reps"] = reps
+    if weight_kg is not None and weight_kg >= 0:
+        out["weight_kg"] = round(weight_kg, 2)
+    if distance_km is not None and distance_km > 0:
+        out["distance_km"] = round(distance_km, 2)
+    if duration_sec is not None and duration_sec > 0:
+        out["duration_sec"] = duration_sec
+    if notes:
+        out["notes"] = notes[:240]
+    return out
+
+
+def _normalize_metadata(item_type: str, metadata: dict[str, Any] | None) -> dict[str, Any]:
+    meta = dict(metadata or {})
+    if item_type == "todo":
+        prio = str(meta.get("priority") or "medium").strip().lower()
+        meta["priority"] = prio if prio in _VALID_PRIORITIES else "medium"
+        rec = str(meta.get("recurrence") or "").strip().lower()
+        if rec in _VALID_RECURRENCES and rec:
+            meta["recurrence"] = rec
+        else:
+            meta.pop("recurrence", None)
+        return meta
+
+    if item_type == "workout":
+        wtype = str(meta.get("workout_type") or "strength").strip().lower()
+        meta["workout_type"] = wtype if wtype in _VALID_WORKOUT_TYPES else "other"
+        dur = _safe_int(meta.get("duration_min", meta.get("duration")))
+        if dur is not None and dur > 0:
+            meta["duration_min"] = dur
+        else:
+            meta.pop("duration_min", None)
+        rpe = _safe_int(meta.get("rpe"))
+        if rpe is not None:
+            meta["rpe"] = max(1, min(10, rpe))
+        else:
+            meta.pop("rpe", None)
+        cals = _safe_int(meta.get("calories"))
+        if cals is not None and cals > 0:
+            meta["calories"] = cals
+        else:
+            meta.pop("calories", None)
+        raw_ex = meta.get("exercises") or meta.get("lifts") or []
+        if isinstance(raw_ex, list):
+            normalized_ex = [ex for ex in (_normalize_exercise(e) for e in raw_ex) if ex]
+            if normalized_ex:
+                meta["exercises"] = normalized_ex
+            else:
+                meta.pop("exercises", None)
+        meta.pop("lifts", None)
+        return meta
+
+    return meta
+
+
+def _default_status(item_type: str) -> str:
+    return "open" if item_type == "todo" else "active"
+
+
+def _visible_items(
+    items: list[dict[str, Any]],
+    ctx: AuthContext,
+    scope: str = "household",
+) -> list[dict[str, Any]]:
+    visible: list[dict[str, Any]] = []
+    for item in items:
+        owner = str(item.get("owner_id") or "")
+        vis = str(item.get("visibility") or "solo")
+        if vis == "solo":
+            if owner == ctx.user_id:
+                visible.append(item)
+        else:
+            if scope == "solo":
+                if owner == ctx.user_id:
+                    visible.append(item)
+            else:
+                visible.append(item)
+    return visible
+
+
+def _can_access_item(item: dict[str, Any], ctx: AuthContext) -> bool:
+    vis = str(item.get("visibility") or "solo")
+    if vis == "solo":
+        return str(item.get("owner_id") or "") == ctx.user_id
+    return True
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) <= 3:
+        return tok
+    for suffix in ("ings", "ing", "ied", "ies", "ed", "es", "s"):
+        if tok.endswith(suffix) and len(tok) - len(suffix) >= 3:
+            return tok[: -len(suffix)]
+    return tok
+
+
+def _tokenize(text: str) -> list[str]:
+    return [_stem_token(t) for t in _TOKEN_RE.findall(text.lower())]
+
+
+def _extract_item_fields(item: dict[str, Any]) -> dict[str, list[str]]:
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    ex_names: list[str] = []
+    if isinstance(meta, dict) and isinstance(meta.get("exercises"), list):
+        for ex in meta["exercises"]:
+            if isinstance(ex, dict) and ex.get("name"):
+                ex_names.append(str(ex["name"]))
+                if ex.get("notes"):
+                    ex_names.append(str(ex["notes"]))
+    return {
+        "title": _tokenize(str(item.get("title") or "")),
+        "tags": _tokenize(" ".join(str(t) for t in (item.get("tags") or []))),
+        "keywords": _tokenize(" ".join(str(k) for k in (item.get("search_keywords") or []))),
+        "exercises": _tokenize(" ".join(ex_names)),
+        "content": _tokenize(str(item.get("content") or "")),
+    }
+
+
+def _rank_items(items: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    q_clean = query.strip().lower()
+    q_tokens = _tokenize(q_clean)
+    if not q_tokens:
+        return items
+
+    field_weights = {
+        "title": 3.2,
+        "tags": 2.6,
+        "keywords": 2.2,
+        "exercises": 2.2,
+        "content": 1.0,
+    }
+
+    tokenized_docs = [_extract_item_fields(it) for it in items]
+    n_docs = max(len(items), 1)
+
+    # Document frequency across all fields for IDF
+    df: dict[str, int] = {}
+    for doc in tokenized_docs:
+        unique_toks = set().union(*doc.values())
+        for qt in set(q_tokens):
+            if any(dt == qt or dt.startswith(qt) for dt in unique_toks):
+                df[qt] = df.get(qt, 0) + 1
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item, doc in zip(items, tokenized_docs, strict=True):
+        score = 0.0
+        matched_q_terms = 0
+        for qt in set(q_tokens):
+            idf = math.log(1.0 + (n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5))
+            term_hit = False
+            for field, weight in field_weights.items():
+                ftoks = doc[field]
+                if not ftoks:
+                    continue
+                exact_tf = sum(1 for t in ftoks if t == qt)
+                prefix_tf = sum(1 for t in ftoks if t != qt and t.startswith(qt))
+                tf = exact_tf + 0.65 * prefix_tf
+                if tf > 0:
+                    term_hit = True
+                    # BM25-style saturating term frequency
+                    norm_tf = (tf * 2.2) / (tf + 1.2 * (0.5 + 0.5 * (len(ftoks) / 12.0)))
+                    score += weight * idf * norm_tf
+            if term_hit:
+                matched_q_terms += 1
+
+        if score <= 0:
+            continue
+
+        # Exact substring boost on title/content/tags
+        haystack = " ".join(
+            [
+                str(item.get("title") or ""),
+                str(item.get("content") or ""),
+                " ".join(str(t) for t in (item.get("tags") or [])),
+                " ".join(str(k) for k in (item.get("search_keywords") or [])),
+            ]
+        ).lower()
+        if len(q_clean) >= 3 and q_clean in haystack:
+            score += 2.5
+
+        # Multi-term coverage bonus
+        coverage = matched_q_terms / max(len(set(q_tokens)), 1)
+        score *= 0.75 + 0.5 * coverage
+
+        if item.get("pinned"):
+            score += 0.6
+
+        scored.append((round(score, 4), item))
+
+    scored.sort(
+        key=lambda pair: (
+            pair[0],
+            str(pair[1].get("date") or ""),
+            str(pair[1].get("updated_at") or ""),
+        ),
+        reverse=True,
+    )
+    return [{**it, "_score": sc} for sc, it in scored]
+
+
+def compute_workout_stats(items: list[dict[str, Any]]) -> dict[str, Any]:
+    workouts = [
+        i
+        for i in items
+        if i.get("type") == "workout" and str(i.get("status") or "active") != "archived"
+    ]
+    if not workouts:
+        return {
+            "total_workouts": 0,
+            "workouts_7d": 0,
+            "workouts_30d": 0,
+            "current_streak_days": 0,
+            "best_streak_days": 0,
+            "exercise_prs": [],
+        }
+
+    today = datetime.now(UTC).date()
+    cut_7 = (today - timedelta(days=6)).isoformat()
+    cut_30 = (today - timedelta(days=29)).isoformat()
+
+    workout_dates: set[date] = set()
+    workouts_7d = 0
+    workouts_30d = 0
+    prs: dict[str, dict[str, Any]] = {}
+
+    for w in workouts:
+        d_str = str(w.get("date") or "")[:10]
+        if d_str >= cut_7:
+            workouts_7d += 1
+        if d_str >= cut_30:
+            workouts_30d += 1
+        try:
+            workout_dates.add(date.fromisoformat(d_str))
+        except ValueError:
+            pass
+
+        meta = w.get("metadata") if isinstance(w.get("metadata"), dict) else {}
+        exercises = meta.get("exercises") if isinstance(meta, dict) else []
+        if not isinstance(exercises, list):
+            continue
+        for ex in exercises:
+            if not isinstance(ex, dict) or not ex.get("name"):
+                continue
+            raw_name = str(ex["name"]).strip()
+            key = raw_name.lower()
+            weight = _safe_float(ex.get("weight_kg"))
+            reps = _safe_int(ex.get("reps"))
+            sets = _safe_int(ex.get("sets"))
+            dist = _safe_float(ex.get("distance_km"))
+
+            rec = prs.get(key)
+            if not rec:
+                prs[key] = {
+                    "exercise": raw_name,
+                    "max_weight_kg": weight,
+                    "best_reps": reps,
+                    "best_sets": sets,
+                    "max_distance_km": dist,
+                    "sessions": 1,
+                    "last_date": d_str,
+                }
+            else:
+                rec["sessions"] += 1
+                if d_str > str(rec.get("last_date") or ""):
+                    rec["last_date"] = d_str
+                if weight is not None and (
+                    rec["max_weight_kg"] is None or weight > rec["max_weight_kg"]
+                ):
+                    rec["max_weight_kg"] = weight
+                    rec["best_reps"] = reps
+                    rec["best_sets"] = sets
+                if dist is not None and (
+                    rec["max_distance_km"] is None or dist > rec["max_distance_km"]
+                ):
+                    rec["max_distance_km"] = dist
+
+    # Compute current and best consecutive-day streaks
+    sorted_days = sorted(workout_dates)
+    best_streak = 0
+    run_len = 0
+    prev_day: date | None = None
+    for d in sorted_days:
+        if prev_day is not None and (d - prev_day).days == 1:
+            run_len += 1
+        else:
+            run_len = 1
+        if run_len > best_streak:
+            best_streak = run_len
+        prev_day = d
+
+    current_streak = 0
+    cursor = today if today in workout_dates else today - timedelta(days=1)
+    while cursor in workout_dates:
+        current_streak += 1
+        cursor -= timedelta(days=1)
+
+    top_prs = sorted(
+        prs.values(),
+        key=lambda r: (r["sessions"], str(r.get("last_date") or "")),
+        reverse=True,
+    )[:12]
+
+    return {
+        "total_workouts": len(workouts),
+        "workouts_7d": workouts_7d,
+        "workouts_30d": workouts_30d,
+        "current_streak_days": current_streak,
+        "best_streak_days": best_streak,
+        "exercise_prs": top_prs,
+    }
+
+
+def _todo_sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
+    due = str(item.get("date") or "9999-12-31")
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    prio = str(meta.get("priority") or "medium").lower()
+    return (due, _PRIORITY_RANK.get(prio, 1), str(item.get("updated_at") or ""))
+
+
+def _default_sort_key(item: dict[str, Any]) -> tuple[int, str, str]:
+    return (
+        1 if item.get("pinned") else 0,
+        str(item.get("date") or ""),
+        str(item.get("updated_at") or ""),
+    )
+
+
+@router.get("/brain/briefing")
+def get_brain_briefing(
+    scope: str = "household",
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Single-call Second Brain context briefing for Gemini & Arca PWA."""
+    all_raw = query_prefix(f"HH#{ctx.household_id}", "BRAIN#")
+    items = _visible_items(all_raw, ctx, scope=scope)
+    active_items = [i for i in items if str(i.get("status") or "active") != "archived"]
+
+    pinned_memories = sorted(
+        [i for i in active_items if i.get("pinned")],
+        key=lambda x: str(x.get("updated_at") or ""),
+        reverse=True,
+    )[:20]
+
+    open_todos = sorted(
+        [i for i in active_items if i.get("type") == "todo" and i.get("status") == "open"],
+        key=_todo_sort_key,
+    )
+
+    recent_workouts = sorted(
+        [i for i in active_items if i.get("type") == "workout"],
+        key=lambda x: (str(x.get("date") or ""), str(x.get("updated_at") or "")),
+        reverse=True,
+    )[:10]
+
+    workout_stats = compute_workout_stats(active_items)
+
+    tag_counts: dict[str, int] = {}
+    counts_by_type: dict[str, int] = {"memory": 0, "todo": 0, "workout": 0, "note": 0}
+    for it in active_items:
+        t = str(it.get("type") or "note")
+        counts_by_type[t] = counts_by_type.get(t, 0) + 1
+        for tag in it.get("tags") or []:
+            ts = str(tag)
+            tag_counts[ts] = tag_counts.get(ts, 0) + 1
+
+    top_tags = [k for k, _ in sorted(tag_counts.items(), key=lambda x: x[1], reverse=True)[:25]]
+    today_iso = datetime.now(UTC).strftime("%Y-%m-%d")
+    overdue_todos = sum(
+        1 for t in open_todos if t.get("date") and str(t["date"])[:10] < today_iso
+    )
+    due_today_todos = sum(
+        1 for t in open_todos if t.get("date") and str(t["date"])[:10] == today_iso
+    )
+
+    return {
+        "scope": scope,
+        "today": today_iso,
+        "counts": {
+            **counts_by_type,
+            "open_todos": len(open_todos),
+            "overdue_todos": overdue_todos,
+            "due_today_todos": due_today_todos,
+            "pinned": len(pinned_memories),
+            "total_active": len(active_items),
+        },
+        "pinned_memories": pinned_memories,
+        "open_todos": open_todos[:25],
+        "recent_workouts": recent_workouts,
+        "workout_stats": workout_stats,
+        "all_tags": top_tags,
+    }
+
+
+@router.get("/brain/items")
+def search_brain_items(
+    q: str = "",
+    type: str | None = None,
+    status: str | None = None,
+    tags: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    pinned: bool | None = None,
+    include_archived: bool = False,
+    scope: str = "household",
+    limit: int = 50,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Unified ranked search and structured filter across all Second Brain items."""
+    all_raw = query_prefix(f"HH#{ctx.household_id}", "BRAIN#")
+    visible = _visible_items(all_raw, ctx, scope=scope)
+
+    filtered: list[dict[str, Any]] = []
+    req_tags = (
+        {t.strip().lower() for t in tags.split(",") if t.strip()} if tags else set()
+    )
+    for it in visible:
+        st = str(it.get("status") or _default_status(str(it.get("type") or "note")))
+        if not include_archived and status != "archived" and st == "archived":
+            continue
+        if type and str(it.get("type") or "") != type:
+            continue
+        if status and st != status:
+            continue
+        if pinned is not None and bool(it.get("pinned", False)) != pinned:
+            continue
+        if req_tags:
+            item_tags = {str(t).lower() for t in (it.get("tags") or [])}
+            if not req_tags.issubset(item_tags):
+                continue
+        item_date = str(it.get("date") or "")[:10]
+        if date_from and (not item_date or item_date < date_from):
+            continue
+        if date_to and (not item_date or item_date > date_to):
+            continue
+        filtered.append(it)
+
+    if q.strip():
+        ranked = _rank_items(filtered, q)
+    elif type == "todo" and status == "open":
+        ranked = sorted(filtered, key=_todo_sort_key)
+    else:
+        ranked = sorted(filtered, key=_default_sort_key, reverse=True)
+
+    capped_limit = max(1, min(limit, 200))
+    resp: dict[str, Any] = {
+        "count": len(ranked),
+        "items": ranked[:capped_limit],
+    }
+    if type == "workout":
+        resp["workout_stats"] = compute_workout_stats(visible)
+    return resp
+
+
+@router.post("/brain/items")
+def upsert_brain_item(
+    payload: BrainItemUpsert,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Create a new Second Brain item or update an existing one when `id` is supplied."""
+    now = utc_now_iso()
+    today_iso = datetime.now(UTC).strftime("%Y-%m-%d")
+
+    if payload.id:
+        existing = get_item(f"HH#{ctx.household_id}", f"BRAIN#{payload.id}")
+        if not existing or not _can_access_item(existing, ctx):
+            raise HTTPException(status_code=404, detail="Brain item not found")
+        item_type = payload.type
+        status = payload.status or str(existing.get("status") or _default_status(item_type))
+        merged_meta = dict(existing.get("metadata") or {})
+        merged_meta.update(payload.metadata or {})
+        item: dict[str, Any] = {
+            **existing,
+            "type": item_type,
+            "title": payload.title.strip(),
+            "content": payload.content.strip(),
+            "status": status,
+            "date": payload.date if payload.date is not None else existing.get("date"),
+            "pinned": payload.pinned,
+            "tags": _clean_str_list(payload.tags),
+            "search_keywords": _clean_str_list(payload.search_keywords),
+            "visibility": payload.visibility,
+            "metadata": _normalize_metadata(item_type, merged_meta),
+            "updated_at": now,
+        }
+        if status == "done" and not item.get("completed_at"):
+            item["completed_at"] = now
+        elif status != "done":
+            item.pop("completed_at", None)
+        return put_item(item)
+
+    item_id = f"br_{uuid.uuid4().hex[:10]}"
+    status = payload.status or _default_status(payload.type)
+    item_date = payload.date
+    if not item_date and payload.type == "workout":
+        item_date = today_iso
+
+    item = {
+        "pk": f"HH#{ctx.household_id}",
+        "sk": f"BRAIN#{item_id}",
+        "id": item_id,
+        "owner_id": ctx.user_id,
+        "type": payload.type,
+        "title": payload.title.strip(),
+        "content": payload.content.strip(),
+        "status": status,
+        "date": item_date,
+        "pinned": payload.pinned,
+        "tags": _clean_str_list(payload.tags),
+        "search_keywords": _clean_str_list(payload.search_keywords),
+        "visibility": payload.visibility,
+        "source": payload.source,
+        "metadata": _normalize_metadata(payload.type, dict(payload.metadata or {})),
+        "created_at": now,
+        "updated_at": now,
+    }
+    if status == "done":
+        item["completed_at"] = now
+    return put_item(item)
+
+
+@router.patch("/brain/items/{item_id}")
+def patch_brain_item(
+    item_id: str,
+    payload: BrainItemPatch,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Partially update an existing Second Brain item (toggle todo, pin, edit metadata)."""
+    existing = get_item(f"HH#{ctx.household_id}", f"BRAIN#{item_id}")
+    if not existing or not _can_access_item(existing, ctx):
+        raise HTTPException(status_code=404, detail="Brain item not found")
+
+    now = utc_now_iso()
+    item_type = payload.type or str(existing.get("type") or "note")
+    if payload.type is not None:
+        existing["type"] = payload.type
+    if payload.title is not None:
+        existing["title"] = payload.title.strip()
+    if payload.content is not None:
+        existing["content"] = payload.content.strip()
+    if payload.status is not None:
+        existing["status"] = payload.status
+        if payload.status == "done":
+            existing["completed_at"] = now
+        else:
+            existing.pop("completed_at", None)
+    if payload.date is not None:
+        existing["date"] = payload.date or None
+    if payload.pinned is not None:
+        existing["pinned"] = payload.pinned
+    if payload.tags is not None:
+        existing["tags"] = _clean_str_list(payload.tags)
+    if payload.search_keywords is not None:
+        existing["search_keywords"] = _clean_str_list(payload.search_keywords)
+    if payload.visibility is not None:
+        existing["visibility"] = payload.visibility
+    if payload.metadata is not None:
+        merged = dict(existing.get("metadata") or {})
+        merged.update(payload.metadata)
+        existing["metadata"] = _normalize_metadata(item_type, merged)
+
+    existing["updated_at"] = now
+    return put_item(existing)
+
+
+@router.delete("/brain/items/{item_id}")
+def delete_brain_item(
+    item_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, str]:
+    """Permanently delete a Second Brain item."""
+    existing = get_item(f"HH#{ctx.household_id}", f"BRAIN#{item_id}")
+    if not existing or not _can_access_item(existing, ctx):
+        raise HTTPException(status_code=404, detail="Brain item not found")
+    delete_item(str(existing["pk"]), str(existing["sk"]))
+    return {"status": "deleted", "id": item_id}

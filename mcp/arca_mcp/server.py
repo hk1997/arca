@@ -19,13 +19,11 @@ DEFAULT_API_URL = "https://arca.hardikkhandelwal.com/api/key/v1"
 mcp = FastMCP(
     "arca",
     instructions=(
-        "Arca is the user's household personal finance & wealth OS (UK/India/US/EU multi-currency: "
-        "GBP, USD, INR, EUR). Use these tools to inspect net worth, cash/property/physical gold "
-        "accounts, stock portfolios (Trading 212, Schwab, Morgan Stanley), quant analytics "
-        "(TWR, XIRR, PME vs S&P/NASDAQ/FTSE), UK Tax Year ISA/CGT allowances, monthly expenses, "
-        "and financial goals — and to log transactions: single or bulk expenses, expense "
-        "edits/deletions, bank account ledger transactions, transfers, trades, goal contributions, "
-        "balance updates, and local bank/broker CSV imports."
+        "Arca is the user's household personal finance, wealth, and Second Brain OS (UK/India/US/EU "
+        "multi-currency: GBP, USD, INR, EUR). Use finance tools to inspect net worth, accounts, "
+        "portfolios, quant analytics, UK tax allowances, expenses, and goals — and to log "
+        "transactions and import CSVs. Use Second Brain tools (brain_briefing, brain_search, "
+        "brain_upsert, brain_delete) to store and search memories, todos, workouts, and notes."
     ),
 )
 
@@ -542,6 +540,109 @@ def import_local_csv(
         file_path,
         params={"is_joint": str(is_joint).lower()},
     )
+
+
+# ── Second Brain (Unified Knowledge Base) ─────────────────────────────────────
+
+
+@mcp.tool()
+def brain_briefing(scope: Literal["household", "solo"] = "household") -> dict[str, Any]:
+    """Get a 1-call Second Brain snapshot: pinned memories, open todos, workouts & streaks/PRs."""
+    return _request("GET", "/brain/briefing", params={"scope": scope})
+
+
+@mcp.tool()
+def brain_search(
+    query: str = "",
+    type: Literal["memory", "todo", "workout", "note"] | None = None,
+    status: Literal["active", "open", "done", "archived"] | None = None,
+    tags: list[str] | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    pinned: bool | None = None,
+    scope: Literal["household", "solo"] = "household",
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Search and filter the Second Brain across memories, todos, workouts, and notes."""
+    params: dict[str, Any] = {"scope": scope, "limit": max(1, min(limit, 100))}
+    if query:
+        params["q"] = query
+    if type:
+        params["type"] = type
+    if status:
+        params["status"] = status
+    if tags:
+        params["tags"] = ",".join(tags)
+    if date_from:
+        params["date_from"] = date_from
+    if date_to:
+        params["date_to"] = date_to
+    if pinned is not None:
+        params["pinned"] = str(pinned).lower()
+    return _request("GET", "/brain/items", params=params)
+
+
+@mcp.tool()
+def brain_upsert(
+    id: str | None = None,
+    type: Literal["memory", "todo", "workout", "note"] = "memory",
+    title: str | None = None,
+    content: str | None = None,
+    status: Literal["active", "open", "done", "archived"] | None = None,
+    date: str | None = None,
+    pinned: bool | None = None,
+    tags: list[str] | None = None,
+    search_keywords: list[str] | None = None,
+    visibility: Literal["solo", "household"] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create or partially update any Second Brain item (memory, todo, workout, or note)."""
+    if id:
+        patch: dict[str, Any] = {}
+        if title is not None:
+            patch["title"] = title
+        if content is not None:
+            patch["content"] = content
+        if status is not None:
+            patch["status"] = status
+        if date is not None:
+            patch["date"] = date
+        if pinned is not None:
+            patch["pinned"] = pinned
+        if tags is not None:
+            patch["tags"] = tags
+        if search_keywords is not None:
+            patch["search_keywords"] = search_keywords
+        if visibility is not None:
+            patch["visibility"] = visibility
+        if metadata is not None:
+            patch["metadata"] = metadata
+        return _request("PATCH", f"/brain/items/{id}", json_body=patch)
+
+    if not title or not title.strip():
+        raise ValueError("title is required when creating a new Second Brain item")
+    payload: dict[str, Any] = {
+        "type": type,
+        "title": title.strip(),
+        "content": content or "",
+        "pinned": bool(pinned) if pinned is not None else False,
+        "tags": tags or [],
+        "search_keywords": search_keywords or [],
+        "visibility": visibility or "solo",
+        "source": "cli",
+        "metadata": metadata or {},
+    }
+    if status:
+        payload["status"] = status
+    if date:
+        payload["date"] = date
+    return _request("POST", "/brain/items", json_body=payload)
+
+
+@mcp.tool()
+def brain_delete(id: str) -> dict[str, Any]:
+    """Permanently delete a Second Brain item by id."""
+    return _request("DELETE", f"/brain/items/{id}")
 
 
 def main() -> None:

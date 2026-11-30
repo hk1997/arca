@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import {
   AlertCircle,
+  Brain,
   CheckCircle2,
   Grid2x2,
   Home,
@@ -24,8 +25,11 @@ const NAV_ITEMS: { id: TabId; label: string; icon: typeof Home }[] = [
   { id: 'wealth', label: 'Wealth', icon: Landmark },
   { id: 'spend', label: 'Spend', icon: ReceiptText },
   { id: 'invest', label: 'Invest', icon: TrendingUp },
+  { id: 'brain', label: 'Brain', icon: Brain },
   { id: 'hub', label: 'Hub', icon: Grid2x2 },
 ]
+
+const MOBILE_NAV_ITEMS = NAV_ITEMS.filter((item) => item.id !== 'hub')
 
 const CURRENCIES: CurrencyCode[] = ['GBP', 'USD', 'INR']
 
@@ -81,7 +85,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <button
           type="button"
-          onClick={() => openQuickAdd('expense')}
+          onClick={() => openQuickAdd(activeTab === 'brain' ? 'todo' : 'expense')}
           className="mt-5 flex w-full items-center justify-center gap-2 rounded-lg bg-[#22c58b] px-3 py-2 text-sm font-semibold text-[#06130e] transition hover:bg-[#1eb37d]"
         >
           <Plus className="h-4 w-4" />
@@ -209,6 +213,21 @@ export function AppShell({ children }: { children: ReactNode }) {
 
               <button
                 type="button"
+                onClick={() => setActiveTab('hub')}
+                aria-label="Hub"
+                aria-current={activeTab === 'hub' ? 'page' : undefined}
+                title="Hub: Goals, MCP & Household Settings"
+                className={`flex h-8 w-8 items-center justify-center rounded-full border transition md:hidden ${
+                  activeTab === 'hub'
+                    ? 'border-[#22c58b]/50 bg-[#22c58b]/15 text-[#22c58b]'
+                    : 'border-[#1f2733] bg-[#11151b] text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]'
+                }`}
+              >
+                <Grid2x2 className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setProfileOpen(true)}
                 aria-label={`Open profile for ${userName}`}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-[#22c58b]/15 text-xs font-semibold text-[#22c58b] ring-1 ring-[#22c58b]/35 transition hover:bg-[#22c58b]/25"
@@ -279,7 +298,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* Mobile Floating Quick-Add Button */}
       <button
         type="button"
-        onClick={() => openQuickAdd('expense')}
+        onClick={() => openQuickAdd(activeTab === 'brain' ? 'todo' : 'expense')}
         aria-label="Quick add entry"
         className="fixed bottom-20 right-4 z-30 flex h-12 w-12 items-center justify-center rounded-full bg-[#22c58b] text-[#06130e] shadow-lg shadow-black/40 transition active:scale-95 md:hidden"
       >
@@ -292,7 +311,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         className="safe-bottom fixed inset-x-0 bottom-0 z-20 border-t border-[#1f2733] bg-[#0d1015]/95 backdrop-blur md:hidden"
       >
         <div className="mx-auto grid max-w-md grid-cols-5">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {MOBILE_NAV_ITEMS.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id
             return (
               <button
