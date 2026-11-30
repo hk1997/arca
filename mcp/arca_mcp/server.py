@@ -386,6 +386,12 @@ def get_portfolios(
 
 
 @mcp.tool()
+def create_portfolio(name: str, broker: str = "Manual") -> dict[str, Any]:
+    """Create a new equity/investment portfolio in Arca so trades and holdings can be tracked."""
+    return _request("POST", "/portfolios", json_body={"name": name, "broker": broker})
+
+
+@mcp.tool()
 def get_portfolio_analytics(
     portfolio_id: str = "all",
     horizon: Literal["all", "1y"] = "all",

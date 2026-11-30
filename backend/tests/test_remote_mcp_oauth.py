@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 25 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 26 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,9 +255,10 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 25
+    assert len(tools) == 26
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_net_worth"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["create_portfolio"]["annotations"]["readOnlyHint"] is False
     assert tool_map["list_category_rules"]["annotations"]["readOnlyHint"] is True
     assert tool_map["brain_briefing"]["annotations"]["readOnlyHint"] is True
     assert tool_map["brain_search"]["annotations"]["readOnlyHint"] is True
@@ -599,3 +600,13 @@ def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
         },
     )
     assert contrib["goal"]["current_gbp"] == 750.0
+
+    # 7. create_portfolio via MCP
+    port = call_tool(
+        13,
+        "create_portfolio",
+        {"name": "Vanguard SIPP", "broker": "Vanguard"},
+    )
+    assert port["id"].startswith("port_")
+    assert port["name"] == "Vanguard SIPP"
+    assert port["broker"] == "Vanguard"

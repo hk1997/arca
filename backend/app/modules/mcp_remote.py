@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 25 remote Arca tools execute directly in-process against DynamoDB.
+all 26 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from app.models import (
     ExpenseUpdate,
     GoalContributionCreate,
     ManualTradeCreate,
+    PortfolioCreate,
     TransferCreate,
 )
 from app.modules import auth, brain, expenses, goals, portfolio, wealth
@@ -109,7 +110,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (25 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (26 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -425,6 +426,31 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
         "annotations": _ro_annotations(),
+    },
+    {
+        "name": "create_portfolio",
+        "description": (
+            "Create a new equity/investment portfolio in Arca (e.g. ISA, GIA, RSU, Pension, "
+            "or broker account) so holdings and trades can be tracked under it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Portfolio display name (e.g. 'Trading 212 ISA', 'Vanguard SIPP')"
+                    ),
+                },
+                "broker": {
+                    "type": "string",
+                    "default": "Manual",
+                    "description": "Broker or institution name (e.g. 'Trading 212', 'Schwab')",
+                },
+            },
+            "required": ["name"],
+        },
+        "annotations": _write_annotations(idempotent=False),
     },
     {
         "name": "get_portfolio_analytics",
@@ -953,6 +979,15 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         return portfolio.unified_portfolio(
             currency=str(args.get("currency") or "GBP"),
             scope=str(args.get("scope") or "household"),
+            ctx=ctx,
+        )
+
+    if name == "create_portfolio":
+        return portfolio.create_portfolio(
+            payload=PortfolioCreate(
+                name=str(args["name"]),
+                broker=str(args.get("broker") or "Manual"),
+            ),
             ctx=ctx,
         )
 
