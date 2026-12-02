@@ -131,7 +131,7 @@ class ArcaStack(Stack):
             architecture=_lambda.Architecture.ARM_64,
             handler="app.main.handler",
             code=_lambda.Code.from_asset(str(code_path)),
-            memory_size=512,
+            memory_size=1024,
             timeout=Duration.seconds(30),
             environment=api_env,
         )

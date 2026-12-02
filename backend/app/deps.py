@@ -1,4 +1,5 @@
 import hashlib
+import time
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
@@ -6,6 +7,16 @@ from fastapi import HTTPException, Request
 from app.config import get_settings
 from app.db import get_item, put_item
 from app.models import utc_now_iso
+
+_PROFILE_CACHE_TTL = 60.0
+_PROFILE_CACHE: dict[str, tuple[float, "AuthContext"]] = {}
+
+
+def invalidate_profile_cache(user_id: str | None = None) -> None:
+    if user_id:
+        _PROFILE_CACHE.pop(user_id, None)
+    else:
+        _PROFILE_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -34,15 +45,24 @@ def _extract_api_key(request: Request) -> str | None:
 
 
 def _ensure_user_and_household(user_id: str, email: str) -> AuthContext:
+    use_cache = get_settings().app_env != "test"
+    if use_cache:
+        hit = _PROFILE_CACHE.get(user_id)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+
     existing = get_item(f"USER#{user_id}", "PROFILE")
     if existing:
-        return AuthContext(
+        ctx = AuthContext(
             user_id=user_id,
             email=str(existing.get("email", email)),
             name=str(existing.get("name", email.split("@")[0])),
             household_id=str(existing["household_id"]),
             default_currency=str(existing.get("default_currency", "GBP")),
         )
+        if use_cache:
+            _PROFILE_CACHE[user_id] = (time.monotonic() + _PROFILE_CACHE_TTL, ctx)
+        return ctx
 
     household_id = f"hh_{user_id.replace('-', '')[:10]}"
     now = utc_now_iso()

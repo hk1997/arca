@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
@@ -32,13 +33,14 @@ from app.models import (
     PortfolioCreate,
     TransferCreate,
 )
-from app.modules import auth, brain, expenses, goals, portfolio, wealth
+from app.modules import brain, expenses, goals, portfolio, wealth
 from app.modules.oauth import (
     DEFAULT_SCOPES,
     MCP_CORS_HEADERS,
     public_base_url,
     verify_oauth_access_token,
 )
+from app.services.market import get_commodity_prices_per_gram, get_fx_rates
 
 router = APIRouter(tags=["mcp"])
 
@@ -719,29 +721,23 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
     if name == "get_net_worth":
         scope = str(args.get("scope") or "household")
         currency = str(args.get("currency") or "GBP")
-        boot = auth.get_bootstrap(ctx=ctx)
-        fx = boot.get("fx", {}).get("rates", {"GBP": 1.0, "USD": 1.27, "INR": 107.4})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_fx = pool.submit(get_fx_rates)
+            f_accounts = pool.submit(wealth.list_accounts, scope, ctx)
+            f_unified = pool.submit(portfolio.unified_portfolio, "GBP", scope, ctx)
+            fx = f_fx.result() or {"GBP": 1.0, "USD": 1.27, "INR": 107.4}
+            f_comm = pool.submit(get_commodity_prices_per_gram, fx)
+            accounts = f_accounts.result()
+            unified = f_unified.result()
+            commodities = f_comm.result()
+
         rate = float(fx.get(currency, 1.0))
-        me = boot.get("me", {})
-        my_id = str(me.get("user_id", ""))
 
         def conv(val: float, from_curr: str) -> float:
             fr = float(fx.get(from_curr, 1.0)) or 1.0
             return (val / fr) * rate
 
-        accounts = boot.get("accounts", [])
-        if scope == "solo":
-            accounts = [a for a in accounts if str(a.get("owner_id", "")) == my_id]
-        portfolios = boot.get("unified", {}).get("portfolios", [])
-        if scope == "solo":
-            portfolios = [p for p in portfolios if str(p.get("owner_id", "")) == my_id]
-        visible_pids = {str(p.get("id")) for p in portfolios}
-        holdings = [
-            h
-            for h in boot.get("unified", {}).get("holdings", [])
-            if str(h.get("portfolio_id")) in visible_pids
-        ]
-        equities = sum(conv(float(h.get("value", 0.0)), "GBP") for h in holdings)
+        equities = conv(float(unified.get("total_value", 0.0)), "GBP")
 
         buckets: dict[str, float] = {
             "equities": equities,
@@ -763,7 +759,7 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
 
         assets = sum(buckets.values())
         return {
-            "user": me.get("name"),
+            "user": ctx.name,
             "scope": scope,
             "currency": currency,
             "net_worth": round(assets - liabilities, 2),
@@ -771,8 +767,8 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             "total_liabilities": round(liabilities, 2),
             "breakdown": {k: round(v, 2) for k, v in buckets.items()},
             "fx_from_gbp": fx,
-            "gold_24k_per_gram": boot.get("commodity_prices", {}).get("gold_24k"),
-            "gold_22k_per_gram": boot.get("commodity_prices", {}).get("gold_22k"),
+            "gold_24k_per_gram": commodities.get("gold_24k"),
+            "gold_22k_per_gram": commodities.get("gold_22k"),
         }
 
     if name == "list_accounts":

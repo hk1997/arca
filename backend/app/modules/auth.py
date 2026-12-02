@@ -1,12 +1,13 @@
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.db import delete_item, get_item, put_item, query_prefix
-from app.deps import AuthContext, get_auth_context, hash_api_key
+from app.deps import AuthContext, get_auth_context, hash_api_key, invalidate_profile_cache
 from app.models import ApiKeyCreate, JoinHouseholdRequest, UpdateProfileRequest, utc_now_iso
 from app.modules.automations import get_latest_digest, list_automations
 from app.modules.expenses import get_budget, list_category_rules, list_expenses
@@ -20,17 +21,33 @@ router = APIRouter(prefix="/api/v1", tags=["auth"])
 
 @router.get("/bootstrap")
 def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    """Single-request initial sync payload (avoids multi-Lambda concurrency bursts)."""
-    me = get_me(ctx=ctx)
-    rates = get_fx_rates()
-    accounts = list_accounts(scope="household", ctx=ctx)
-    expenses = list_expenses(month=None, scope="household", ctx=ctx)
-    rules = list_category_rules(ctx=ctx)
-    unified = unified_portfolio(currency="GBP", scope="household", ctx=ctx)
-    goals = list_goals(ctx=ctx)
-    automations = list_automations(ctx=ctx)
-    budget = get_budget(ctx=ctx)
-    latest_digest = get_latest_digest(ctx=ctx)
+    """Single-request initial sync payload (parallelized in-process, zero extra Lambda bursts)."""
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        f_me = pool.submit(get_me, ctx)
+        f_rates = pool.submit(get_fx_rates)
+        f_accounts = pool.submit(list_accounts, "household", ctx)
+        f_expenses = pool.submit(list_expenses, None, "household", ctx)
+        f_rules = pool.submit(list_category_rules, ctx)
+        f_unified = pool.submit(unified_portfolio, "GBP", "household", ctx)
+        f_goals = pool.submit(list_goals, ctx)
+        f_automations = pool.submit(list_automations, ctx)
+        f_budget = pool.submit(get_budget, ctx)
+        f_digest = pool.submit(get_latest_digest, ctx)
+        f_snaps = pool.submit(query_prefix, f"HH#{ctx.household_id}", "SNAP#")
+
+        me = f_me.result()
+        rates = f_rates.result()
+        f_commodities = pool.submit(get_commodity_prices_per_gram, rates)
+        accounts = f_accounts.result()
+        expenses = f_expenses.result()
+        rules = f_rules.result()
+        unified = f_unified.result()
+        goals = f_goals.result()
+        automations = f_automations.result()
+        budget = f_budget.result()
+        latest_digest = f_digest.result()
+        snaps = f_snaps.result()
+        commodities = f_commodities.result()
 
     # Reuse already-fetched live equity valuation + accounts for today's net-worth point
     assets_gbp = float(unified.get("total_value", 0.0))
@@ -56,7 +73,6 @@ def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any
         "total_liabilities_gbp": round(liabilities_gbp, 2),
         "net_worth_gbp": round(assets_gbp - liabilities_gbp, 2),
     }
-    snaps = query_prefix(f"HH#{ctx.household_id}", "SNAP#")
     if snaps and snaps[-1].get("date") == today:
         snaps[-1] = live_point
     else:
@@ -65,7 +81,7 @@ def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any
     return {
         "me": me,
         "fx": {"base": "GBP", "rates": rates},
-        "commodity_prices": get_commodity_prices_per_gram(rates),
+        "commodity_prices": commodities,
         "accounts": accounts,
         "expenses": expenses,
         "rules": rules,
@@ -109,6 +125,7 @@ def update_me(
         profile["default_currency"] = payload.default_currency
     profile["updated_at"] = utc_now_iso()
     put_item(profile)
+    invalidate_profile_cache(ctx.user_id)
     return {
         "user_id": ctx.user_id,
         "email": profile["email"],
@@ -162,6 +179,7 @@ def join_household(
         profile["household_id"] = target_hh_id
         profile["updated_at"] = utc_now_iso()
         put_item(profile)
+        invalidate_profile_cache(ctx.user_id)
 
     return {"household_id": target_hh_id, "members": members}
 

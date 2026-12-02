@@ -1,8 +1,10 @@
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import get_settings
@@ -32,14 +34,37 @@ def from_ddb(value: Any) -> Any:
     return value
 
 
+_DDB_CONFIG = Config(max_pool_connections=25, tcp_keepalive=True)
+
+
+@lru_cache(maxsize=4)
+def _cached_dynamodb_resource(region: str) -> Any:
+    return boto3.resource("dynamodb", region_name=region, config=_DDB_CONFIG)
+
+
+@lru_cache(maxsize=4)
+def _cached_table(region: str, table_name: str) -> Any:
+    return _cached_dynamodb_resource(region).Table(table_name)
+
+
+def clear_db_cache() -> None:
+    _cached_table.cache_clear()
+    _cached_dynamodb_resource.cache_clear()
+
+
 def get_dynamodb_resource() -> Any:
     settings = get_settings()
-    return boto3.resource("dynamodb", region_name=settings.aws_region)
+    if settings.app_env == "test":
+        return boto3.resource("dynamodb", region_name=settings.aws_region)
+    return _cached_dynamodb_resource(settings.aws_region)
 
 
 def get_table() -> Any:
     settings = get_settings()
-    return get_dynamodb_resource().Table(settings.table_name)
+    if settings.app_env == "test":
+        ddb = boto3.resource("dynamodb", region_name=settings.aws_region)
+        return ddb.Table(settings.table_name)
+    return _cached_table(settings.aws_region, settings.table_name)
 
 
 def check_table_health() -> str:
