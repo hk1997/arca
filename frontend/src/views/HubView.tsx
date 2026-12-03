@@ -106,9 +106,19 @@ export function HubView() {
   const [joining, setJoining] = useState(false)
   const [platformOpen, setPlatformOpen] = useState(false)
 
-  // Personal API Keys for Gemini CLI & Remote MCP
+  // Personal API Keys & Connected OAuth AI Clients for Gemini App / CLI MCP
   const [apiKeys, setApiKeys] = useState<
     Array<{ id: string; name: string; prefix: string; created_at: string }>
+  >([])
+  const [oauthClients, setOauthClients] = useState<
+    Array<{
+      client_id: string
+      client_name: string
+      scope: string
+      connected_at: string
+      last_refreshed_at: string
+      expires_at: number
+    }>
   >([])
   const [newKeyName, setNewKeyName] = useState('Gemini CLI MCP')
   const [creatingKey, setCreatingKey] = useState(false)
@@ -275,6 +285,20 @@ export function HubView() {
           if (active && Array.isArray(keys)) setApiKeys(keys)
         })
         .catch(() => {})
+      apiFetch<
+        Array<{
+          client_id: string
+          client_name: string
+          scope: string
+          connected_at: string
+          last_refreshed_at: string
+          expires_at: number
+        }>
+      >('/api/v1/oauth/clients')
+        .then((clients) => {
+          if (active && Array.isArray(clients)) setOauthClients(clients)
+        })
+        .catch(() => {})
     }
     return () => {
       active = false
@@ -310,6 +334,13 @@ export function HubView() {
     setApiKeys((prev) => prev.filter((k) => k.id !== keyId))
     if (mode === 'live') {
       await apiFetch(`/api/v1/api-keys/${keyId}`, { method: 'DELETE' }).catch(() => {})
+    }
+  }
+
+  const handleRevokeOauthClient = async (clientId: string) => {
+    setOauthClients((prev) => prev.filter((c) => c.client_id !== clientId))
+    if (mode === 'live') {
+      await apiFetch(`/api/v1/oauth/clients/${clientId}`, { method: 'DELETE' }).catch(() => {})
     }
   }
 
@@ -714,6 +745,47 @@ export function HubView() {
             Connected Apps &rarr; <strong className="text-[#f3f5f7]">Add a custom app</strong>,
             paste this URL and sign in with your Arca email code, password, or API key.
           </p>
+        </div>
+
+        {/* Connected AI Clients (OAuth 2.1 Sessions) */}
+        <div className="mt-3 rounded-lg border border-[#1f2733] bg-[#090b0e] p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-[#f3f5f7]">
+              Connected AI Clients (OAuth 2.1)
+            </span>
+            <span className="text-[11px] text-[#687588]">{oauthClients.length} connected</span>
+          </div>
+          {oauthClients.length === 0 ? (
+            <p className="mt-1.5 text-[11px] text-[#687588]">
+              {mode === 'live'
+                ? 'No active OAuth sessions tracked yet. New or refreshed Gemini App connections appear here.'
+                : 'Sign in on AWS to manage live OAuth AI client sessions.'}
+            </p>
+          ) : (
+            <ul className="mt-2 divide-y divide-[#1f2733]">
+              {oauthClients.map((c) => (
+                <li
+                  key={c.client_id}
+                  className="flex items-center justify-between gap-2 py-2 text-xs first:pt-0 last:pb-0"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-[#f3f5f7]">{c.client_name}</p>
+                    <p className="truncate text-[10px] text-[#687588]">
+                      {c.scope} · Last active{' '}
+                      {c.last_refreshed_at ? c.last_refreshed_at.slice(0, 10) : 'recently'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRevokeOauthClient(c.client_id)}
+                    className="shrink-0 rounded-md border border-[#f06464]/35 bg-[#f06464]/10 px-2 py-0.5 text-[11px] font-medium text-[#f06464] hover:bg-[#f06464]/20"
+                  >
+                    Disconnect
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
 
         <p className="mt-3 text-xs text-[#687588]">

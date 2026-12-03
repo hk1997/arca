@@ -16,12 +16,12 @@ from typing import Any
 from urllib.parse import urlencode, urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.config import get_settings
-from app.db import delete_item, get_item, put_item
-from app.deps import AuthContext, _ensure_user_and_household, hash_api_key
+from app.db import delete_item, get_item, put_item, query_prefix
+from app.deps import AuthContext, _ensure_user_and_household, get_auth_context, hash_api_key
 from app.models import utc_now_iso
 
 router = APIRouter(tags=["oauth"])
@@ -757,16 +757,20 @@ def _issue_token_pair(
     user_id: str,
     email: str,
     client_id: str,
+    client_name: str = "MCP Client",
     scope: str,
     resource: str,
 ) -> JSONResponse:
     now_ts = int(time.time())
+    now_iso = utc_now_iso()
     access_token = f"arca_at_{secrets.token_urlsafe(32)}"
     refresh_token = f"arca_rt_{secrets.token_urlsafe(32)}"
+    access_hash = _sha256_hex(access_token)
+    refresh_hash = _sha256_hex(refresh_token)
 
     put_item(
         {
-            "pk": f"OAUTH_TOKEN#{_sha256_hex(access_token)}",
+            "pk": f"OAUTH_TOKEN#{access_hash}",
             "sk": "META",
             "user_id": user_id,
             "email": email,
@@ -776,12 +780,12 @@ def _issue_token_pair(
             "revoked": False,
             "expires_at": now_ts + ACCESS_TOKEN_TTL_SECONDS,
             "ttl": now_ts + ACCESS_TOKEN_TTL_SECONDS,
-            "created_at": utc_now_iso(),
+            "created_at": now_iso,
         }
     )
     put_item(
         {
-            "pk": f"OAUTH_REFRESH#{_sha256_hex(refresh_token)}",
+            "pk": f"OAUTH_REFRESH#{refresh_hash}",
             "sk": "META",
             "user_id": user_id,
             "email": email,
@@ -791,7 +795,28 @@ def _issue_token_pair(
             "revoked": False,
             "expires_at": now_ts + REFRESH_TOKEN_TTL_SECONDS,
             "ttl": now_ts + REFRESH_TOKEN_TTL_SECONDS,
-            "created_at": utc_now_iso(),
+            "created_at": now_iso,
+        }
+    )
+    # Track per-user connected OAuth client session for Hub management & 1-tap revocation
+    prev_sess = get_item(f"USER#{user_id}", f"OAUTH_SESSION#{client_id}")
+    prev_access_hash = str(prev_sess.get("access_hash", "")) if prev_sess else ""
+    connected_at = str(prev_sess.get("connected_at", now_iso)) if prev_sess else now_iso
+    put_item(
+        {
+            "pk": f"USER#{user_id}",
+            "sk": f"OAUTH_SESSION#{client_id}",
+            "client_id": client_id,
+            "client_name": client_name,
+            "scope": scope,
+            "resource": resource,
+            "access_hash": access_hash,
+            "prev_access_hash": prev_access_hash,
+            "refresh_hash": refresh_hash,
+            "connected_at": connected_at,
+            "last_refreshed_at": now_iso,
+            "expires_at": now_ts + REFRESH_TOKEN_TTL_SECONDS,
+            "ttl": now_ts + REFRESH_TOKEN_TTL_SECONDS,
         }
     )
     return JSONResponse(
@@ -864,6 +889,7 @@ async def oauth_token(request: Request) -> JSONResponse:
             user_id=str(rec["user_id"]),
             email=str(rec.get("email", "oauth@arca.app")),
             client_id=client_id,
+            client_name=str(client.get("client_name", "MCP Client")),
             scope=str(rec.get("scope", DEFAULT_SCOPES)),
             resource=resource,
         )
@@ -888,6 +914,7 @@ async def oauth_token(request: Request) -> JSONResponse:
             user_id=str(rec["user_id"]),
             email=str(rec.get("email", "oauth@arca.app")),
             client_id=client_id,
+            client_name=str(client.get("client_name", "MCP Client")),
             scope=str(rec.get("scope", DEFAULT_SCOPES)),
             resource=str(rec.get("resource", "")),
         )
@@ -912,3 +939,51 @@ async def oauth_revoke(request: Request) -> Response:
         delete_item(f"OAUTH_TOKEN#{h}", "META")
         delete_item(f"OAUTH_REFRESH#{h}", "META")
     return Response(status_code=200, headers=MCP_CORS_HEADERS)
+
+
+@router.get("/api/v1/oauth/clients")
+def list_connected_oauth_clients(
+    ctx: AuthContext = Depends(get_auth_context),
+) -> list[dict[str, Any]]:
+    """List active OAuth 2.1 AI clients (e.g. Gemini App, Claude) authorized by this user."""
+    now_ts = int(time.time())
+    sessions = query_prefix(f"USER#{ctx.user_id}", "OAUTH_SESSION#")
+    active: list[dict[str, Any]] = []
+    for s in sessions:
+        if int(s.get("expires_at", 0)) < now_ts:
+            continue
+        active.append(
+            {
+                "client_id": str(s.get("client_id", "")),
+                "client_name": str(s.get("client_name", "MCP Client")),
+                "scope": str(s.get("scope", DEFAULT_SCOPES)),
+                "connected_at": str(s.get("connected_at", "")),
+                "last_refreshed_at": str(s.get("last_refreshed_at", "")),
+                "expires_at": int(s.get("expires_at", 0)),
+            }
+        )
+    active.sort(key=lambda x: x["last_refreshed_at"], reverse=True)
+    return active
+
+
+@router.delete("/api/v1/oauth/clients/{client_id}")
+def revoke_connected_oauth_client(
+    client_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, str]:
+    """Immediately revoke an OAuth 2.1 client's access & refresh tokens."""
+    sess = get_item(f"USER#{ctx.user_id}", f"OAUTH_SESSION#{client_id}")
+    if not sess:
+        raise HTTPException(status_code=404, detail="Connected OAuth client not found")
+
+    for field, prefix in (
+        ("access_hash", "OAUTH_TOKEN#"),
+        ("prev_access_hash", "OAUTH_TOKEN#"),
+        ("refresh_hash", "OAUTH_REFRESH#"),
+    ):
+        h = str(sess.get(field) or "").strip()
+        if h:
+            delete_item(f"{prefix}{h}", "META")
+
+    delete_item(f"USER#{ctx.user_id}", f"OAUTH_SESSION#{client_id}")
+    return {"status": "revoked", "client_id": client_id}

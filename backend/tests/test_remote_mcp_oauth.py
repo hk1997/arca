@@ -330,9 +330,17 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     new_access = ref_res.json()["access_token"]
     assert new_access.startswith("arca_at_")
 
-    # Revoke access token -> /mcp rejects with 401
-    rev = client.post("/oauth/revoke", data={"token": new_access})
-    assert rev.status_code == 200
+    # Connected AI Clients list shows Gemini App; 1-tap revoke kills access immediately
+    clients_res = client.get("/api/v1/oauth/clients")
+    assert clients_res.status_code == 200
+    connected = clients_res.json()
+    assert any(c["client_id"] == client_id and c["client_name"] == "Gemini App" for c in connected)
+
+    revoke_client = client.delete(f"/api/v1/oauth/clients/{client_id}")
+    assert revoke_client.status_code == 200
+    assert revoke_client.json()["status"] == "revoked"
+    assert client.get("/api/v1/oauth/clients").json() == []
+
     after_rev = client.post(
         "/mcp",
         headers={"Authorization": f"Bearer {new_access}"},

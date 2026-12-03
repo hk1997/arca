@@ -7,6 +7,7 @@ deterministic workout streak/PR analytics, and pure-Python BM25 + keyword search
 
 from __future__ import annotations
 
+import calendar
 import math
 import re
 import uuid
@@ -134,6 +135,62 @@ def _normalize_metadata(item_type: str, metadata: dict[str, Any] | None) -> dict
 
 def _default_status(item_type: str) -> str:
     return "open" if item_type == "todo" else "active"
+
+
+def _next_recurrence_date(base_date_str: str | None, recurrence: str) -> str:
+    """Compute the next YYYY-MM-DD occurrence for a completed recurring todo."""
+    today = datetime.now(UTC).date()
+    try:
+        base = date.fromisoformat(str(base_date_str or "")[:10])
+    except ValueError:
+        base = today
+    anchor = max(base, today)
+    if recurrence == "daily":
+        return (anchor + timedelta(days=1)).isoformat()
+    if recurrence == "weekly":
+        return (anchor + timedelta(days=7)).isoformat()
+    if recurrence == "monthly":
+        year = anchor.year + (1 if anchor.month == 12 else 0)
+        month = 1 if anchor.month == 12 else anchor.month + 1
+        last_day = calendar.monthrange(year, month)[1]
+        return date(year, month, min(anchor.day, last_day)).isoformat()
+    return (anchor + timedelta(days=1)).isoformat()
+
+
+def _spawn_recurring_todo(
+    completed_item: dict[str, Any],
+    ctx: AuthContext,
+    now_iso: str,
+) -> dict[str, Any] | None:
+    if completed_item.get("type") != "todo":
+        return None
+    raw_meta = completed_item.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    recurrence = str(meta.get("recurrence") or "").strip().lower()
+    if recurrence not in {"daily", "weekly", "monthly"}:
+        return None
+    next_id = f"br_{uuid.uuid4().hex[:10]}"
+    next_date = _next_recurrence_date(completed_item.get("date"), recurrence)
+    next_item: dict[str, Any] = {
+        "pk": f"HH#{ctx.household_id}",
+        "sk": f"BRAIN#{next_id}",
+        "id": next_id,
+        "owner_id": str(completed_item.get("owner_id") or ctx.user_id),
+        "type": "todo",
+        "title": str(completed_item.get("title") or "").strip(),
+        "content": str(completed_item.get("content") or "").strip(),
+        "status": "open",
+        "date": next_date,
+        "pinned": False,
+        "tags": list(completed_item.get("tags") or []),
+        "search_keywords": list(completed_item.get("search_keywords") or []),
+        "visibility": str(completed_item.get("visibility") or "solo"),
+        "source": str(completed_item.get("source") or "web"),
+        "metadata": dict(meta),
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    return put_item(next_item)
 
 
 def _visible_items(
@@ -609,7 +666,9 @@ def patch_brain_item(
         raise HTTPException(status_code=404, detail="Brain item not found")
 
     now = utc_now_iso()
-    item_type = payload.type or str(existing.get("type") or "note")
+    existing_type = str(existing.get("type") or "note")
+    prev_status = str(existing.get("status") or _default_status(existing_type))
+    item_type = payload.type or existing_type
     if payload.type is not None:
         existing["type"] = payload.type
     if payload.title is not None:
@@ -638,7 +697,12 @@ def patch_brain_item(
         existing["metadata"] = _normalize_metadata(item_type, merged)
 
     existing["updated_at"] = now
-    return put_item(existing)
+    saved = put_item(existing)
+    if prev_status != "done" and saved.get("status") == "done":
+        spawned = _spawn_recurring_todo(saved, ctx, now)
+        if spawned:
+            return {**saved, "next_occurrence": spawned}
+    return saved
 
 
 @router.delete("/brain/items/{item_id}")

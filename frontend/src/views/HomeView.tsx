@@ -3,11 +3,17 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Bot,
+  Brain,
   Camera,
   CheckCircle2,
   ChevronRight,
+  Circle,
+  Dumbbell,
+  Flame,
   Link2,
   PauseCircle,
+  Plus,
+  Repeat,
   Sparkles,
 } from 'lucide-react'
 import { SparklineChart } from '../components/SparklineChart'
@@ -37,10 +43,47 @@ export function HomeView() {
     expenses,
     goals,
     automations,
+    brainItems,
+    brainWorkoutStats,
+    patchBrainItem,
+    openQuickAdd,
     setActiveTab,
     runAutomationNow,
     backfillNetWorthHistory,
   } = useArca()
+
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const topOpenTodos = useMemo(() => {
+    const prioRank: Record<string, number> = { high: 0, medium: 1, low: 2 }
+    return brainItems
+      .filter((i) => i.type === 'todo' && i.status === 'open')
+      .sort((a, b) => {
+        const da = a.date || '9999-12-31'
+        const db = b.date || '9999-12-31'
+        if (da !== db) return da.localeCompare(db)
+        const pa = prioRank[String(a.metadata?.priority || 'medium')] ?? 1
+        const pb = prioRank[String(b.metadata?.priority || 'medium')] ?? 1
+        return pa - pb
+      })
+      .slice(0, 4)
+  }, [brainItems])
+
+  const last7DaysActivity = useMemo(() => {
+    const workoutDateSet = new Set(
+      brainItems
+        .filter((i) => i.type === 'workout' && i.status !== 'archived' && i.date)
+        .map((i) => String(i.date).slice(0, 10)),
+    )
+    const days: Array<{ iso: string; label: string; active: boolean }> = []
+    const now = new Date()
+    for (let i = 6; i >= 0; i -= 1) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i))
+      const iso = d.toISOString().slice(0, 10)
+      const label = d.toLocaleDateString('en-GB', { weekday: 'narrow', timeZone: 'UTC' })
+      days.push({ iso, label, active: workoutDateSet.has(iso) })
+    }
+    return days
+  }, [brainItems])
 
   const cashTotal = accounts
     .filter((a) => a.classification === 'asset' && a.accountClass === 'cash')
@@ -283,6 +326,111 @@ export function HomeView() {
             </strong>
           </span>
         </div>
+      </section>
+
+      {/* Today · Second Brain Command Strip */}
+      <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('brain')}
+            className="flex items-center gap-2 text-left text-xs font-semibold uppercase tracking-wider text-[#f3f5f7] hover:text-[#22c58b]"
+          >
+            <Brain className="h-3.5 w-3.5 text-[#38bdf8]" />
+            Today · Second Brain
+          </button>
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#e5a54b]/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#e5a54b]">
+              <Flame className="h-3 w-3" />
+              {brainWorkoutStats.current_streak_days}d streak · {brainWorkoutStats.workouts_7d}/7d
+            </span>
+            <button
+              type="button"
+              onClick={() => openQuickAdd('todo')}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2 py-1 text-[11px] font-medium text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]"
+            >
+              <Plus className="h-3 w-3" />
+              Todo
+            </button>
+            <button
+              type="button"
+              onClick={() => openQuickAdd('workout')}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2 py-1 text-[11px] font-medium text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]"
+            >
+              <Dumbbell className="h-3 w-3" />
+              Workout
+            </button>
+          </div>
+        </div>
+
+        {/* 7-day workout dots */}
+        <div className="mt-3 flex items-center justify-between rounded-lg bg-[#090b0e] px-3 py-2">
+          <span className="text-[11px] text-[#687588]">Last 7 days training</span>
+          <div className="flex items-center gap-1.5">
+            {last7DaysActivity.map((day) => (
+              <div key={day.iso} className="flex flex-col items-center gap-0.5" title={day.iso}>
+                <span
+                  className={`h-2.5 w-2.5 rounded-full transition ${
+                    day.active ? 'bg-[#22c58b]' : 'bg-[#1f2733]'
+                  }`}
+                />
+                <span className="text-[9px] text-[#687588]">{day.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Top Open Todos */}
+        {topOpenTodos.length > 0 ? (
+          <ul className="mt-3 space-y-1.5">
+            {topOpenTodos.map((todo) => {
+              const isOverdue = Boolean(todo.date && todo.date < todayIso)
+              const isToday = Boolean(todo.date && todo.date === todayIso)
+              const rec = String(todo.metadata?.recurrence || '')
+              return (
+                <li
+                  key={todo.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[#1f2733]/70 bg-[#090b0e] px-3 py-2 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void patchBrainItem(todo.id, { status: 'done' })}
+                    aria-label={`Complete ${todo.title}`}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                  >
+                    <Circle className="h-4 w-4 shrink-0 text-[#687588] transition hover:text-[#22c58b]" />
+                    <span className="truncate font-medium text-[#f3f5f7]">{todo.title}</span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {rec && (
+                      <span className="inline-flex items-center gap-0.5 rounded-full bg-[#38bdf8]/12 px-1.5 py-0.5 text-[10px] capitalize text-[#38bdf8]">
+                        <Repeat className="h-2.5 w-2.5" />
+                        {rec}
+                      </span>
+                    )}
+                    {todo.date && (
+                      <span
+                        className={`text-[10px] font-medium tabular-nums ${
+                          isOverdue
+                            ? 'text-[#f06464]'
+                            : isToday
+                              ? 'text-[#22c58b]'
+                              : 'text-[#687588]'
+                        }`}
+                      >
+                        {isOverdue ? 'Overdue' : isToday ? 'Today' : todo.date}
+                      </span>
+                    )}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        ) : (
+          <p className="mt-3 text-xs text-[#687588]">
+            No open todos — add one above or ask Gemini to remember an action item.
+          </p>
+        )}
       </section>
 
       {/* Actionable Triage Banner if uncategorized items exist */}

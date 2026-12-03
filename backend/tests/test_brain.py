@@ -249,3 +249,41 @@ def test_brain_four_unified_mcp_tools(client: TestClient) -> None:
     # 5. Delete via brain_delete
     deleted = call_tool(7, "brain_delete", {"id": todo["id"]})
     assert deleted["status"] == "deleted"
+
+
+def test_recurring_todo_auto_rollover_and_bootstrap_briefing(client: TestClient) -> None:
+    today = datetime.now(UTC).date()
+    today_iso = today.isoformat()
+
+    created = client.post(
+        "/api/v1/brain/items",
+        json={
+            "type": "todo",
+            "title": "Pay Rent",
+            "date": today_iso,
+            "tags": ["bills"],
+            "visibility": "household",
+            "metadata": {"priority": "high", "recurrence": "weekly"},
+        },
+    )
+    assert created.status_code == 200
+    todo_id = created.json()["id"]
+
+    # Completing a recurring todo automatically spawns the next occurrence
+    done = client.patch(f"/api/v1/brain/items/{todo_id}", json={"status": "done"})
+    assert done.status_code == 200
+    body = done.json()
+    assert body["status"] == "done"
+    nxt = body.get("next_occurrence")
+    assert nxt is not None
+    assert nxt["status"] == "open"
+    assert nxt["title"] == "Pay Rent"
+    assert nxt["date"] == (today + timedelta(days=7)).isoformat()
+    assert nxt["metadata"]["recurrence"] == "weekly"
+
+    # Bootstrap includes live brain_briefing with the newly spawned open todo
+    boot = client.get("/api/v1/bootstrap")
+    assert boot.status_code == 200
+    brief = boot.json()["brain_briefing"]
+    assert brief["counts"]["open_todos"] == 1
+    assert brief["open_todos"][0]["id"] == nxt["id"]

@@ -171,6 +171,14 @@ class ArcaStack(Stack):
             "ArcaHttpApi",
             api_name=f"arca-{stage}-http-api",
         )
+        # Guard Lambda's 10-concurrency cap from bots/scanners hitting public /oauth or /mcp
+        if http_api.default_stage is not None:
+            cfn_stage = http_api.default_stage.node.default_child
+            if cfn_stage is not None:
+                cfn_stage.add_property_override(
+                    "DefaultRouteSettings",
+                    {"ThrottlingRateLimit": 5, "ThrottlingBurstLimit": 10},
+                )
 
         api_integration = integrations.HttpLambdaIntegration("ArcaApiIntegration", api_fn)
         jwt_authorizer = authorizers.HttpUserPoolAuthorizer(

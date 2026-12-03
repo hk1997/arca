@@ -599,6 +599,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         net_worth_history?: Array<Record<string, unknown>>
         budget?: { monthly_limit_gbp?: number; category_limits_gbp?: Record<string, number> }
         latest_digest?: Record<string, unknown>
+        brain_briefing?: {
+          pinned_memories?: RawBrainItem[]
+          open_todos?: RawBrainItem[]
+          recent_workouts?: RawBrainItem[]
+          workout_stats?: BrainWorkoutStats
+        }
       }>('/api/v1/bootstrap')
 
       const me = boot.me
@@ -807,6 +813,28 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         })
       } else {
         setLatestDigest(null)
+      }
+
+      if (boot.brain_briefing) {
+        const bb = boot.brain_briefing
+        const seen = new Map<string, BrainItem>()
+        for (const raw of [
+          ...(bb.pinned_memories || []),
+          ...(bb.open_todos || []),
+          ...(bb.recent_workouts || []),
+        ]) {
+          const mapped = mapRawBrainItem(raw)
+          seen.set(mapped.id, mapped)
+        }
+        setBrainItems((prev) => {
+          // Merge briefing items into existing brain state without wiping loaded history
+          const merged = new Map(prev.map((i) => [i.id, i]))
+          for (const [id, it] of seen.entries()) merged.set(id, it)
+          return [...merged.values()]
+        })
+        if (bb.workout_stats) {
+          setBrainWorkoutStats(bb.workout_stats)
+        }
       }
     } catch (err: unknown) {
       if (err instanceof ApiError && err.status === 401 && cognitoEnabled) {
@@ -2164,23 +2192,33 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           if (patch.visibility !== undefined) body.visibility = patch.visibility
           if (patch.metadata !== undefined) body.metadata = patch.metadata
 
-          const updated = await apiFetch<RawBrainItem>(`/api/v1/brain/items/${itemId}`, {
-            method: 'PATCH',
-            body: JSON.stringify(body),
-          })
+          const updated = await apiFetch<RawBrainItem & { next_occurrence?: RawBrainItem }>(
+            `/api/v1/brain/items/${itemId}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify(body),
+            },
+          )
           const mapped = mapRawBrainItem(updated)
+          const spawned = updated.next_occurrence ? mapRawBrainItem(updated.next_occurrence) : null
           setBrainItems((prev) => {
-            const next = prev.map((i) => (i.id === mapped.id ? mapped : i))
+            const base = prev.map((i) => (i.id === mapped.id ? mapped : i))
+            const next = spawned ? [spawned, ...base] : base
             setBrainWorkoutStats(computeDemoWorkoutStats(next))
             return next
           })
+          if (spawned) {
+            showToast('success', `Completed! Next scheduled for ${spawned.date ?? 'upcoming'}`)
+          }
         },
         'Saved',
       )
       return
     }
 
+    let spawnedDemo: BrainItem | null = null
     setBrainItems((prev) => {
+      const target = prev.find((i) => i.id === itemId)
       const next = prev.map((i) => {
         if (i.id !== itemId) return i
         return {
@@ -2192,9 +2230,35 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           updatedAt: new Date().toISOString(),
         }
       })
+      if (
+        target &&
+        target.type === 'todo' &&
+        target.status !== 'done' &&
+        patch.status === 'done' &&
+        typeof target.metadata?.recurrence === 'string' &&
+        target.metadata.recurrence
+      ) {
+        const rec = target.metadata.recurrence
+        const base = new Date(`${target.date || new Date().toISOString().slice(0, 10)}T00:00:00Z`)
+        if (rec === 'daily') base.setUTCDate(base.getUTCDate() + 1)
+        else if (rec === 'weekly') base.setUTCDate(base.getUTCDate() + 7)
+        else if (rec === 'monthly') base.setUTCMonth(base.getUTCMonth() + 1)
+        spawnedDemo = {
+          ...target,
+          id: `br_local_${Date.now().toString(36)}`,
+          status: 'open',
+          date: base.toISOString().slice(0, 10),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }
+        next.unshift(spawnedDemo)
+      }
       setBrainWorkoutStats(computeDemoWorkoutStats(next))
       return next
     })
+    if (spawnedDemo) {
+      showToast('success', `Completed! Next scheduled for ${(spawnedDemo as BrainItem).date}`)
+    }
   }
 
   const deleteBrainItem = async (itemId: string): Promise<void> => {

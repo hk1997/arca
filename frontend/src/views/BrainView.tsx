@@ -9,6 +9,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  Repeat,
   Search,
   Sparkles,
   StickyNote,
@@ -106,6 +107,7 @@ export function BrainView() {
   const [formKeywords, setFormKeywords] = useState('')
   const [formVisibility, setFormVisibility] = useState<BrainVisibility>('solo')
   const [formPriority, setFormPriority] = useState<'low' | 'medium' | 'high'>('medium')
+  const [formRecurrence, setFormRecurrence] = useState<'' | 'daily' | 'weekly' | 'monthly'>('')
   const [formWorkoutType, setFormWorkoutType] = useState<string>('strength')
   const [formDuration, setFormDuration] = useState('')
   const [formRpe, setFormRpe] = useState('')
@@ -201,6 +203,7 @@ export function BrainView() {
     setFormKeywords('')
     setFormVisibility('solo')
     setFormPriority('medium')
+    setFormRecurrence('')
     setFormWorkoutType('strength')
     setFormDuration('')
     setFormRpe('')
@@ -224,6 +227,10 @@ export function BrainView() {
     setFormVisibility(item.visibility)
     const prio = String(item.metadata?.priority || 'medium')
     setFormPriority(prio === 'high' || prio === 'low' ? prio : 'medium')
+    const rec = String(item.metadata?.recurrence || '')
+    setFormRecurrence(
+      rec === 'daily' || rec === 'weekly' || rec === 'monthly' ? rec : '',
+    )
     setFormWorkoutType(String(item.metadata?.workout_type || 'strength'))
     setFormDuration(
       item.metadata?.duration_min != null ? String(item.metadata.duration_min) : '',
@@ -248,6 +255,7 @@ export function BrainView() {
     const metadata: Record<string, unknown> = {}
     if (formType === 'todo') {
       metadata.priority = formPriority
+      if (formRecurrence) metadata.recurrence = formRecurrence
     } else if (formType === 'workout') {
       metadata.workout_type = formWorkoutType
       if (formDuration.trim()) metadata.duration_min = Number(formDuration)
@@ -346,6 +354,13 @@ export function BrainView() {
               {isTodo && prio === 'high' && !isDone && (
                 <span className="rounded-full bg-[#f06464]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#f06464]">
                   High
+                </span>
+              )}
+
+              {isTodo && Boolean(item.metadata?.recurrence) && (
+                <span className="inline-flex items-center gap-0.5 rounded-full bg-[#38bdf8]/12 px-2 py-0.5 text-[10px] font-medium capitalize text-[#38bdf8]">
+                  <Repeat className="h-2.5 w-2.5" />
+                  {String(item.metadata.recurrence)}
                 </span>
               )}
 
@@ -846,7 +861,7 @@ export function BrainView() {
 
               {/* Type-specific structured fields */}
               {formType === 'todo' && (
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-3 gap-2.5">
                   <div>
                     <label htmlFor="br-due" className="block text-xs font-medium text-[#98a4b5]">
                       Due Date
@@ -856,7 +871,7 @@ export function BrainView() {
                       type="date"
                       value={formDate}
                       onChange={(e) => setFormDate(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-sm text-[#f3f5f7]"
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7]"
                     />
                   </div>
                   <div>
@@ -869,11 +884,31 @@ export function BrainView() {
                       onChange={(e) =>
                         setFormPriority(e.target.value as 'low' | 'medium' | 'high')
                       }
-                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-3 py-2 text-sm text-[#f3f5f7]"
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7]"
                     >
                       <option value="high">High</option>
                       <option value="medium">Medium</option>
                       <option value="low">Low</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="br-rec" className="block text-xs font-medium text-[#98a4b5]">
+                      Repeat
+                    </label>
+                    <select
+                      id="br-rec"
+                      value={formRecurrence}
+                      onChange={(e) =>
+                        setFormRecurrence(
+                          e.target.value as '' | 'daily' | 'weekly' | 'monthly',
+                        )
+                      }
+                      className="mt-1 w-full rounded-xl border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs text-[#f3f5f7]"
+                    >
+                      <option value="">None</option>
+                      <option value="daily">Daily</option>
+                      <option value="weekly">Weekly</option>
+                      <option value="monthly">Monthly</option>
                     </select>
                   </div>
                 </div>

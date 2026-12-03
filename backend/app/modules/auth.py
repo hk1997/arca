@@ -10,6 +10,7 @@ from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context, hash_api_key, invalidate_profile_cache
 from app.models import ApiKeyCreate, JoinHouseholdRequest, UpdateProfileRequest, utc_now_iso
 from app.modules.automations import get_latest_digest, list_automations
+from app.modules.brain import get_brain_briefing
 from app.modules.expenses import get_budget, list_category_rules, list_expenses
 from app.modules.goals import list_goals
 from app.modules.portfolio import unified_portfolio
@@ -34,6 +35,7 @@ def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any
         f_budget = pool.submit(get_budget, ctx)
         f_digest = pool.submit(get_latest_digest, ctx)
         f_snaps = pool.submit(query_prefix, f"HH#{ctx.household_id}", "SNAP#")
+        f_brain = pool.submit(get_brain_briefing, "household", ctx)
 
         me = f_me.result()
         rates = f_rates.result()
@@ -47,6 +49,7 @@ def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any
         budget = f_budget.result()
         latest_digest = f_digest.result()
         snaps = f_snaps.result()
+        brain_briefing = f_brain.result()
         commodities = f_commodities.result()
 
     # Reuse already-fetched live equity valuation + accounts for today's net-worth point
@@ -91,6 +94,7 @@ def get_bootstrap(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any
         "net_worth_history": snaps,
         "budget": budget,
         "latest_digest": latest_digest,
+        "brain_briefing": brain_briefing,
     }
 
 

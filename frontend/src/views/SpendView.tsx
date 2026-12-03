@@ -283,7 +283,10 @@ export function SpendView() {
     }
   }, [expenses])
 
+  const [loggingBills, setLoggingBills] = useState(false)
+
   // Recurring Bills & Subscriptions Radar (merchants appearing across >= 2 distinct months)
+  const currentMonthIso = new Date().toISOString().slice(0, 7)
   const recurringBills = useMemo(() => {
     const groups = new Map<
       string,
@@ -293,6 +296,7 @@ export function SpendView() {
         months: Set<string>
         amountsGbp: number[]
         lastDate: string
+        isJoint: boolean
       }
     >()
     for (const e of expenses) {
@@ -305,13 +309,15 @@ export function SpendView() {
         months: new Set<string>(),
         amountsGbp: [],
         lastDate: e.date,
+        isJoint: e.isJoint,
       }
       g.months.add(e.month)
       g.amountsGbp.push(e.amountGbp)
-      if (e.date > g.lastDate) {
+      if (e.date >= g.lastDate) {
         g.lastDate = e.date
         g.display = e.merchant
         g.category = e.category
+        g.isJoint = e.isJoint
       }
       groups.set(key, g)
     }
@@ -331,6 +337,8 @@ export function SpendView() {
           avgGbp,
           lastDate: g.lastDate,
           isFixed,
+          isJoint: g.isJoint,
+          loggedThisMonth: g.months.has(currentMonthIso),
         }
       })
       .sort((a, b) => Number(b.isFixed) - Number(a.isFixed) || b.avgGbp - a.avgGbp)
@@ -338,9 +346,32 @@ export function SpendView() {
     const fixedMonthlyGbp = detected
       .filter((d) => d.isFixed)
       .reduce((sum, d) => sum + d.avgGbp, 0)
+    const missingFixed = detected.filter((d) => d.isFixed && !d.loggedThisMonth)
     const allRecurringMonthlyGbp = detected.reduce((sum, d) => sum + d.avgGbp, 0)
-    return { items: detected, fixedMonthlyGbp, allRecurringMonthlyGbp }
-  }, [expenses])
+    return { items: detected, fixedMonthlyGbp, allRecurringMonthlyGbp, missingFixed }
+  }, [expenses, currentMonthIso])
+
+  const handleLogRecurringBills = async (
+    bills: Array<{ merchant: string; category: string; avgGbp: number; isJoint: boolean }>,
+  ) => {
+    if (loggingBills || bills.length === 0) return
+    setLoggingBills(true)
+    try {
+      const todayIso = new Date().toISOString().slice(0, 10)
+      await commitExpensesCsv(
+        bills.map((b) => ({
+          date: todayIso,
+          merchant: b.merchant,
+          amount: Number(b.avgGbp.toFixed(2)),
+          currency: 'GBP',
+          category: b.category,
+          is_joint: b.isJoint,
+        })),
+      )
+    } finally {
+      setLoggingBills(false)
+    }
+  }
 
   const openEditExpense = (item: ExpenseItem) => {
     setEditingExpense(item)
@@ -1087,9 +1118,23 @@ export function SpendView() {
           </div>
 
           <section className="rounded-xl border border-[#1f2733] bg-[#11151b]">
-            <div className="flex items-center gap-2 border-b border-[#1f2733] px-4 py-3 text-xs font-semibold uppercase tracking-wider text-[#98a4b5]">
-              <Repeat className="h-3.5 w-3.5 text-[#22c58b]" />
-              Detected Subscriptions &amp; Recurring Spend
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1f2733] px-4 py-3">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#98a4b5]">
+                <Repeat className="h-3.5 w-3.5 text-[#22c58b]" />
+                Detected Subscriptions &amp; Recurring Spend
+              </div>
+              {recurringBills.missingFixed.length > 0 && (
+                <button
+                  type="button"
+                  disabled={loggingBills}
+                  onClick={() => void handleLogRecurringBills(recurringBills.missingFixed)}
+                  className="rounded-lg bg-[#22c58b] px-2.5 py-1 text-[11px] font-semibold text-[#06130e] transition hover:bg-[#1eb37d] disabled:opacity-40"
+                >
+                  {loggingBills
+                    ? 'Logging...'
+                    : `Log ${recurringBills.missingFixed.length} Fixed Bill${recurringBills.missingFixed.length === 1 ? '' : 's'} for ${formatShortMonth(currentMonthIso)}`}
+                </button>
+              )}
             </div>
             {recurringBills.items.length === 0 ? (
               <p className="p-8 text-center text-xs text-[#687588]">
@@ -1120,11 +1165,27 @@ export function SpendView() {
                         {bill.lastDate}
                       </p>
                     </div>
-                    <div className="shrink-0 text-right tabular-nums">
-                      <p className="font-semibold text-[#f3f5f7]">
-                        ~{formatMoney(convertCurrency(bill.avgGbp, 'GBP', currency), currency)}
-                      </p>
-                      <p className="text-[10px] text-[#687588]">avg / charge</p>
+                    <div className="flex shrink-0 items-center gap-2.5 tabular-nums">
+                      <div className="text-right">
+                        <p className="font-semibold text-[#f3f5f7]">
+                          ~{formatMoney(convertCurrency(bill.avgGbp, 'GBP', currency), currency)}
+                        </p>
+                        <p className="text-[10px] text-[#687588]">avg / charge</p>
+                      </div>
+                      {bill.loggedThisMonth ? (
+                        <span className="rounded-full bg-[#22c58b]/15 px-2 py-0.5 text-[10px] font-semibold text-[#22c58b]">
+                          Logged
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={loggingBills}
+                          onClick={() => void handleLogRecurringBills([bill])}
+                          className="rounded-lg border border-[#2d3848] bg-[#090b0e] px-2 py-1 text-[11px] font-medium text-[#f3f5f7] transition hover:border-[#22c58b] hover:text-[#22c58b] disabled:opacity-40"
+                        >
+                          Log
+                        </button>
+                      )}
                     </div>
                   </li>
                 ))}
