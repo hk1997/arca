@@ -5,6 +5,7 @@ description = "Arca serverless Python Lambda backend (FastAPI + DynamoDB)"
 requires-python = ">=3.11"
 dependencies = [
     "boto3>=1.35.0",
+    "cryptography>=43.0.0,<46.0.0",
     "fastapi>=0.115.0",
     "httpx>=0.28.0",
     "mangum>=0.19.0",
@@ -15,7 +16,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "cryptography>=43.0.0,<46.0.0",
     "moto[dynamodb]>=5.0.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",

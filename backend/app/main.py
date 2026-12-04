@@ -16,6 +16,7 @@ from app.modules import (
     mcp_remote,
     oauth,
     portfolio,
+    vault,
     wealth,
 )
 
@@ -61,6 +62,7 @@ def create_app() -> FastAPI:
     app.include_router(goals.router)
     app.include_router(automations.router)
     app.include_router(brain.router)
+    app.include_router(vault.router)
 
     return app
 

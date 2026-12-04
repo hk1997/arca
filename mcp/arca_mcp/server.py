@@ -651,6 +651,40 @@ def brain_delete(id: str) -> dict[str, Any]:
     return _request("DELETE", f"/brain/items/{id}")
 
 
+# ── Zero-Knowledge Password Vault (Write-Only Sealed Boxes) ──────────────────
+
+
+@mcp.tool()
+def vault_list_labels() -> dict[str, Any]:
+    """List non-secret labels and IDs in the user's Password Vault (zero secrets returned)."""
+    return _request("GET", "/vault/labels")
+
+
+@mcp.tool()
+def vault_upsert(
+    label: str,
+    password: str,
+    username: str = "",
+    url: str = "",
+    category: str = "Login",
+    notes: str = "",
+    id: str | None = None,
+) -> dict[str, Any]:
+    """Write-only sealed encryption into the Password Vault using the user's public key."""
+    payload: dict[str, Any] = {
+        "label": label,
+        "password": password,
+        "username": username,
+        "url": url,
+        "category": category,
+        "notes": notes,
+        "source": "cli",
+    }
+    if id:
+        payload["id"] = id
+    return _request("POST", "/vault/seal", json_body=payload)
+
+
 def main() -> None:
     mcp.run(transport="stdio")
 

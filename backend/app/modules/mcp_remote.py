@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 26 remote Arca tools execute directly in-process against DynamoDB.
+all 28 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -32,8 +32,9 @@ from app.models import (
     ManualTradeCreate,
     PortfolioCreate,
     TransferCreate,
+    VaultSealUpsert,
 )
-from app.modules import brain, expenses, goals, portfolio, wealth
+from app.modules import brain, expenses, goals, portfolio, vault, wealth
 from app.modules.oauth import (
     DEFAULT_SCOPES,
     MCP_CORS_HEADERS,
@@ -55,7 +56,10 @@ SERVER_INSTRUCTIONS = (
     "Use Second Brain tools (brain_briefing, brain_search, brain_upsert, brain_delete) to store "
     "and search memories, notes, todos, and workouts: call brain_briefing for pinned core facts, "
     "open todos, and workout streaks/PRs; when saving with brain_upsert, always populate 3-8 "
-    "synonym search_keywords for high recall and use structured metadata for workouts/todos."
+    "synonym search_keywords for high recall and use structured metadata for workouts/todos. "
+    "Use Password Vault tools (vault_list_labels, vault_upsert) to add or update passwords in "
+    "the user's zero-knowledge encrypted vault — these tools are strictly write-only sealed "
+    "boxes and can never read back stored passwords."
 )
 
 
@@ -112,7 +116,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (26 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (28 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -714,6 +718,64 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _destructive_annotations(idempotent=True),
     },
+    {
+        "name": "vault_list_labels",
+        "description": (
+            "List non-secret labels and IDs in the user's zero-knowledge Password Vault "
+            "(returns NO usernames, NO passwords, NO notes — safe for finding an existing "
+            "entry to update)."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "vault_upsert",
+        "description": (
+            "Write-only sealed encryption into the user's zero-knowledge Password Vault. "
+            "Encrypts the credential using the user's RSA-OAEP public key so ONLY the user's "
+            "unlocked browser can decrypt it. Creates a new entry or updates an existing entry "
+            "by matching `id` or case-insensitive `label`. Never reads or echoes back passwords."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Optional existing vault entry ID from vault_list_labels",
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Service or account name (e.g. 'Netflix', 'HM Revenue')",
+                },
+                "password": {
+                    "type": "string",
+                    "description": "Password or secret value to seal with user's public key",
+                },
+                "username": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional login email or username",
+                },
+                "url": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional website URL",
+                },
+                "category": {
+                    "type": "string",
+                    "default": "Login",
+                    "description": "Category e.g. Login, Finance, Travel, Work, Wi-Fi, Card",
+                },
+                "notes": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional encrypted notes or recovery hints",
+                },
+            },
+            "required": ["label", "password"],
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
 ]
 
 
@@ -1131,6 +1193,23 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
     if name == "brain_delete":
         return brain.delete_brain_item(item_id=str(args["id"]), ctx=ctx)
 
+    if name == "vault_list_labels":
+        return vault.list_vault_labels(ctx=ctx)
+
+    if name == "vault_upsert":
+        seal_kwargs: dict[str, Any] = {
+            "label": str(args["label"]),
+            "password": str(args["password"]),
+            "username": str(args.get("username") or ""),
+            "url": str(args.get("url") or ""),
+            "category": str(args.get("category") or "Login"),
+            "notes": str(args.get("notes") or ""),
+            "source": "gemini",
+        }
+        if args.get("id"):
+            seal_kwargs["id"] = str(args["id"])
+        return vault.seal_vault_item(payload=VaultSealUpsert(**seal_kwargs), ctx=ctx)
+
     raise KeyError(f"Unknown tool: {name}")
 
 
@@ -1169,7 +1248,7 @@ def _handle_jsonrpc_message(
                 "result": {
                     "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": True}},
-                    "serverInfo": {"name": "arca", "version": "1.2.0"},
+                    "serverInfo": {"name": "arca", "version": "1.3.0"},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             },

@@ -219,3 +219,34 @@ class BrainItemPatch(BaseModel):
     search_keywords: list[str] | None = None
     visibility: BrainVisibility | None = None
     metadata: dict[str, object] | None = None
+
+
+# ── Zero-Knowledge E2EE Password Vault ────────────────────────────────────────
+class VaultSetupRequest(BaseModel):
+    salt_b64: str = Field(min_length=16, max_length=128)
+    kdf: Literal["PBKDF2-SHA256"] = "PBKDF2-SHA256"
+    iterations: int = Field(default=600000, ge=300000, le=2000000)
+    verifier_iv_b64: str = Field(min_length=12, max_length=64)
+    verifier_ct_b64: str = Field(min_length=16, max_length=512)
+    public_key_spki_b64: str = Field(min_length=100, max_length=4096)
+    enc_priv_iv_b64: str = Field(min_length=12, max_length=64)
+    enc_priv_ct_b64: str = Field(min_length=100, max_length=16384)
+
+
+class VaultCipherItemUpsert(BaseModel):
+    id: str | None = Field(default=None, max_length=64)
+    label: str = Field(min_length=1, max_length=160)
+    category: str = Field(default="Login", max_length=60)
+    iv_b64: str = Field(min_length=12, max_length=64)
+    ciphertext_b64: str = Field(min_length=16, max_length=65536)
+
+
+class VaultSealUpsert(BaseModel):
+    id: str | None = Field(default=None, max_length=64)
+    label: str = Field(min_length=1, max_length=160)
+    password: str = Field(min_length=1, max_length=4096)
+    username: str = Field(default="", max_length=320)
+    url: str = Field(default="", max_length=1000)
+    category: str = Field(default="Login", max_length=60)
+    notes: str = Field(default="", max_length=4000)
+    source: Literal["gemini", "cli", "mcp", "web"] = "gemini"

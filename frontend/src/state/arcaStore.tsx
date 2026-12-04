@@ -259,6 +259,7 @@ export interface ExpensePreviewResponse {
 interface ArcaContextValue {
   mode: 'demo' | 'live'
   authenticated: boolean
+  userId: string
   userEmail: string
   userName: string
   householdMembers: HouseholdMember[]
@@ -469,6 +470,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [accounts, setAccounts] = useState<AccountItem[]>(() =>
     initialMode === 'live' ? [] : INITIAL_ACCOUNTS,
   )
+  const [userId, setUserId] = useState<string>(() =>
+    initialMode === 'live' ? '' : 'demo-user',
+  )
   const [userName, setUserName] = useState<string>(() =>
     initialMode === 'live'
       ? initialSession?.email?.split('@')[0] || 'Account'
@@ -641,6 +645,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       }
 
       const myId = me.user_id
+      if (myId) setUserId(myId)
       if (me.name) setUserName(me.name)
       const memberList = Array.isArray(me.members) ? me.members : []
       if (memberList.length > 0) setHouseholdMembers(memberList)
@@ -2324,6 +2329,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       value={{
         mode,
         authenticated,
+        userId,
         userEmail: session?.email || 'demo@arca.app',
         userName: mode === 'live' ? userName : 'Demo User',
         householdMembers,

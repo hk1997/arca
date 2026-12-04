@@ -5,6 +5,7 @@ import {
   Circle,
   Dumbbell,
   Flame,
+  Lock,
   Pencil,
   Pin,
   Plus,
@@ -20,6 +21,7 @@ import {
   User,
   X,
 } from 'lucide-react'
+import { VaultPanel } from '../components/VaultPanel'
 import {
   type BrainExercise,
   type BrainItem,
@@ -28,7 +30,7 @@ import {
 } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
-type SubFilter = 'all' | 'todo' | 'workout' | 'memory'
+type SubFilter = 'all' | 'todo' | 'workout' | 'memory' | 'vault'
 
 const WORKOUT_TYPES = ['strength', 'run', 'cardio', 'mobility', 'sport', 'other'] as const
 
@@ -589,30 +591,32 @@ export function BrainView() {
 
       {/* Universal Search & Sub-Tabs */}
       <div className="space-y-2.5">
-        <div className="flex items-center gap-2 rounded-xl border border-[#1f2733] bg-[#11151b] px-3 py-2 focus-within:border-[#22c58b]">
-          <Search className="h-4 w-4 shrink-0 text-[#687588]" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search memories, todos, workouts, exercises, or tags..."
-            aria-label="Search Second Brain"
-            className="w-full bg-transparent text-sm text-[#f3f5f7] outline-none placeholder:text-[#687588]"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery('')}
-              aria-label="Clear search"
-              className="text-[#687588] hover:text-[#f3f5f7]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
+        {subTab !== 'vault' && (
+          <div className="flex items-center gap-2 rounded-xl border border-[#1f2733] bg-[#11151b] px-3 py-2 focus-within:border-[#22c58b]">
+            <Search className="h-4 w-4 shrink-0 text-[#687588]" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search memories, todos, workouts, exercises, or tags..."
+              aria-label="Search Second Brain"
+              className="w-full bg-transparent text-sm text-[#f3f5f7] outline-none placeholder:text-[#687588]"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                aria-label="Clear search"
+                className="text-[#687588] hover:text-[#f3f5f7]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-xl border border-[#1f2733] bg-[#11151b] p-1 text-xs">
+          <div className="inline-flex flex-wrap rounded-xl border border-[#1f2733] bg-[#11151b] p-1 text-xs">
             {(
               [
                 { id: 'all', label: `All (${activeItems.length})` },
@@ -634,6 +638,18 @@ export function BrainView() {
                 {t.label}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => setSubTab('vault')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                subTab === 'vault'
+                  ? 'bg-[#38bdf8] text-[#04131d]'
+                  : 'text-[#38bdf8] hover:bg-[#171d26]'
+              }`}
+            >
+              <Lock className="h-3 w-3" />
+              Vault
+            </button>
           </div>
 
           {activeTag && (
@@ -648,7 +664,7 @@ export function BrainView() {
           )}
         </div>
 
-        {topTags.length > 0 && (
+        {subTab !== 'vault' && topTags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {topTags.map((tag) => (
               <button
@@ -730,8 +746,10 @@ export function BrainView() {
         </section>
       )}
 
-      {/* Main Feed */}
-      {subTab === 'todo' ? (
+      {/* Main Feed or Zero-Knowledge Password Vault */}
+      {subTab === 'vault' ? (
+        <VaultPanel />
+      ) : subTab === 'todo' ? (
         <div className="space-y-3">
           {openFilteredTodos.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[#2d3848] bg-[#11151b] p-8 text-center">
