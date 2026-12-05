@@ -13,17 +13,31 @@ from typing import Any, Literal
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 DEFAULT_API_URL = "https://arca.hardikkhandelwal.com/api/key/v1"
+
+RO_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+)
+WRITE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+DESTRUCTIVE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+)
 
 mcp = FastMCP(
     "arca",
     instructions=(
         "Arca is the user's household personal finance, wealth, and Second Brain OS (UK/India/US/EU "
-        "multi-currency: GBP, USD, INR, EUR). Use finance tools to inspect net worth, accounts, "
-        "portfolios, quant analytics, UK tax allowances, expenses, and goals — and to log "
-        "transactions and import CSVs. Use Second Brain tools (brain_briefing, brain_search, "
-        "brain_upsert, brain_delete) to store and search memories, todos, workouts, and notes."
+        "multi-currency: GBP, USD, INR, EUR). Prefer `get_daily_snapshot` for a 1-call overview of "
+        "net worth, spend, pinned memories, open todos, and workout streaks. Prefer batch writes: "
+        "`log_expenses_bulk`, `brain_upsert(items=[...])`, and `vault_upsert(items=[...])`. "
+        "Vault tools are strictly write-only sealed boxes and can never read back passwords."
     ),
 )
 
@@ -84,7 +98,35 @@ def _upload_file(
 # ── Wealth, Net Worth & Commodities ───────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def get_daily_snapshot(
+    scope: Literal["household", "solo"] = "household",
+    currency: Literal["GBP", "USD", "INR"] = "GBP",
+    month: str | None = None,
+) -> dict[str, Any]:
+    """1-call overview: net worth, current-month spend by category, pinned memories, open todos & workout streaks."""
+    target_month = month or datetime.now(UTC).strftime("%Y-%m")
+    nw = get_net_worth(scope=scope, currency=currency)
+    exp = list_expenses(month=target_month, scope=scope, limit=100)
+    brief = brain_briefing(scope=scope)
+    return {
+        "scope": scope,
+        "currency": currency,
+        "month": target_month,
+        "net_worth": nw,
+        "month_spend": {
+            "month": target_month,
+            "count": exp["count"],
+            "total_gbp": exp["total_gbp"],
+            "joint_gbp": exp["joint_gbp"],
+            "individual_gbp": round(exp["total_gbp"] - exp["joint_gbp"], 2),
+            "by_category_gbp": exp["by_category_gbp"],
+        },
+        "brain": brief,
+    }
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def get_net_worth(
     scope: Literal["household", "solo"] = "household",
     currency: Literal["GBP", "USD", "INR"] = "GBP",
@@ -144,7 +186,7 @@ def get_net_worth(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def list_accounts(scope: Literal["household", "solo"] = "household") -> list[dict[str, Any]]:
     """List all cash, savings, property, pension, physical gold/silver, and liability accounts."""
     rows = _request("GET", "/accounts", params={"scope": scope})
@@ -166,7 +208,7 @@ def list_accounts(scope: Literal["household", "solo"] = "household") -> list[dic
     ]
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def update_account_balance(
     account_id: str,
     balance: float | None = None,
@@ -183,7 +225,7 @@ def update_account_balance(
     return _request("PATCH", f"/accounts/{account_id}", json_body=payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def get_account_ledger(account_id: str, limit: int = 30) -> dict[str, Any]:
     """Fetch recent ledger transactions (transfers, interest, deposits) for a specific account."""
     rows = _request("GET", f"/accounts/{account_id}/transactions")
@@ -205,7 +247,7 @@ def get_account_ledger(account_id: str, limit: int = 30) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def log_account_transaction(
     account_id: str,
     amount: float,
@@ -226,7 +268,7 @@ def log_account_transaction(
     return _request("POST", f"/accounts/{account_id}/transactions", json_body=payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def log_transfer(
     from_account_id: str,
     to_account_id: str,
@@ -248,7 +290,7 @@ def log_transfer(
     return _request("POST", "/accounts/transfer", json_body=payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def get_commodity_prices() -> dict[str, Any]:
     """Get live per-gram spot prices for Physical Gold (24K, 22K, 18K) and Silver in GBP, USD, INR."""
     return _request("GET", "/commodities/prices")
@@ -257,7 +299,7 @@ def get_commodity_prices() -> dict[str, Any]:
 # ── Spending & Rules ──────────────────────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def list_expenses(
     month: str | None = None,
     scope: Literal["household", "solo"] = "household",
@@ -290,7 +332,7 @@ def list_expenses(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def add_expense(
     merchant: str,
     amount: float,
@@ -312,7 +354,7 @@ def add_expense(
     return _request("POST", "/expenses", json_body=payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def log_expenses_bulk(items: list[dict[str, Any]]) -> dict[str, Any]:
     """Batch-log multiple expenses in one call with dedup and auto-categorization rules.
 
@@ -333,7 +375,7 @@ def log_expenses_bulk(items: list[dict[str, Any]]) -> dict[str, Any]:
     return _request("POST", "/expenses/commit", json_body={"items": normalized})
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def update_expense(
     expense_id: str,
     merchant: str | None = None,
@@ -355,19 +397,19 @@ def update_expense(
     return _request("PATCH", f"/expenses/{expense_id}", json_body=payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
 def delete_expense(expense_id: str) -> dict[str, Any]:
     """Delete an expense by expense_id."""
     return _request("DELETE", f"/expenses/{expense_id}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def list_category_rules() -> list[dict[str, Any]]:
     """List household regex auto-categorization rules for expenses."""
     return _request("GET", "/category-rules")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def create_category_rule(pattern: str, category: str) -> dict[str, Any]:
     """Create a regex auto-categorization rule (also retro-applies to uncategorized expenses)."""
     return _request("POST", "/category-rules", json_body={"pattern": pattern, "category": category})
@@ -376,7 +418,7 @@ def create_category_rule(pattern: str, category: str) -> dict[str, Any]:
 # ── Stock Portfolios, Quant Analytics & UK Tax ────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def get_portfolios(
     currency: Literal["GBP", "USD", "INR"] = "GBP",
     scope: Literal["household", "solo"] = "household",
@@ -385,13 +427,13 @@ def get_portfolios(
     return _request("GET", "/portfolios/unified", params={"currency": currency, "scope": scope})
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def create_portfolio(name: str, broker: str = "Manual") -> dict[str, Any]:
     """Create a new equity/investment portfolio in Arca so trades and holdings can be tracked."""
     return _request("POST", "/portfolios", json_body={"name": name, "broker": broker})
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def get_portfolio_analytics(
     portfolio_id: str = "all",
     horizon: Literal["all", "1y"] = "all",
@@ -418,7 +460,7 @@ def get_portfolio_analytics(
     return data
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def get_uk_tax_summary(
     currency: Literal["GBP", "USD", "INR"] = "GBP",
     scope: Literal["household", "solo"] = "household",
@@ -427,7 +469,7 @@ def get_uk_tax_summary(
     return _request("GET", "/tax/uk-summary", params={"currency": currency, "scope": scope})
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def list_trades(
     portfolio_id: str = "all",
     action: Literal["all", "buy", "sell", "deposit", "dividend"] = "all",
@@ -453,7 +495,7 @@ def list_trades(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def record_trade(
     portfolio_id: str,
     action: Literal["buy", "sell", "deposit", "withdraw", "dividend"],
@@ -483,13 +525,13 @@ def record_trade(
 # ── Goals & Local CSV Importer ────────────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def list_goals() -> list[dict[str, Any]]:
     """List all household financial goals including linked accounts and portfolios."""
     return _request("GET", "/goals")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def log_goal_contribution(
     goal_id: str,
     amount: float,
@@ -508,7 +550,7 @@ def log_goal_contribution(
     return _request("POST", f"/goals/{goal_id}/contributions", json_body=payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 def import_local_csv(
     kind: Literal["account_statement", "broker", "expenses_preview", "expenses_upload"],
     file_path: str,
@@ -551,13 +593,13 @@ def import_local_csv(
 # ── Second Brain (Unified Knowledge Base) ─────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def brain_briefing(scope: Literal["household", "solo"] = "household") -> dict[str, Any]:
     """Get a 1-call Second Brain snapshot: pinned memories, open todos, workouts & streaks/PRs."""
     return _request("GET", "/brain/briefing", params={"scope": scope})
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def brain_search(
     query: str = "",
     type: Literal["memory", "todo", "workout", "note"] | None = None,
@@ -588,8 +630,51 @@ def brain_search(
     return _request("GET", "/brain/items", params=params)
 
 
-@mcp.tool()
+def _brain_upsert_one(entry: dict[str, Any]) -> dict[str, Any]:
+    item_id = entry.get("id")
+    if item_id:
+        patch = {
+            k: entry[k]
+            for k in (
+                "type",
+                "title",
+                "content",
+                "status",
+                "date",
+                "pinned",
+                "tags",
+                "search_keywords",
+                "visibility",
+                "metadata",
+            )
+            if k in entry and entry[k] is not None
+        }
+        return _request("PATCH", f"/brain/items/{item_id}", json_body=patch)
+
+    title = str(entry.get("title") or "").strip()
+    if not title:
+        raise ValueError("title is required when creating a new Second Brain item")
+    payload: dict[str, Any] = {
+        "type": entry.get("type") or "memory",
+        "title": title,
+        "content": entry.get("content") or "",
+        "pinned": bool(entry.get("pinned", False)),
+        "tags": entry.get("tags") or [],
+        "search_keywords": entry.get("search_keywords") or [],
+        "visibility": entry.get("visibility") or "solo",
+        "source": "cli",
+        "metadata": entry.get("metadata") or {},
+    }
+    if entry.get("status"):
+        payload["status"] = entry["status"]
+    if entry.get("date"):
+        payload["date"] = entry["date"]
+    return _request("POST", "/brain/items", json_body=payload)
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def brain_upsert(
+    items: list[dict[str, Any]] | None = None,
     id: str | None = None,
     type: Literal["memory", "todo", "workout", "note"] = "memory",
     title: str | None = None,
@@ -602,50 +687,30 @@ def brain_upsert(
     visibility: Literal["solo", "household"] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create or partially update any Second Brain item (memory, todo, workout, or note)."""
-    if id:
-        patch: dict[str, Any] = {}
-        if title is not None:
-            patch["title"] = title
-        if content is not None:
-            patch["content"] = content
-        if status is not None:
-            patch["status"] = status
-        if date is not None:
-            patch["date"] = date
-        if pinned is not None:
-            patch["pinned"] = pinned
-        if tags is not None:
-            patch["tags"] = tags
-        if search_keywords is not None:
-            patch["search_keywords"] = search_keywords
-        if visibility is not None:
-            patch["visibility"] = visibility
-        if metadata is not None:
-            patch["metadata"] = metadata
-        return _request("PATCH", f"/brain/items/{id}", json_body=patch)
-
-    if not title or not title.strip():
-        raise ValueError("title is required when creating a new Second Brain item")
-    payload: dict[str, Any] = {
-        "type": type,
-        "title": title.strip(),
-        "content": content or "",
-        "pinned": bool(pinned) if pinned is not None else False,
-        "tags": tags or [],
-        "search_keywords": search_keywords or [],
-        "visibility": visibility or "solo",
-        "source": "cli",
-        "metadata": metadata or {},
-    }
-    if status:
-        payload["status"] = status
-    if date:
-        payload["date"] = date
-    return _request("POST", "/brain/items", json_body=payload)
+    """Create or partially update one OR a batch (`items=[...]`) of Second Brain items."""
+    if items is not None:
+        if not items or len(items) > 50:
+            raise ValueError("items must contain 1 to 50 entries")
+        saved = [_brain_upsert_one(entry) for entry in items]
+        return {"count": len(saved), "items": saved}
+    return _brain_upsert_one(
+        {
+            "id": id,
+            "type": type,
+            "title": title,
+            "content": content,
+            "status": status,
+            "date": date,
+            "pinned": pinned,
+            "tags": tags,
+            "search_keywords": search_keywords,
+            "visibility": visibility,
+            "metadata": metadata,
+        }
+    )
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
 def brain_delete(id: str) -> dict[str, Any]:
     """Permanently delete a Second Brain item by id."""
     return _request("DELETE", f"/brain/items/{id}")
@@ -654,23 +719,44 @@ def brain_delete(id: str) -> dict[str, Any]:
 # ── Zero-Knowledge Password Vault (Write-Only Sealed Boxes) ──────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=RO_ANNOTATIONS)
 def vault_list_labels() -> dict[str, Any]:
     """List non-secret labels and IDs in the user's Password Vault (zero secrets returned)."""
     return _request("GET", "/vault/labels")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def vault_upsert(
-    label: str,
-    password: str,
+    items: list[dict[str, Any]] | None = None,
+    label: str | None = None,
+    password: str | None = None,
     username: str = "",
     url: str = "",
     category: str = "Login",
     notes: str = "",
     id: str | None = None,
 ) -> dict[str, Any]:
-    """Write-only sealed encryption into the Password Vault using the user's public key."""
+    """Write-only sealed encryption into the Password Vault (single or batch `items=[...]`)."""
+    if items is not None:
+        if not items or len(items) > 50:
+            raise ValueError("items must contain 1 to 50 credentials")
+        normalized = [
+            {
+                "label": str(e["label"]),
+                "password": str(e["password"]),
+                "username": str(e.get("username") or ""),
+                "url": str(e.get("url") or ""),
+                "category": str(e.get("category") or "Login"),
+                "notes": str(e.get("notes") or ""),
+                "source": "cli",
+                **({"id": str(e["id"])} if e.get("id") else {}),
+            }
+            for e in items
+        ]
+        return _request("POST", "/vault/seal/bulk", json_body={"items": normalized})
+
+    if not label or not password:
+        raise ValueError("Provide label and password, or an items array for batch sealing")
     payload: dict[str, Any] = {
         "label": label,
         "password": password,

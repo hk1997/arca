@@ -229,7 +229,74 @@ def test_vault_zero_knowledge_e2ee_mcp_sealed_box_and_isolation(client: TestClie
     assert secret["password"] == "Rotated!SuperSecret#99"
     assert secret["url"] == "https://netflix.com"
 
-    # 9. Browser deletes the entry cleanly
+    # 9. Batch seal multiple passwords (1 update + 2 new) in a single MCP call
+    batch_res = client.post(
+        "/mcp",
+        headers=mcp_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_upsert",
+                "arguments": {
+                    "items": [
+                        {
+                            "label": "Netflix",
+                            "username": "hardik@example.com",
+                            "password": "Batch!Rotated#01",
+                            "category": "Streaming",
+                        },
+                        {
+                            "label": "Spotify",
+                            "username": "hardik@example.com",
+                            "password": "Music!Secret#02",
+                            "category": "Streaming",
+                        },
+                        {
+                            "label": "Home Wi-Fi",
+                            "password": "Wifi!Password#03",
+                            "category": "Wi-Fi",
+                        },
+                    ]
+                },
+            },
+        },
+    ).json()["result"]
+    assert batch_res["isError"] is False
+    batch_text = batch_res["content"][0]["text"]
+    assert "Batch!Rotated#01" not in batch_text
+    assert "Music!Secret#02" not in batch_text
+    assert "Wifi!Password#03" not in batch_text
+    batch_data = json.loads(batch_text)
+    assert batch_data["count"] == 3
+    assert batch_data["updated"] == 1
+    assert batch_data["created"] == 2
+
+    # Decrypt one of the newly batch-sealed items locally to verify end-to-end crypto
+    all_cipher = client.get("/api/v1/vault/items", headers=user_a).json()
+    assert len(all_cipher) == 3
+    wifi_raw = next(x for x in all_cipher if x["label"] == "Home Wi-Fi")
+    wifi_aes = priv_key.decrypt(
+        base64.b64decode(wifi_raw["wrapped_key_b64"]),
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    wifi_plain = json.loads(
+        AESGCM(wifi_aes)
+        .decrypt(
+            base64.b64decode(wifi_raw["iv_b64"]),
+            base64.b64decode(wifi_raw["ciphertext_b64"]),
+            f"user-a:{wifi_raw['id']}".encode(),
+        )
+        .decode("utf-8")
+    )
+    assert wifi_plain["password"] == "Wifi!Password#03"
+
+    # 10. Browser deletes an entry cleanly
     del_res = client.delete(f"/api/v1/vault/items/{item_id}", headers=user_a)
     assert del_res.status_code == 200
-    assert client.get("/api/v1/vault/items", headers=user_a).json() == []
+    assert len(client.get("/api/v1/vault/items", headers=user_a).json()) == 2

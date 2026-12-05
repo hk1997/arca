@@ -250,3 +250,7 @@ class VaultSealUpsert(BaseModel):
     category: str = Field(default="Login", max_length=60)
     notes: str = Field(default="", max_length=4000)
     source: Literal["gemini", "cli", "mcp", "web"] = "gemini"
+
+
+class VaultSealBulkRequest(BaseModel):
+    items: list[VaultSealUpsert] = Field(min_length=1, max_length=50)

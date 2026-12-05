@@ -246,8 +246,38 @@ def test_brain_four_unified_mcp_tools(client: TestClient) -> None:
     assert briefing["counts"]["open_todos"] == 0
     assert briefing["workout_stats"]["total_workouts"] == 1
 
-    # 5. Delete via brain_delete
-    deleted = call_tool(7, "brain_delete", {"id": todo["id"]})
+    # 5. Batch brain_upsert (create 2 new items + patch existing item in 1 call)
+    batch = call_tool(
+        7,
+        "brain_upsert",
+        {
+            "items": [
+                {
+                    "type": "todo",
+                    "title": "Buy running shoes",
+                    "date": "2026-12-10",
+                    "metadata": {"priority": "medium"},
+                },
+                {
+                    "type": "memory",
+                    "title": "Shoe Size",
+                    "content": "UK 9.5",
+                    "search_keywords": ["footwear", "sneakers", "sizing"],
+                },
+                {"id": mem["id"], "pinned": False},
+            ]
+        },
+    )
+    assert batch["count"] == 3
+    assert batch["items"][2]["pinned"] is False
+
+    # 6. 1-call get_daily_snapshot combines net worth, spend, and brain briefing
+    snap = call_tool(8, "get_daily_snapshot", {})
+    assert "net_worth" in snap and "month_spend" in snap and "brain" in snap
+    assert snap["brain"]["counts"]["open_todos"] == 1
+
+    # 7. Delete via brain_delete
+    deleted = call_tool(9, "brain_delete", {"id": todo["id"]})
     assert deleted["status"] == "deleted"
 
 

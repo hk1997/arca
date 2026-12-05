@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 28 remote Arca tools execute directly in-process against DynamoDB.
+all 29 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -50,16 +50,14 @@ DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
 SERVER_INSTRUCTIONS = (
     "Arca is the user's household personal finance, wealth, and Second Brain OS (UK/India/US/EU "
-    "multi-currency: GBP, USD, INR, EUR). Use finance tools to inspect net worth, accounts, "
-    "portfolios, quant analytics, UK tax allowances, expenses, and goals — and to log single or "
-    "bulk expenses, account ledger transactions, transfers, trades, and goal contributions. "
-    "Use Second Brain tools (brain_briefing, brain_search, brain_upsert, brain_delete) to store "
-    "and search memories, notes, todos, and workouts: call brain_briefing for pinned core facts, "
-    "open todos, and workout streaks/PRs; when saving with brain_upsert, always populate 3-8 "
-    "synonym search_keywords for high recall and use structured metadata for workouts/todos. "
-    "Use Password Vault tools (vault_list_labels, vault_upsert) to add or update passwords in "
-    "the user's zero-knowledge encrypted vault — these tools are strictly write-only sealed "
-    "boxes and can never read back stored passwords."
+    "multi-currency: GBP, USD, INR, EUR). Prefer `get_daily_snapshot` for a single-call overview "
+    "of net worth, current-month spend, pinned memories, open todos, and workout streaks. "
+    "Prefer batch writes to minimize tool calls: use `log_expenses_bulk` for multiple expenses, "
+    "pass `items: [...]` to `brain_upsert` for multiple memories/todos/workouts, and pass "
+    "`items: [...]` to `vault_upsert` for multiple passwords. When saving to Second Brain, "
+    "always include 3-8 synonym `search_keywords` for high recall. Password Vault tools "
+    "(`vault_list_labels`, `vault_upsert`) are strictly write-only sealed boxes and can never "
+    "read back stored passwords."
 )
 
 
@@ -116,7 +114,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (28 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (29 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -147,6 +145,26 @@ def _destructive_annotations(idempotent: bool = False) -> dict[str, bool]:
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "get_daily_snapshot",
+        "description": (
+            "Single-call comprehensive overview: live net worth breakdown, current-month spend "
+            "totals by category, pinned Second Brain memories, open/due todos, and workout "
+            "streaks/PRs. Use this instead of calling multiple read tools separately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+                "currency": {"type": "string", "enum": ["GBP", "USD", "INR"], "default": "GBP"},
+                "month": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM spend month (defaults to current UTC month)",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
     {
         "name": "get_net_worth",
         "description": (
@@ -624,17 +642,93 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "brain_upsert",
         "description": (
-            "Create or update any Second Brain item (memory, todo, workout, or note). Omit `id` "
-            "to create (requires `title`); pass `id` to partially update (e.g. mark a todo "
-            "`status='done'`, pin/archive a memory, or edit workout notes). Always supply 3-8 "
-            "`search_keywords` synonyms on create for strong recall. Conventions for `metadata`: "
-            "todo -> {priority: 'low'|'medium'|'high', recurrence?: 'daily'|'weekly'|'monthly'}; "
-            "workout -> {workout_type: 'strength'|'run'|'cardio'|'mobility'|'sport'|'other', "
-            "duration_min, rpe, exercises: [{name, sets, reps, weight_kg, distance_km}]}."
+            "Create or update one OR multiple Second Brain items (memories, todos, workouts, "
+            "notes) in a single call. For a batch write, pass `items: [...]` (up to 50 items). "
+            "For a single item, omit `id` to create (requires `title`) or pass `id` to patch "
+            "(e.g. mark a todo `status='done'`, pin/archive a memory). Always supply 3-8 "
+            "`search_keywords` synonyms on create for strong recall."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": (
+                        "Optional batch array (1-50 items) to create/update multiple memories, "
+                        "todos, or workouts in one call"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "type": {
+                                "type": "string",
+                                "enum": ["memory", "todo", "workout", "note"],
+                                "default": "memory",
+                            },
+                            "title": {"type": "string"},
+                            "content": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["active", "open", "done", "archived"],
+                            },
+                            "date": {"type": "string"},
+                            "pinned": {"type": "boolean"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "search_keywords": {"type": "array", "items": {"type": "string"}},
+                            "visibility": {
+                                "type": "string",
+                                "enum": ["solo", "household"],
+                                "default": "solo",
+                            },
+                            "metadata": {
+                                "type": "object",
+                                "properties": {
+                                    "priority": {
+                                        "type": "string",
+                                        "enum": ["low", "medium", "high"],
+                                    },
+                                    "recurrence": {
+                                        "type": "string",
+                                        "enum": ["daily", "weekly", "monthly"],
+                                    },
+                                    "workout_type": {
+                                        "type": "string",
+                                        "enum": [
+                                            "strength",
+                                            "run",
+                                            "cardio",
+                                            "mobility",
+                                            "sport",
+                                            "other",
+                                        ],
+                                    },
+                                    "duration_min": {"type": "integer", "minimum": 1},
+                                    "rpe": {"type": "integer", "minimum": 1, "maximum": 10},
+                                    "calories": {"type": "integer", "minimum": 1},
+                                    "exercises": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "name": {"type": "string"},
+                                                "sets": {"type": "integer", "minimum": 1},
+                                                "reps": {"type": "integer", "minimum": 1},
+                                                "weight_kg": {"type": "number", "minimum": 0},
+                                                "distance_km": {"type": "number", "minimum": 0},
+                                                "duration_sec": {"type": "integer", "minimum": 1},
+                                                "notes": {"type": "string"},
+                                            },
+                                            "required": ["name"],
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
                 "id": {"type": "string", "description": "Existing item ID to update/patch"},
                 "type": {
                     "type": "string",
@@ -732,13 +826,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "vault_upsert",
         "description": (
             "Write-only sealed encryption into the user's zero-knowledge Password Vault. "
-            "Encrypts the credential using the user's RSA-OAEP public key so ONLY the user's "
-            "unlocked browser can decrypt it. Creates a new entry or updates an existing entry "
-            "by matching `id` or case-insensitive `label`. Never reads or echoes back passwords."
+            "Encrypts one credential OR a batch (`items: [...]`, up to 50) using the user's "
+            "RSA-OAEP public key so ONLY the user's unlocked browser can decrypt it. Creates a "
+            "new entry or updates an existing entry by matching `id` or case-insensitive `label`. "
+            "Never reads or echoes back passwords."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": (
+                        "Optional batch array (1-50 credentials) to seal multiple logins in "
+                        "one call"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "label": {"type": "string"},
+                            "password": {"type": "string"},
+                            "username": {"type": "string", "default": ""},
+                            "url": {"type": "string", "default": ""},
+                            "category": {"type": "string", "default": "Login"},
+                            "notes": {"type": "string", "default": ""},
+                        },
+                        "required": ["label", "password"],
+                    },
+                },
                 "id": {
                     "type": "string",
                     "description": "Optional existing vault entry ID from vault_list_labels",
@@ -772,66 +889,153 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional encrypted notes or recovery hints",
                 },
             },
-            "required": ["label", "password"],
         },
         "annotations": _write_annotations(idempotent=True),
     },
 ]
 
 
+def _compute_net_worth_payload(scope: str, currency: str, ctx: AuthContext) -> dict[str, Any]:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_fx = pool.submit(get_fx_rates)
+        f_accounts = pool.submit(wealth.list_accounts, scope, ctx)
+        f_unified = pool.submit(portfolio.unified_portfolio, "GBP", scope, ctx)
+        fx = f_fx.result() or {"GBP": 1.0, "USD": 1.27, "INR": 107.4}
+        f_comm = pool.submit(get_commodity_prices_per_gram, fx)
+        accounts = f_accounts.result()
+        unified = f_unified.result()
+        commodities = f_comm.result()
+
+    rate = float(fx.get(currency, 1.0))
+
+    def conv(val: float, from_curr: str) -> float:
+        fr = float(fx.get(from_curr, 1.0)) or 1.0
+        return (val / fr) * rate
+
+    equities = conv(float(unified.get("total_value", 0.0)), "GBP")
+
+    buckets: dict[str, float] = {
+        "equities": equities,
+        "cash": 0.0,
+        "property": 0.0,
+        "gold": 0.0,
+        "pension": 0.0,
+    }
+    liabilities = 0.0
+    for a in accounts:
+        if a.get("account_class") == "brokerage":
+            continue
+        v = conv(float(a.get("balance", 0.0)), str(a.get("currency", "GBP")))
+        if a.get("classification") == "liability":
+            liabilities += v
+        else:
+            cls = str(a.get("account_class", "cash"))
+            buckets[cls if cls in buckets else "cash"] += v
+
+    assets = sum(buckets.values())
+    return {
+        "user": ctx.name,
+        "scope": scope,
+        "currency": currency,
+        "net_worth": round(assets - liabilities, 2),
+        "total_assets": round(assets, 2),
+        "total_liabilities": round(liabilities, 2),
+        "breakdown": {k: round(v, 2) for k, v in buckets.items()},
+        "fx_from_gbp": fx,
+        "gold_24k_per_gram": commodities.get("gold_24k"),
+        "gold_22k_per_gram": commodities.get("gold_22k"),
+    }
+
+
+def _upsert_single_brain_item(entry: dict[str, Any], ctx: AuthContext) -> dict[str, Any]:
+    item_id = str(entry.get("id") or "").strip()
+    if item_id:
+        patch_kwargs: dict[str, Any] = {}
+        for key in (
+            "type",
+            "title",
+            "content",
+            "status",
+            "date",
+            "pinned",
+            "tags",
+            "search_keywords",
+            "visibility",
+            "metadata",
+        ):
+            if key in entry and entry[key] is not None:
+                patch_kwargs[key] = entry[key]
+        return brain.patch_brain_item(
+            item_id=item_id,
+            payload=BrainItemPatch(**patch_kwargs),
+            ctx=ctx,
+        )
+
+    title = str(entry.get("title") or "").strip()
+    if not title:
+        raise ValueError("title is required when creating a new Second Brain item")
+    upsert_kwargs: dict[str, Any] = {
+        "type": str(entry.get("type") or "memory"),
+        "title": title,
+        "content": str(entry.get("content") or ""),
+        "pinned": bool(entry.get("pinned", False)),
+        "tags": list(entry.get("tags") or []),
+        "search_keywords": list(entry.get("search_keywords") or []),
+        "visibility": str(entry.get("visibility") or "solo"),
+        "source": "gemini",
+        "metadata": dict(entry.get("metadata") or {}),
+    }
+    if entry.get("status"):
+        upsert_kwargs["status"] = str(entry["status"])
+    if entry.get("date"):
+        upsert_kwargs["date"] = str(entry["date"])
+    return brain.upsert_brain_item(payload=BrainItemUpsert(**upsert_kwargs), ctx=ctx)
+
+
 def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
+    if name == "get_daily_snapshot":
+        scope = str(args.get("scope") or "household")
+        currency = str(args.get("currency") or "GBP")
+        month = str(args.get("month") or datetime.now(UTC).strftime("%Y-%m"))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_nw = pool.submit(_compute_net_worth_payload, scope, currency, ctx)
+            f_exp = pool.submit(expenses.list_expenses, month, scope, ctx)
+            f_brain = pool.submit(brain.get_brain_briefing, scope, ctx)
+            nw = f_nw.result()
+            exp_rows = f_exp.result()
+            brief = f_brain.result()
+
+        by_cat: dict[str, float] = {}
+        total_gbp = 0.0
+        joint_gbp = 0.0
+        for r in exp_rows:
+            amt = float(r.get("amount_gbp", r.get("amount", 0.0)))
+            total_gbp += amt
+            if r.get("is_joint"):
+                joint_gbp += amt
+            c = str(r.get("category", "Uncategorized"))
+            by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+
+        return {
+            "scope": scope,
+            "currency": currency,
+            "month": month,
+            "net_worth": nw,
+            "month_spend": {
+                "month": month,
+                "count": len(exp_rows),
+                "total_gbp": round(total_gbp, 2),
+                "joint_gbp": round(joint_gbp, 2),
+                "individual_gbp": round(total_gbp - joint_gbp, 2),
+                "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
+            },
+            "brain": brief,
+        }
+
     if name == "get_net_worth":
         scope = str(args.get("scope") or "household")
         currency = str(args.get("currency") or "GBP")
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            f_fx = pool.submit(get_fx_rates)
-            f_accounts = pool.submit(wealth.list_accounts, scope, ctx)
-            f_unified = pool.submit(portfolio.unified_portfolio, "GBP", scope, ctx)
-            fx = f_fx.result() or {"GBP": 1.0, "USD": 1.27, "INR": 107.4}
-            f_comm = pool.submit(get_commodity_prices_per_gram, fx)
-            accounts = f_accounts.result()
-            unified = f_unified.result()
-            commodities = f_comm.result()
-
-        rate = float(fx.get(currency, 1.0))
-
-        def conv(val: float, from_curr: str) -> float:
-            fr = float(fx.get(from_curr, 1.0)) or 1.0
-            return (val / fr) * rate
-
-        equities = conv(float(unified.get("total_value", 0.0)), "GBP")
-
-        buckets: dict[str, float] = {
-            "equities": equities,
-            "cash": 0.0,
-            "property": 0.0,
-            "gold": 0.0,
-            "pension": 0.0,
-        }
-        liabilities = 0.0
-        for a in accounts:
-            if a.get("account_class") == "brokerage":
-                continue
-            v = conv(float(a.get("balance", 0.0)), str(a.get("currency", "GBP")))
-            if a.get("classification") == "liability":
-                liabilities += v
-            else:
-                cls = str(a.get("account_class", "cash"))
-                buckets[cls if cls in buckets else "cash"] += v
-
-        assets = sum(buckets.values())
-        return {
-            "user": ctx.name,
-            "scope": scope,
-            "currency": currency,
-            "net_worth": round(assets - liabilities, 2),
-            "total_assets": round(assets, 2),
-            "total_liabilities": round(liabilities, 2),
-            "breakdown": {k: round(v, 2) for k, v in buckets.items()},
-            "fx_from_gbp": fx,
-            "gold_24k_per_gram": commodities.get("gold_24k"),
-            "gold_22k_per_gram": commodities.get("gold_22k"),
-        }
+        return _compute_net_worth_payload(scope, currency, ctx)
 
     if name == "list_accounts":
         rows = wealth.list_accounts(scope=str(args.get("scope") or "household"), ctx=ctx)
@@ -1147,48 +1351,20 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         )
 
     if name == "brain_upsert":
-        item_id = str(args.get("id") or "").strip()
-        if item_id:
-            patch_kwargs: dict[str, Any] = {}
-            for key in (
-                "type",
-                "title",
-                "content",
-                "status",
-                "date",
-                "pinned",
-                "tags",
-                "search_keywords",
-                "visibility",
-                "metadata",
-            ):
-                if key in args and args[key] is not None:
-                    patch_kwargs[key] = args[key]
-            return brain.patch_brain_item(
-                item_id=item_id,
-                payload=BrainItemPatch(**patch_kwargs),
-                ctx=ctx,
-            )
+        raw_items = args.get("items")
+        if raw_items is not None:
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("Provide a non-empty items array")
+            if len(raw_items) > 50:
+                raise ValueError("Maximum 50 items per brain_upsert batch")
+            saved_items = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each item in items must be an object")
+                saved_items.append(_upsert_single_brain_item(entry, ctx))
+            return {"count": len(saved_items), "items": saved_items}
 
-        title = str(args.get("title") or "").strip()
-        if not title:
-            raise ValueError("title is required when creating a new Second Brain item")
-        upsert_kwargs: dict[str, Any] = {
-            "type": str(args.get("type") or "memory"),
-            "title": title,
-            "content": str(args.get("content") or ""),
-            "pinned": bool(args.get("pinned", False)),
-            "tags": list(args.get("tags") or []),
-            "search_keywords": list(args.get("search_keywords") or []),
-            "visibility": str(args.get("visibility") or "solo"),
-            "source": "gemini",
-            "metadata": dict(args.get("metadata") or {}),
-        }
-        if args.get("status"):
-            upsert_kwargs["status"] = str(args["status"])
-        if args.get("date"):
-            upsert_kwargs["date"] = str(args["date"])
-        return brain.upsert_brain_item(payload=BrainItemUpsert(**upsert_kwargs), ctx=ctx)
+        return _upsert_single_brain_item(args, ctx)
 
     if name == "brain_delete":
         return brain.delete_brain_item(item_id=str(args["id"]), ctx=ctx)
@@ -1197,6 +1373,32 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         return vault.list_vault_labels(ctx=ctx)
 
     if name == "vault_upsert":
+        raw_items = args.get("items")
+        if raw_items is not None:
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("Provide a non-empty items array")
+            if len(raw_items) > 50:
+                raise ValueError("Maximum 50 items per vault_upsert batch")
+            seal_payloads: list[VaultSealUpsert] = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each vault item must be an object")
+                sk: dict[str, Any] = {
+                    "label": str(entry["label"]),
+                    "password": str(entry["password"]),
+                    "username": str(entry.get("username") or ""),
+                    "url": str(entry.get("url") or ""),
+                    "category": str(entry.get("category") or "Login"),
+                    "notes": str(entry.get("notes") or ""),
+                    "source": "gemini",
+                }
+                if entry.get("id"):
+                    sk["id"] = str(entry["id"])
+                seal_payloads.append(VaultSealUpsert(**sk))
+            return vault.seal_vault_items_bulk(seal_payloads, ctx)
+
+        if not args.get("label") or not args.get("password"):
+            raise ValueError("Provide label and password, or an items array for batch sealing")
         seal_kwargs: dict[str, Any] = {
             "label": str(args["label"]),
             "password": str(args["password"]),
@@ -1248,7 +1450,7 @@ def _handle_jsonrpc_message(
                 "result": {
                     "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": True}},
-                    "serverInfo": {"name": "arca", "version": "1.3.0"},
+                    "serverInfo": {"name": "arca", "version": "1.4.0"},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             },

@@ -29,6 +29,7 @@ from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import (
     VaultCipherItemUpsert,
+    VaultSealBulkRequest,
     VaultSealUpsert,
     VaultSetupRequest,
     utc_now_iso,
@@ -324,3 +325,127 @@ def seal_vault_item(
         "action": "updated" if existing else "created",
         "updated_at": now,
     }
+
+
+def seal_vault_items_bulk(
+    items: list[VaultSealUpsert],
+    ctx: AuthContext,
+) -> dict[str, Any]:
+    """Batch write-only sealed encryption (loads RSA public key & existing labels once)."""
+    if not items:
+        raise HTTPException(status_code=400, detail="Provide at least one vault item")
+    if len(items) > 50:
+        raise HTTPException(status_code=400, detail="Maximum 50 vault items per batch")
+
+    meta = get_item(f"USER#{ctx.user_id}", "VAULT#META")
+    if not meta or not meta.get("public_key_spki_b64"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Password Vault is not initialized yet. Open Arca -> Brain -> Vault once to "
+                "set your Master Passphrase."
+            ),
+        )
+
+    pub_key = _load_rsa_public_key(str(meta["public_key_spki_b64"]))
+    existing_rows = query_prefix(f"USER#{ctx.user_id}", "VAULT#ITEM#")
+    by_id = {str(r.get("id", "")): r for r in existing_rows}
+    by_label = {
+        str(r.get("label", "")).strip().lower(): r
+        for r in existing_rows
+        if str(r.get("label", "")).strip()
+    }
+
+    now = utc_now_iso()
+    created_count = 0
+    updated_count = 0
+    results: list[dict[str, Any]] = []
+
+    for payload in items:
+        label_clean = payload.label.strip()
+        category_clean = payload.category.strip() or "Login"
+        existing: dict[str, Any] | None = None
+        if payload.id and payload.id.strip():
+            existing = by_id.get(payload.id.strip())
+            if not existing:
+                raise HTTPException(
+                    status_code=404, detail=f"Vault item not found: {payload.id.strip()}"
+                )
+            item_id = str(existing["id"])
+        else:
+            existing = by_label.get(label_clean.lower())
+            item_id = str(existing["id"]) if existing else f"vlt_{uuid.uuid4().hex[:10]}"
+
+        secret_doc = {
+            "title": label_clean,
+            "username": payload.username.strip(),
+            "password": payload.password,
+            "url": payload.url.strip(),
+            "category": category_clean,
+            "notes": payload.notes.strip(),
+        }
+        plaintext = json.dumps(secret_doc, separators=(",", ":")).encode()
+        aad = f"{ctx.user_id}:{item_id}".encode()
+
+        ephemeral_key = os.urandom(32)
+        iv = os.urandom(12)
+        ciphertext = AESGCM(ephemeral_key).encrypt(iv, plaintext, aad)
+        wrapped_key = pub_key.encrypt(
+            ephemeral_key,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None,
+            ),
+        )
+
+        created_at = str(existing.get("created_at", now)) if existing else now
+        record = {
+            "pk": f"USER#{ctx.user_id}",
+            "sk": f"VAULT#ITEM#{item_id}",
+            "id": item_id,
+            "label": label_clean,
+            "category": category_clean,
+            "encryption_mode": "sealed",
+            "wrapped_key_b64": base64.b64encode(wrapped_key).decode("ascii"),
+            "iv_b64": base64.b64encode(iv).decode("ascii"),
+            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            "source": payload.source,
+            "created_at": created_at,
+            "updated_at": now,
+        }
+        put_item(record)
+        by_id[item_id] = record
+        by_label[label_clean.lower()] = record
+
+        action = "updated" if existing else "created"
+        if existing:
+            updated_count += 1
+        else:
+            created_count += 1
+        results.append(
+            {
+                "id": item_id,
+                "label": label_clean,
+                "category": category_clean,
+                "status": "sealed",
+                "action": action,
+                "updated_at": now,
+            }
+        )
+
+    return {
+        "count": len(results),
+        "created": created_count,
+        "updated": updated_count,
+        "items": results,
+    }
+
+
+@router.post("/vault/seal/bulk")
+def seal_vault_items_bulk_route(
+    payload: VaultSealBulkRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Batch write-only sealed encryption endpoint for MCP / CLI clients."""
+    return seal_vault_items_bulk(payload.items, ctx)
