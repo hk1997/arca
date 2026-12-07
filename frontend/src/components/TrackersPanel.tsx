@@ -15,10 +15,35 @@ interface TrackedHolding {
   name: string
   ticker: string
   allocation_pct: number | null
+  qty?: number | null
+  avg_buy_price?: number | null
+  ltp?: number | null
+  present_value?: number | null
+  pnl_pct?: number | null
   category: string
   status: string
   notes: string
   raw?: Record<string, string>
+}
+
+interface TrackedTrade {
+  date: string
+  ticker: string
+  action: string
+  avg_price: number | null
+  total_investment: number | null
+  allocation_pct: number | null
+  content: string
+}
+
+interface TrackedSummary {
+  invested_amount?: number | null
+  current_value?: number | null
+  cash_position?: number | null
+  cash_pct?: number | null
+  realized_pnl?: number | null
+  unrealized_pnl?: number | null
+  last_updated?: string
 }
 
 interface TrackedPortfolioSnapshot {
@@ -29,6 +54,8 @@ interface TrackedPortfolioSnapshot {
   synced_at: string
   holdings_count: number
   holdings: TrackedHolding[]
+  summary?: TrackedSummary
+  recent_trades?: TrackedTrade[]
   raw_headers: string[]
   raw_rows: string[][]
 }
@@ -312,73 +339,184 @@ export function TrackersPanel({ onSelectTicker }: { onSelectTicker?: (ticker: st
               <strong className="text-[#f3f5f7]">Hub → Wisdom Hatch Portfolio Tracker</strong> and
               click <strong className="text-[#e5a54b]">Sync Now</strong>.
             </p>
-          ) : showRawTable && activePortfolio.raw_headers.length > 0 ? (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[#1f2733] text-[10px] uppercase tracking-wider text-[#687588]">
-                    {activePortfolio.raw_headers.map((h, i) => (
-                      <th key={i} className="px-2 py-2 font-semibold">
-                        {h || `Col ${i + 1}`}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1f2733]/60">
-                  {activePortfolio.raw_rows.map((row, rIdx) => (
-                    <tr key={rIdx} className="hover:bg-[#090b0e]/60">
-                      {row.map((cell, cIdx) => (
-                        <td key={cIdx} className="px-2 py-2 text-[#d0d7e2]">
-                          {cell}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
           ) : (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[#1f2733] text-[10px] uppercase tracking-wider text-[#687588]">
-                    <th className="px-2 py-2 font-semibold">Asset</th>
-                    <th className="px-2 py-2 text-right font-semibold">Alloc %</th>
-                    <th className="px-2 py-2 font-semibold">Status / Category</th>
-                    <th className="px-2 py-2 font-semibold">Notes</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1f2733]/60">
-                  {activePortfolio.holdings.map((h) => (
-                    <tr key={h.key} className="hover:bg-[#090b0e]/60">
-                      <td className="px-2 py-2">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-medium text-[#f3f5f7]">{h.name}</span>
-                          {h.ticker && (
-                            <button
-                              type="button"
-                              onClick={() => onSelectTicker?.(h.ticker)}
-                              className="rounded bg-[#38bdf8]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#38bdf8] hover:bg-[#38bdf8]/25"
-                            >
-                              ${h.ticker}
-                            </button>
+            <>
+              {activePortfolio.summary &&
+                (activePortfolio.summary.current_value != null ||
+                  activePortfolio.summary.cash_position != null) && (
+                  <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-2">
+                      <p className="text-[10px] text-[#687588]">Invested</p>
+                      <p className="mt-0.5 text-xs font-semibold tabular-nums text-[#f3f5f7]">
+                        {activePortfolio.summary.invested_amount != null
+                          ? `$${Math.round(activePortfolio.summary.invested_amount).toLocaleString()}`
+                          : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-2">
+                      <p className="text-[10px] text-[#687588]">Current Value</p>
+                      <p className="mt-0.5 text-xs font-semibold tabular-nums text-[#f3f5f7]">
+                        {activePortfolio.summary.current_value != null
+                          ? `$${Math.round(activePortfolio.summary.current_value).toLocaleString()}`
+                          : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-2">
+                      <p className="text-[10px] text-[#687588]">Cash Position</p>
+                      <p className="mt-0.5 text-xs font-semibold tabular-nums text-[#e5a54b]">
+                        {activePortfolio.summary.cash_position != null
+                          ? `$${Math.round(activePortfolio.summary.cash_position).toLocaleString()}`
+                          : '—'}
+                        {activePortfolio.summary.cash_pct != null
+                          ? ` (${activePortfolio.summary.cash_pct.toFixed(1)}%)`
+                          : ''}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-[#1f2733] bg-[#090b0e] p-2">
+                      <p className="text-[10px] text-[#687588]">Realized P&amp;L</p>
+                      <p className="mt-0.5 text-xs font-semibold tabular-nums text-[#22c58b]">
+                        {activePortfolio.summary.realized_pnl != null
+                          ? `${activePortfolio.summary.realized_pnl >= 0 ? '+' : ''}$${Math.round(activePortfolio.summary.realized_pnl).toLocaleString()}`
+                          : '—'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+              {showRawTable && activePortfolio.raw_headers.length > 0 ? (
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#1f2733] text-[10px] uppercase tracking-wider text-[#687588]">
+                        {activePortfolio.raw_headers.map((h, i) => (
+                          <th key={i} className="px-2 py-2 font-semibold">
+                            {h || `Col ${i + 1}`}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1f2733]/60">
+                      {activePortfolio.raw_rows.map((row, rIdx) => (
+                        <tr key={rIdx} className="hover:bg-[#090b0e]/60">
+                          {row.map((cell, cIdx) => (
+                            <td key={cIdx} className="px-2 py-2 text-[#d0d7e2]">
+                              {cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#1f2733] text-[10px] uppercase tracking-wider text-[#687588]">
+                        <th className="px-2 py-2 font-semibold">Asset</th>
+                        <th className="px-2 py-2 text-right font-semibold">Alloc %</th>
+                        <th className="px-2 py-2 text-right font-semibold">P&amp;L</th>
+                        <th className="px-2 py-2 font-semibold">Avg / LTP</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1f2733]/60">
+                      {activePortfolio.holdings.map((h) => (
+                        <tr key={h.key} className="hover:bg-[#090b0e]/60">
+                          <td className="px-2 py-2">
+                            <div className="flex items-center gap-1.5">
+                              {h.ticker && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectTicker?.(h.ticker)}
+                                  className="rounded bg-[#38bdf8]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#38bdf8] hover:bg-[#38bdf8]/25"
+                                >
+                                  ${h.ticker}
+                                </button>
+                              )}
+                              <span className="truncate font-medium text-[#f3f5f7]">{h.name}</span>
+                            </div>
+                          </td>
+                          <td className="px-2 py-2 text-right font-semibold tabular-nums text-[#22c58b]">
+                            {h.allocation_pct != null ? `${h.allocation_pct.toFixed(2)}%` : '—'}
+                          </td>
+                          <td
+                            className={`px-2 py-2 text-right text-[11px] font-medium tabular-nums ${
+                              h.pnl_pct != null
+                                ? h.pnl_pct >= 0
+                                  ? 'text-[#22c58b]'
+                                  : 'text-[#f06464]'
+                                : 'text-[#98a4b5]'
+                            }`}
+                          >
+                            {h.pnl_pct != null
+                              ? `${h.pnl_pct >= 0 ? '+' : ''}${h.pnl_pct.toFixed(1)}%`
+                              : h.status || '—'}
+                          </td>
+                          <td className="max-w-[200px] truncate px-2 py-2 text-[11px] tabular-nums text-[#687588]">
+                            {h.notes || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {activePortfolio.recent_trades && activePortfolio.recent_trades.length > 0 && (
+                <div className="mt-4 border-t border-[#1f2733] pt-3">
+                  <h4 className="text-xs font-semibold text-[#f3f5f7]">
+                    Recent Buy &amp; Sell Activity ({activePortfolio.recent_trades.length})
+                  </h4>
+                  <ul className="mt-2 space-y-1.5">
+                    {activePortfolio.recent_trades.slice(0, 12).map((tr, i) => {
+                      const isSell = tr.action.toLowerCase().includes('sell') || tr.action.toLowerCase().includes('sold')
+                      return (
+                        <li
+                          key={`${tr.date}-${tr.ticker}-${i}`}
+                          className="rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  isSell
+                                    ? 'bg-[#f06464]/15 text-[#f06464]'
+                                    : 'bg-[#22c58b]/15 text-[#22c58b]'
+                                }`}
+                              >
+                                {tr.action || 'Trade'}
+                              </span>
+                              {tr.ticker && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectTicker?.(tr.ticker)}
+                                  className="font-mono text-[11px] font-semibold text-[#38bdf8] hover:underline"
+                                >
+                                  ${tr.ticker}
+                                </button>
+                              )}
+                              {tr.allocation_pct != null && (
+                                <span className="text-[10px] tabular-nums text-[#98a4b5]">
+                                  → {tr.allocation_pct}% alloc
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] tabular-nums text-[#687588]">
+                              {tr.date}
+                            </span>
+                          </div>
+                          {tr.content && (
+                            <p className="mt-1 text-[11px] leading-relaxed text-[#98a4b5]">
+                              {tr.content}
+                            </p>
                           )}
-                        </div>
-                      </td>
-                      <td className="px-2 py-2 text-right font-semibold tabular-nums text-[#22c58b]">
-                        {h.allocation_pct != null ? `${h.allocation_pct.toFixed(1)}%` : '—'}
-                      </td>
-                      <td className="px-2 py-2 text-[11px] text-[#98a4b5]">
-                        {[h.status, h.category].filter(Boolean).join(' · ') || '—'}
-                      </td>
-                      <td className="max-w-[220px] truncate px-2 py-2 text-[11px] text-[#687588]">
-                        {h.notes || '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

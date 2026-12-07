@@ -46,6 +46,12 @@ DEFAULT_TRACKED_PORTFOLIOS: list[dict[str, Any]] = [
         "url": "https://wisdomhatch.com/akshat-fund2/",
         "enabled": True,
     },
+    {
+        "slug": "global-diversified-portfolio-fund3",
+        "name": "Akshat Global Diversified (Fund 3)",
+        "url": "https://wisdomhatch.com/global-diversified-portfolio-fund3/",
+        "enabled": True,
+    },
 ]
 
 _BROWSER_UA = (
@@ -427,6 +433,185 @@ def compute_allocation_diff(
     }
 
 
+def _safe_num(val: Any) -> float | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return round(float(val), 4)
+    s = str(val).replace(",", "").replace("%", "").replace("$", "").strip()
+    if not s or s.startswith("#"):
+        return None
+    try:
+        return round(float(s), 4)
+    except ValueError:
+        return None
+
+
+def _extract_dashboard_rest_config(html: str) -> tuple[str, str] | None:
+    """Extract WordPress stock-dashboard REST base URL and X-WP-Nonce from page HTML."""
+    m = re.search(
+        r'"rest_url"\s*:\s*"([^"]+stock-dashboard/v1/)"\s*,\s*"nonce"\s*:\s*"([^"]+)"',
+        html,
+    )
+    if not m:
+        return None
+    rest_url = m.group(1).replace("\\/", "/").strip()
+    nonce = m.group(2).strip()
+    try:
+        _validate_wisdomhatch_url(rest_url)
+    except HTTPException:
+        return None
+    return rest_url, nonce
+
+
+def parse_dashboard_bootstrap_json(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize Wisdom Hatch `/wp-json/*stock-dashboard/v1/bootstrap` JSON response."""
+    raw_portfolio = payload.get("portfolio") or []
+    raw_summary_list = payload.get("summary") or []
+    raw_notifs = payload.get("notifications") or []
+
+    holdings: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    raw_headers = [
+        "Ticker",
+        "Name",
+        "Allocation (%)",
+        "Qty",
+        "Avg Buy Price",
+        "LTP",
+        "Present Value",
+        "P&L (%)",
+    ]
+    raw_rows: list[list[str]] = []
+
+    for row in raw_portfolio:
+        if not isinstance(row, dict):
+            continue
+        ticker = str(row.get("Ticker") or row.get("ticker") or "").strip().upper()
+        name = str(row.get("Name") or row.get("name") or ticker).strip()
+        if not ticker and not name:
+            continue
+        key = _normalize_key(name, ticker)
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        alloc = _safe_num(row.get("Allocation (%)") or row.get("allocation_pct"))
+        qty = _safe_num(row.get("Qty") or row.get("qty"))
+        avg_buy = _safe_num(row.get("Avg Buy Price (P/S)") or row.get("avg_buy_price"))
+        ltp = _safe_num(row.get("LTP") or row.get("ltp"))
+        buy_val = _safe_num(row.get("Buy Value"))
+        pres_val = _safe_num(row.get("Present Value"))
+        pnl_pct = _safe_num(row.get("P&L (%)"))
+        day_chg = _safe_num(row.get("Price Change (1D)"))
+
+        status_str = ""
+        if pnl_pct is not None:
+            status_str = f"{'+' if pnl_pct > 0 else ''}{pnl_pct:.1f}% P&L"
+        notes_parts: list[str] = []
+        if avg_buy is not None:
+            notes_parts.append(f"Avg ${avg_buy:.2f}")
+        if ltp is not None:
+            notes_parts.append(f"LTP ${ltp:.2f}")
+        if qty is not None:
+            notes_parts.append(f"Qty {qty:g}")
+
+        holdings.append(
+            {
+                "key": key,
+                "name": name[:140],
+                "ticker": ticker[:20],
+                "allocation_pct": round(alloc, 2) if alloc is not None else None,
+                "qty": round(qty, 4) if qty is not None else None,
+                "avg_buy_price": round(avg_buy, 2) if avg_buy is not None else None,
+                "ltp": round(ltp, 2) if ltp is not None else None,
+                "buy_value": round(buy_val, 2) if buy_val is not None else None,
+                "present_value": round(pres_val, 2) if pres_val is not None else None,
+                "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
+                "day_change_pct": round(day_chg, 2) if day_chg is not None else None,
+                "category": "",
+                "status": status_str,
+                "notes": " · ".join(notes_parts),
+            }
+        )
+
+    holdings.sort(
+        key=lambda h: float(h["allocation_pct"]) if h.get("allocation_pct") is not None else -1.0,
+        reverse=True,
+    )
+    for h in holdings:
+        raw_rows.append(
+            [
+                str(h.get("ticker") or ""),
+                str(h.get("name") or ""),
+                f"{h['allocation_pct']:.2f}%" if h.get("allocation_pct") is not None else "—",
+                f"{h['qty']:g}" if h.get("qty") is not None else "—",
+                f"${h['avg_buy_price']:.2f}" if h.get("avg_buy_price") is not None else "—",
+                f"${h['ltp']:.2f}" if h.get("ltp") is not None else "—",
+                f"${h['present_value']:,.2f}" if h.get("present_value") is not None else "—",
+                f"{h['pnl_pct']:+.2f}%" if h.get("pnl_pct") is not None else "—",
+            ]
+        )
+
+    # Normalize portfolio summary across fund1/fund2/fund3 key naming differences
+    summary: dict[str, Any] = {}
+    if (
+        isinstance(raw_summary_list, list)
+        and raw_summary_list
+        and isinstance(raw_summary_list[0], dict)
+    ):
+        s0 = raw_summary_list[0]
+        invested = _safe_num(s0.get("investedAmount") or s0.get("Invested Amount"))
+        current = _safe_num(s0.get("currentValue") or s0.get("Current Value"))
+        cash = _safe_num(s0.get("CashPostion") or s0.get("Cash Position"))
+        cash_pct = _safe_num(s0.get("Cash Position (as %)"))
+        if cash_pct is None and cash is not None and current and (current + cash) > 0:
+            cash_pct = round((cash / (current + cash)) * 100, 2)
+        realized = _safe_num(s0.get("realizedPnL") or s0.get("Realized_P&L"))
+        unrealized = _safe_num(s0.get("unrealizedPnL") or s0.get("Unrealized P&L"))
+        last_upd = str(s0.get("lastUpdate") or s0.get("Last Updated") or "")
+        summary = {
+            "invested_amount": round(invested, 2) if invested is not None else None,
+            "current_value": round(current, 2) if current is not None else None,
+            "cash_position": round(cash, 2) if cash is not None else None,
+            "cash_pct": round(cash_pct, 2) if cash_pct is not None else None,
+            "realized_pnl": round(realized, 2) if realized is not None else None,
+            "unrealized_pnl": round(unrealized, 2) if unrealized is not None else None,
+            "last_updated": last_upd,
+        }
+
+    # Keep latest 40 trade notifications (strip base64 TickerImg to keep DynamoDB lean)
+    recent_trades: list[dict[str, Any]] = []
+    for n in raw_notifs[:40]:
+        if not isinstance(n, dict):
+            continue
+        content = str(n.get("Content") or n.get("Backup") or "").strip()
+        ticker = str(n.get("Ticker") or "").strip().upper()
+        if not ticker and not content:
+            continue
+        recent_trades.append(
+            {
+                "date": str(n.get("Date") or "").strip(),
+                "ticker": ticker[:20],
+                "action": str(n.get("Buy or Sell") or "").strip(),
+                "avg_price": _safe_num(n.get("Average Price")),
+                "total_investment": _safe_num(n.get("Total Investment")),
+                "allocation_pct": _safe_num(n.get("Allocation")),
+                "content": content[:320],
+            }
+        )
+
+    return {
+        "tables_found": 1 if holdings else 0,
+        "raw_headers": raw_headers,
+        "raw_rows": raw_rows[:120],
+        "holdings": holdings,
+        "summary": summary,
+        "recent_trades": recent_trades,
+        "login_required": False,
+    }
+
+
 def _authenticate_wisdomhatch_client(
     client: httpx.Client,
     *,
@@ -444,7 +629,7 @@ def _authenticate_wisdomhatch_client(
     p0.feed(r0.text)
 
     # Already unlocked (no password login form)?
-    if not p0.login_form_action and p0.tables:
+    if not p0.login_form_action and (p0.tables or _extract_dashboard_rest_config(r0.text)):
         return True, r0.text, ""
 
     login_action = (
@@ -480,7 +665,8 @@ def _authenticate_wisdomhatch_client(
 
     p1 = _HtmlTableParser()
     p1.feed(final_html)
-    if p1.login_form_action and not p1.tables:
+    has_dashboard_api = _extract_dashboard_rest_config(final_html) is not None
+    if p1.login_form_action and not p1.tables and not has_dashboard_api:
         return False, "", "Login failed — check your Wisdom Hatch email/username and password."
     return True, final_html, ""
 
@@ -580,13 +766,27 @@ def sync_wisdomhatch_for_household(household_id: str) -> dict[str, Any]:
                         continue
                     html = resp.text
 
-                parsed = parse_portfolio_tables_from_html(html)
+                rest_cfg = _extract_dashboard_rest_config(html)
+                parsed: dict[str, Any]
+                if rest_cfg is not None:
+                    rest_base, wp_nonce = rest_cfg
+                    boot_resp = client.get(
+                        f"{rest_base}bootstrap",
+                        headers={"X-WP-Nonce": wp_nonce, "Referer": url},
+                    )
+                    if boot_resp.status_code == 200:
+                        parsed = parse_dashboard_bootstrap_json(boot_resp.json())
+                    else:
+                        parsed = parse_portfolio_tables_from_html(html)
+                else:
+                    parsed = parse_portfolio_tables_from_html(html)
+
                 if parsed["login_required"] or parsed["tables_found"] == 0:
                     results.append(
                         {
                             "slug": slug,
                             "status": "warning",
-                            "error": "No HTML portfolio table found on page after login.",
+                            "error": "No portfolio data found on page after login.",
                             "holdings_count": 0,
                         }
                     )
@@ -618,6 +818,8 @@ def sync_wisdomhatch_for_household(household_id: str) -> dict[str, Any]:
                     "tables_found": parsed["tables_found"],
                     "holdings_count": len(parsed["holdings"]),
                     "holdings": parsed["holdings"],
+                    "summary": parsed.get("summary") or {},
+                    "recent_trades": parsed.get("recent_trades") or [],
                     "raw_headers": parsed["raw_headers"],
                     "raw_rows": parsed["raw_rows"],
                     "last_diff": diff,
@@ -786,6 +988,8 @@ def get_tracked_portfolios_data(
                     "synced_at": latest.get("synced_at", ""),
                     "holdings_count": int(latest.get("holdings_count") or 0),
                     "holdings": latest.get("holdings") or [],
+                    "summary": latest.get("summary") or {},
+                    "recent_trades": latest.get("recent_trades") or [],
                     "raw_headers": latest.get("raw_headers") or [],
                     "raw_rows": latest.get("raw_rows") or [],
                     "last_diff": latest.get("last_diff") or {},
@@ -801,6 +1005,8 @@ def get_tracked_portfolios_data(
                     "synced_at": "",
                     "holdings_count": 0,
                     "holdings": [],
+                    "summary": {},
+                    "recent_trades": [],
                     "raw_headers": [],
                     "raw_rows": [],
                     "last_diff": {},
@@ -846,6 +1052,7 @@ def build_research_brief(
 
     tracked = get_tracked_portfolios_data(ctx.household_id)
     matching_tracked: list[dict[str, Any]] = []
+    matching_trades: list[dict[str, Any]] = []
     for snap in tracked["portfolios"]:
         for h in snap.get("holdings") or []:
             h_ticker = str(h.get("ticker") or "").upper()
@@ -854,6 +1061,13 @@ def build_research_brief(
                 matching_tracked.append({"portfolio": snap["name"], "slug": snap["slug"], **h})
             elif not clean_ticker and needle and (needle in h_name or needle in h_ticker.lower()):
                 matching_tracked.append({"portfolio": snap["name"], "slug": snap["slug"], **h})
+        for tr in snap.get("recent_trades") or []:
+            tr_ticker = str(tr.get("ticker") or "").upper()
+            tr_text = str(tr.get("content") or "").lower()
+            if (clean_ticker and tr_ticker == clean_ticker) or (
+                not clean_ticker and needle and (needle in tr_text or needle in tr_ticker.lower())
+            ):
+                matching_trades.append({"portfolio": snap["name"], "slug": snap["slug"], **tr})
 
     matching_diffs: list[dict[str, Any]] = []
     for d in tracked["recent_diffs"]:
@@ -927,6 +1141,7 @@ def build_research_brief(
         "query": q or None,
         "user_holdings": user_holdings,
         "tracked_allocations": matching_tracked,
+        "recent_tracked_trades": matching_trades[:20],
         "recent_allocation_diffs": matching_diffs[:10],
         "research_notes_count": len(matching_notes),
         "research_notes": [

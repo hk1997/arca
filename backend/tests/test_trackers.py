@@ -225,3 +225,51 @@ def test_tracker_sync_diff_overlap_research_brief_and_mcp(
     assert mcp_tr.status_code == 200
     tr_payload = mcp_tr.json()["result"]["structuredContent"]
     assert tr_payload["comparison"]["overlap_count"] == 1
+
+
+def test_parse_wisdomhatch_wp_json_bootstrap() -> None:
+    parsed = tr_mod.parse_dashboard_bootstrap_json(
+        {
+            "portfolio": [
+                {
+                    "Ticker": "AVGO",
+                    "Name": "Broadcom Inc",
+                    "Qty": 23,
+                    "Avg Buy Price (P/S)": 314.93,
+                    "LTP": 360.0,
+                    "Buy Value": 7243.39,
+                    "Present Value": 8280.0,
+                    "P&L (%)": 14.31,
+                    "Allocation (%)": 3.09,
+                }
+            ],
+            "summary": [
+                {
+                    "Invested Amount": 1463045.6,
+                    "Current Value": 1464820.4,
+                    "Cash Position": 336954.37,
+                    "Cash Position (as %)": 18.72,
+                    "Realized_P&L": 244085.42,
+                }
+            ],
+            "notifications": [
+                {
+                    "Ticker": "AVGO",
+                    "TickerImg": "data:image/jpeg;base64,HUGEBLOB",
+                    "Buy or Sell": "Bought",
+                    "Average Price": 314.93,
+                    "Total Investment": 7243.39,
+                    "Allocation": 3.09,
+                    "Content": "Bought 23 shares of Broadcom Inc (AVGO)",
+                    "Date": "04/12/2026",
+                }
+            ],
+        }
+    )
+    assert parsed["tables_found"] == 1
+    assert parsed["holdings"][0]["ticker"] == "AVGO"
+    assert parsed["holdings"][0]["allocation_pct"] == 3.09
+    assert parsed["summary"]["cash_pct"] == 18.72
+    assert len(parsed["recent_trades"]) == 1
+    assert "TickerImg" not in parsed["recent_trades"][0]
+
