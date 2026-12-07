@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     cognito_user_pool_id: str = ""
     cognito_client_id: str = ""
     public_base_url: str = ""
+    media_bucket_name: str = ""
 
 
 @lru_cache

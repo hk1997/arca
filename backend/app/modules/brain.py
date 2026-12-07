@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import BrainItemPatch, BrainItemUpsert, utc_now_iso
+from app.services.media import attach_presigned_urls, delete_media_object
 
 router = APIRouter(prefix="/api/v1", tags=["brain"])
 
@@ -519,9 +520,9 @@ def get_brain_briefing(
             "pinned": len(pinned_memories),
             "total_active": len(active_items),
         },
-        "pinned_memories": pinned_memories,
-        "open_todos": open_todos[:25],
-        "recent_workouts": recent_workouts,
+        "pinned_memories": attach_presigned_urls(pinned_memories),
+        "open_todos": attach_presigned_urls(open_todos[:25]),
+        "recent_workouts": attach_presigned_urls(recent_workouts),
         "workout_stats": workout_stats,
         "all_tags": top_tags,
     }
@@ -580,7 +581,7 @@ def search_brain_items(
     capped_limit = max(1, min(limit, 200))
     resp: dict[str, Any] = {
         "count": len(ranked),
-        "items": ranked[:capped_limit],
+        "items": attach_presigned_urls(ranked[:capped_limit]),
     }
     if type == "workout":
         resp["workout_stats"] = compute_workout_stats(visible)
@@ -714,5 +715,10 @@ def delete_brain_item(
     existing = get_item(f"HH#{ctx.household_id}", f"BRAIN#{item_id}")
     if not existing or not _can_access_item(existing, ctx):
         raise HTTPException(status_code=404, detail="Brain item not found")
+    raw_meta = existing.get("metadata")
+    if isinstance(raw_meta, dict) and isinstance(raw_meta.get("attachments"), list):
+        for att in raw_meta["attachments"]:
+            if isinstance(att, dict) and att.get("s3_key"):
+                delete_media_object(str(att["s3_key"]))
     delete_item(str(existing["pk"]), str(existing["sk"]))
     return {"status": "deleted", "id": item_id}

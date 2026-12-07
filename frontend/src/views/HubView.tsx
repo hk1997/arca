@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react'
 import { type FinancialGoal, convertCurrency, formatMoney } from '../data/mockData'
+import { WhatsAppIntegrationCard } from '../components/WhatsAppIntegrationCard'
 import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
 
@@ -565,6 +566,9 @@ export function HubView() {
           ))}
         </ul>
       </section>
+
+      {/* WhatsApp Selective Capture */}
+      <WhatsAppIntegrationCard mode={mode} householdMembers={householdMembers} />
 
       {/* Latest Monthly Wealth & Spend Digest */}
       <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">

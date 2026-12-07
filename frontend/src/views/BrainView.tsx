@@ -3,9 +3,12 @@ import {
   Brain,
   CheckCircle2,
   Circle,
+  Download,
   Dumbbell,
   Flame,
   Lock,
+  MessageSquare,
+  Paperclip,
   Pencil,
   Pin,
   Plus,
@@ -45,6 +48,29 @@ function getExercises(item: BrainItem): BrainExercise[] {
   const raw = item.metadata?.exercises
   if (!Array.isArray(raw)) return []
   return raw.filter((e): e is BrainExercise => Boolean(e && typeof e === 'object' && 'name' in e))
+}
+
+interface BrainAttachment {
+  id?: string
+  s3_key?: string
+  mime_type?: string
+  filename?: string
+  size_bytes?: number
+  caption?: string
+  url?: string
+}
+
+function getAttachments(item: BrainItem): BrainAttachment[] {
+  const raw = item.metadata?.attachments
+  if (!Array.isArray(raw)) return []
+  return raw.filter((a): a is BrainAttachment => Boolean(a && typeof a === 'object'))
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 function formatExerciseLine(ex: BrainExercise): string {
@@ -96,6 +122,11 @@ export function BrainView() {
   const [query, setQuery] = useState('')
   const [activeTag, setActiveTag] = useState<string | null>(null)
   const [showCompleted, setShowCompleted] = useState(false)
+  const [lightboxImg, setLightboxImg] = useState<{
+    url: string
+    title: string
+    filename: string
+  } | null>(null)
 
   // Modal state for create / edit
   const [modalOpen, setModalOpen] = useState(false)
@@ -295,6 +326,7 @@ export function BrainView() {
     const isWorkout = item.type === 'workout'
     const prio = String(item.metadata?.priority || 'medium')
     const exercises = isWorkout ? getExercises(item) : []
+    const attachments = getAttachments(item)
     const isOverdue = isTodo && !isDone && Boolean(item.date && item.date < todayIso)
     const isDueToday = isTodo && !isDone && Boolean(item.date && item.date === todayIso)
 
@@ -391,6 +423,13 @@ export function BrainView() {
                 </span>
               )}
 
+              {item.source === 'whatsapp' && (
+                <span className="inline-flex items-center gap-0.5 rounded-full bg-[#22c58b]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#22c58b]">
+                  <MessageSquare className="h-2.5 w-2.5" />
+                  WhatsApp
+                </span>
+              )}
+
               <span className="inline-flex items-center gap-0.5 rounded-full bg-[#171d26] px-1.5 py-0.5 text-[10px] text-[#687588]">
                 {item.visibility === 'household' ? (
                   <>
@@ -410,6 +449,55 @@ export function BrainView() {
               <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[#98a4b5]">
                 {item.content}
               </p>
+            )}
+
+            {attachments.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {attachments.map((att, idx) => {
+                  const isImg = Boolean(att.mime_type?.startsWith('image/'))
+                  const fname = att.filename || 'attachment'
+                  if (isImg && att.url) {
+                    return (
+                      <button
+                        key={att.id || `${item.id}_att_${idx}`}
+                        type="button"
+                        onClick={() =>
+                          setLightboxImg({
+                            url: att.url!,
+                            title: item.title,
+                            filename: fname,
+                          })
+                        }
+                        className="group relative overflow-hidden rounded-lg border border-[#1f2733] bg-[#090b0e] transition hover:border-[#22c58b]"
+                      >
+                        <img
+                          src={att.url}
+                          alt={att.caption || item.title}
+                          loading="lazy"
+                          className="h-24 w-24 object-cover transition group-hover:scale-105 sm:h-28 sm:w-28"
+                        />
+                      </button>
+                    )
+                  }
+                  return (
+                    <a
+                      key={att.id || `${item.id}_att_${idx}`}
+                      href={att.url || '#'}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs text-[#98a4b5] transition hover:border-[#2d3848] hover:text-[#f3f5f7]"
+                    >
+                      <Paperclip className="h-3.5 w-3.5 text-[#22c58b]" />
+                      <span className="max-w-[160px] truncate">{fname}</span>
+                      {att.size_bytes ? (
+                        <span className="text-[10px] text-[#687588]">
+                          ({formatBytes(att.size_bytes)})
+                        </span>
+                      ) : null}
+                    </a>
+                  )
+                })}
+              </div>
             )}
 
             {exercises.length > 0 && (
@@ -1142,6 +1230,46 @@ export function BrainView() {
                 {editingId ? 'Save Changes' : 'Save to Second Brain'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {lightboxImg && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxImg(null)}
+        >
+          <div
+            className="relative max-h-[90vh] max-w-3xl overflow-hidden rounded-2xl border border-[#1f2733] bg-[#11151b] p-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between gap-3 px-1">
+              <p className="truncate text-xs font-medium text-[#f3f5f7]">{lightboxImg.title}</p>
+              <div className="flex items-center gap-2">
+                <a
+                  href={lightboxImg.url}
+                  download={lightboxImg.filename}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#1f2733] bg-[#090b0e] px-2 py-1 text-[11px] text-[#22c58b] hover:border-[#22c58b]"
+                >
+                  <Download className="h-3 w-3" /> Open
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setLightboxImg(null)}
+                  aria-label="Close image preview"
+                  className="rounded-lg p-1 text-[#98a4b5] hover:bg-[#171d26] hover:text-[#f3f5f7]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <img
+              src={lightboxImg.url}
+              alt={lightboxImg.title}
+              className="max-h-[78vh] w-auto rounded-lg object-contain"
+            />
           </div>
         </div>
       )}

@@ -204,7 +204,7 @@ class BrainItemUpsert(BaseModel):
     tags: list[str] = Field(default_factory=list)
     search_keywords: list[str] = Field(default_factory=list)
     visibility: BrainVisibility = "solo"
-    source: Literal["web", "gemini", "cli", "mcp"] = "web"
+    source: Literal["web", "gemini", "cli", "mcp", "whatsapp"] = "web"
     metadata: dict[str, object] = Field(default_factory=dict)
 
 

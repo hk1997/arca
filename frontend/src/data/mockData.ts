@@ -521,7 +521,7 @@ export interface BrainItem {
   tags: string[]
   searchKeywords: string[]
   visibility: BrainVisibility
-  source: 'web' | 'gemini' | 'cli' | 'mcp'
+  source: 'web' | 'gemini' | 'cli' | 'mcp' | 'whatsapp'
   metadata: Record<string, unknown>
   ownerId?: string
   createdAt?: string

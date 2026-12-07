@@ -116,11 +116,22 @@ class ArcaStack(Stack):
             "APP_ENV": stage,
             "TABLE_NAME": table.table_name,
         }
+        # ── 3b. Private Media Bucket (WhatsApp photos, receipts, attachments) ──
+        media_bucket = s3.Bucket(
+            self,
+            "ArcaMediaBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+
         api_env = {
             **shared_env,
             "COGNITO_USER_POOL_ID": user_pool.user_pool_id,
             "COGNITO_CLIENT_ID": user_pool_client.user_pool_client_id,
             "PUBLIC_BASE_URL": f"https://{domain_name}" if domain_name else "",
+            "MEDIA_BUCKET_NAME": media_bucket.bucket_name,
         }
 
         api_fn = _lambda.Function(
@@ -136,6 +147,7 @@ class ArcaStack(Stack):
             environment=api_env,
         )
         table.grant_read_write_data(api_fn)
+        media_bucket.grant_read_write(api_fn)
 
         cron_fn = _lambda.Function(
             self,
@@ -245,6 +257,16 @@ class ArcaStack(Stack):
             integration=api_integration,
         )
 
+        # Signed Webhook routes (Meta WhatsApp Cloud API — HMAC-SHA256 verified in FastAPI)
+        http_api.add_routes(
+            path="/webhooks/{proxy+}",
+            methods=[
+                apigwv2.HttpMethod.GET,
+                apigwv2.HttpMethod.POST,
+            ],
+            integration=api_integration,
+        )
+
         # ── 5. S3 Frontend Bucket + CloudFront (Single HTTPS Origin) ───────────
         frontend_bucket = s3.Bucket(
             self,
@@ -292,6 +314,7 @@ class ArcaStack(Stack):
                 "/oauth/*": _api_behavior(),
                 "/mcp": _api_behavior(),
                 "/mcp/*": _api_behavior(),
+                "/webhooks/*": _api_behavior(),
             },
             error_responses=[
                 cloudfront.ErrorResponse(
@@ -319,6 +342,7 @@ class ArcaStack(Stack):
         CfnOutput(self, "CloudFrontDomainName", value=distribution.domain_name)
         CfnOutput(self, "DistributionId", value=distribution.distribution_id)
         CfnOutput(self, "FrontendBucketName", value=frontend_bucket.bucket_name)
+        CfnOutput(self, "MediaBucketName", value=media_bucket.bucket_name)
         CfnOutput(self, "ApiUrl", value=http_api.url or "")
         CfnOutput(self, "TableName", value=table.table_name)
         CfnOutput(self, "UserPoolId", value=user_pool.user_pool_id)

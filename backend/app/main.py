@@ -18,6 +18,7 @@ from app.modules import (
     portfolio,
     vault,
     wealth,
+    whatsapp,
 )
 
 
@@ -63,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(automations.router)
     app.include_router(brain.router)
     app.include_router(vault.router)
+    app.include_router(whatsapp.router)
 
     return app
 
