@@ -177,6 +177,34 @@ class ArcaStack(Stack):
             ],
         )
 
+        # Daily Wisdom Hatch Portfolio Tracker Sync (07:00 UTC daily)
+        events.Rule(
+            self,
+            "ArcaWisdomHatchSyncRule",
+            rule_name=f"arca-{stage}-wisdomhatch-sync",
+            schedule=events.Schedule.cron(minute="0", hour="7"),
+            targets=[
+                targets.LambdaFunction(
+                    cron_fn,
+                    event=events.RuleTargetInput.from_object({"job": "wisdomhatch_sync"}),
+                )
+            ],
+        )
+
+        # Monthly Wealth & Spend Digest (1st of month, 09:00 UTC)
+        events.Rule(
+            self,
+            "ArcaMonthlyDigestRule",
+            rule_name=f"arca-{stage}-monthly-digest",
+            schedule=events.Schedule.cron(minute="0", hour="9", day="1"),
+            targets=[
+                targets.LambdaFunction(
+                    cron_fn,
+                    event=events.RuleTargetInput.from_object({"job": "monthly_digest"}),
+                )
+            ],
+        )
+
         # ── 4. HTTP API Gateway + Cognito JWT Authorizer ───────────────────────
         http_api = apigwv2.HttpApi(
             self,

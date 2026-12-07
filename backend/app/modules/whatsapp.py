@@ -29,6 +29,7 @@ from app.db import get_item, put_item
 from app.deps import AuthContext, get_auth_context
 from app.models import utc_now_iso
 from app.services.media import MAX_MEDIA_BYTES, upload_brain_media
+from app.services.research_signals import extract_research_signals
 
 logger = logging.getLogger(__name__)
 
@@ -459,16 +460,38 @@ def _ingest_single_message(
     if is_forwarded and "forwarded" not in tags:
         tags.append("forwarded")
 
+    signals = extract_research_signals(raw_text)
+    extracted_tickers = signals["tickers"]
+    extracted_themes = signals["themes"]
+    if extracted_tickers or extracted_themes:
+        if "research" not in tags:
+            tags.append("research")
+        for theme in extracted_themes:
+            if theme not in tags and len(tags) < 20:
+                tags.append(theme)
+
     meta: dict[str, Any] = {
         "wa_message_id": wamid,
         "wa_from": sender_digits,
         "wa_from_name": str(matched_sender.get("name") or sender_name or sender_digits),
         "wa_forwarded": is_forwarded,
     }
+    if extracted_tickers:
+        meta["tickers"] = extracted_tickers
+    if extracted_themes:
+        meta["themes"] = extracted_themes
     if item_type == "todo":
         meta["priority"] = "medium"
     if attachments:
         meta["attachments"] = attachments
+
+    keywords = ["whatsapp"]
+    if media_kind:
+        keywords.append(media_kind)
+    for t in extracted_tickers:
+        keywords.append(t.lower())
+    for th in extracted_themes:
+        keywords.append(th)
 
     owner_id = str(matched_sender.get("user_id") or cfg.get("owner_user_id") or "")
     brain_item: dict[str, Any] = {
@@ -483,7 +506,7 @@ def _ingest_single_message(
         "date": today_iso,
         "pinned": False,
         "tags": tags,
-        "search_keywords": ["whatsapp", media_kind] if media_kind else ["whatsapp"],
+        "search_keywords": list(dict.fromkeys(keywords))[:24],
         "visibility": visibility,
         "source": "whatsapp",
         "metadata": meta,

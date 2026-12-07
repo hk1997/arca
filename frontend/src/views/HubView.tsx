@@ -26,6 +26,7 @@ import {
 } from 'lucide-react'
 import { type FinancialGoal, convertCurrency, formatMoney } from '../data/mockData'
 import { WhatsAppIntegrationCard } from '../components/WhatsAppIntegrationCard'
+import { WisdomHatchTrackerCard } from '../components/WisdomHatchTrackerCard'
 import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
 
@@ -569,6 +570,9 @@ export function HubView() {
 
       {/* WhatsApp Selective Capture */}
       <WhatsAppIntegrationCard mode={mode} householdMembers={householdMembers} />
+
+      {/* Wisdom Hatch Portfolio Tracker */}
+      <WisdomHatchTrackerCard mode={mode} />
 
       {/* Latest Monthly Wealth & Spend Digest */}
       <section className="rounded-xl border border-[#1f2733] bg-[#11151b] p-4">

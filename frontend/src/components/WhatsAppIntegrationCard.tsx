@@ -145,10 +145,33 @@ export function WhatsAppIntegrationCard({
     setError('')
     setSavedMsg('')
     try {
+      // Auto-include any typed phone number even if the user didn't click "+ Add" first
+      let effectiveSenders = senders
+      const pendingDigits = newPhone.replace(/\D+/g, '')
+      if (pendingDigits.length >= 7 && !senders.some((s) => s.phone === pendingDigits)) {
+        const selectedMember = householdMembers.find((m) => m.user_id === newUserId)
+        const label =
+          newName.trim() ||
+          selectedMember?.name ||
+          selectedMember?.email?.split('@')[0] ||
+          pendingDigits
+        effectiveSenders = [
+          ...senders,
+          {
+            phone: pendingDigits,
+            name: label,
+            user_id: newUserId || householdMembers[0]?.user_id || '',
+          },
+        ]
+        setSenders(effectiveSenders)
+        setNewPhone('')
+        setNewName('')
+      }
+
       const payload: Record<string, unknown> = {
         phone_number_id: phoneNumberId.trim(),
         display_phone: displayPhone.trim(),
-        allowed_senders: senders,
+        allowed_senders: effectiveSenders,
         default_visibility: defaultVisibility,
         reply_confirmations: replyConfirmations,
         regenerate_verify_token: regenerateVerifyToken,

@@ -16,6 +16,7 @@ from app.modules import (
     mcp_remote,
     oauth,
     portfolio,
+    trackers,
     vault,
     wealth,
     whatsapp,
@@ -65,6 +66,7 @@ def create_app() -> FastAPI:
     app.include_router(brain.router)
     app.include_router(vault.router)
     app.include_router(whatsapp.router)
+    app.include_router(trackers.router)
 
     return app
 

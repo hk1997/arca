@@ -771,6 +771,29 @@ def vault_upsert(
     return _request("POST", "/vault/seal", json_body=payload)
 
 
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def get_tracked_portfolios(slug: str | None = None) -> dict[str, Any]:
+    """Get tracked Wisdom Hatch portfolios (Akshat US Portfolio & Smart SIP), allocation diffs, and overlap vs your live holdings."""
+    params: dict[str, Any] = {}
+    if slug:
+        params["slug"] = slug
+    return _request("GET", "/trackers", params=params)
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def get_research_brief(
+    ticker: str = "",
+    q: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Single-call investment research dossier combining your holdings, tracked Wisdom Hatch allocations/diffs, and WhatsApp research notes/charts."""
+    return _request(
+        "GET",
+        "/research/brief",
+        params={"ticker": ticker, "q": q, "limit": limit},
+    )
+
+
 def main() -> None:
     mcp.run(transport="stdio")
 

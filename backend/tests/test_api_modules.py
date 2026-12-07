@@ -424,7 +424,7 @@ def test_goals_and_automations_end_to_end(client: TestClient) -> None:
     assert contrib.json()["goal"]["current_gbp"] == 11500.0
 
     autos = client.get("/api/v1/automations").json()
-    assert len(autos) == 3
+    assert len(autos) == 4
 
     run = client.post("/api/v1/automations/nightly_snapshot/run")
     assert run.status_code == 200

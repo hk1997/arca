@@ -19,11 +19,13 @@ import {
   StickyNote,
   Tag,
   Trash2,
+  TrendingUp,
   Trophy,
   Users,
   User,
   X,
 } from 'lucide-react'
+import { TrackersPanel } from '../components/TrackersPanel'
 import { VaultPanel } from '../components/VaultPanel'
 import {
   type BrainExercise,
@@ -33,7 +35,7 @@ import {
 } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
 
-type SubFilter = 'all' | 'todo' | 'workout' | 'memory' | 'vault'
+type SubFilter = 'all' | 'todo' | 'workout' | 'memory' | 'trackers' | 'vault'
 
 const WORKOUT_TYPES = ['strength', 'run', 'cardio', 'mobility', 'sport', 'other'] as const
 
@@ -86,6 +88,12 @@ function formatExerciseLine(ex: BrainExercise): string {
   return parts.join(' ')
 }
 
+function getTickers(item: BrainItem): string[] {
+  const raw = item.metadata?.tickers
+  if (!Array.isArray(raw)) return []
+  return raw.map((t) => String(t).toUpperCase()).filter(Boolean)
+}
+
 function matchesSearch(item: BrainItem, q: string): boolean {
   const needle = q.trim().toLowerCase()
   if (!needle) return true
@@ -93,12 +101,14 @@ function matchesSearch(item: BrainItem, q: string): boolean {
   const exNames = getExercises(item)
     .map((e) => `${e.name} ${e.notes || ''}`)
     .join(' ')
+  const tickerText = getTickers(item).join(' ')
   const haystack = [
     item.title,
     item.content,
     item.tags.join(' '),
     item.searchKeywords.join(' '),
     exNames,
+    tickerText,
     String(item.metadata?.workout_type || ''),
     item.type,
   ]
@@ -544,6 +554,16 @@ export function BrainView() {
                   #{tag}
                 </button>
               ))}
+              {getTickers(item).map((sym) => (
+                <button
+                  key={sym}
+                  type="button"
+                  onClick={() => setQuery(sym)}
+                  className="rounded-full bg-[#38bdf8]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#38bdf8] transition hover:bg-[#38bdf8]/25"
+                >
+                  ${sym}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -679,7 +699,7 @@ export function BrainView() {
 
       {/* Universal Search & Sub-Tabs */}
       <div className="space-y-2.5">
-        {subTab !== 'vault' && (
+        {subTab !== 'vault' && subTab !== 'trackers' && (
           <div className="flex items-center gap-2 rounded-xl border border-[#1f2733] bg-[#11151b] px-3 py-2 focus-within:border-[#22c58b]">
             <Search className="h-4 w-4 shrink-0 text-[#687588]" />
             <input
@@ -728,6 +748,18 @@ export function BrainView() {
             ))}
             <button
               type="button"
+              onClick={() => setSubTab('trackers')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                subTab === 'trackers'
+                  ? 'bg-[#e5a54b] text-[#130d04]'
+                  : 'text-[#e5a54b] hover:bg-[#171d26]'
+              }`}
+            >
+              <TrendingUp className="h-3 w-3" />
+              Trackers
+            </button>
+            <button
+              type="button"
               onClick={() => setSubTab('vault')}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
                 subTab === 'vault'
@@ -752,7 +784,7 @@ export function BrainView() {
           )}
         </div>
 
-        {subTab !== 'vault' && topTags.length > 0 && (
+        {subTab !== 'vault' && subTab !== 'trackers' && topTags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {topTags.map((tag) => (
               <button
@@ -834,9 +866,16 @@ export function BrainView() {
         </section>
       )}
 
-      {/* Main Feed or Zero-Knowledge Password Vault */}
+      {/* Main Feed, Tracked Portfolios, or Zero-Knowledge Password Vault */}
       {subTab === 'vault' ? (
         <VaultPanel />
+      ) : subTab === 'trackers' ? (
+        <TrackersPanel
+          onSelectTicker={(sym) => {
+            setSubTab('all')
+            setQuery(sym)
+          }}
+        />
       ) : subTab === 'todo' ? (
         <div className="space-y-3">
           {openFilteredTodos.length === 0 ? (

@@ -34,7 +34,7 @@ from app.models import (
     TransferCreate,
     VaultSealUpsert,
 )
-from app.modules import brain, expenses, goals, portfolio, vault, wealth
+from app.modules import brain, expenses, goals, portfolio, trackers, vault, wealth
 from app.modules.oauth import (
     DEFAULT_SCOPES,
     MCP_CORS_HEADERS,
@@ -57,7 +57,10 @@ SERVER_INSTRUCTIONS = (
     "`items: [...]` to `vault_upsert` for multiple passwords. When saving to Second Brain, "
     "always include 3-8 synonym `search_keywords` for high recall. Password Vault tools "
     "(`vault_list_labels`, `vault_upsert`) are strictly write-only sealed boxes and can never "
-    "read back stored passwords."
+    "read back stored passwords. For investment research, use `get_tracked_portfolios` to view "
+    "tracked Wisdom Hatch portfolios & allocation diffs vs the user's holdings, and "
+    "`get_research_brief` for a unified ticker/topic dossier combining tracked allocations, "
+    "the user's live holdings, and forwarded WhatsApp research notes/charts."
 )
 
 
@@ -892,6 +895,57 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _write_annotations(idempotent=True),
     },
+    {
+        "name": "get_tracked_portfolios",
+        "description": (
+            "Read tracked external investment portfolios (e.g. Akshat US Portfolio & Smart SIP "
+            "from Wisdom Hatch), their latest parsed holdings & weights, recent allocation diffs "
+            "(added/removed/rebalanced), and overlap comparison against the user's live holdings."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {
+                    "type": "string",
+                    "description": (
+                        "Optional tracker slug (e.g. 'akshat-us-portfolio' or 'akshat-fund2'). "
+                        "Omit to fetch all tracked portfolios."
+                    ),
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "get_research_brief",
+        "description": (
+            "Single-call investment research dossier for a ticker (e.g. 'AVGO', 'META', 'BTC') "
+            "or topic (e.g. 'indian stocks', 'valuation'). Aggregates the user's own holdings, "
+            "tracked Wisdom Hatch allocations & recent changes, and all matching WhatsApp "
+            "research notes & chart image URLs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticker": {
+                    "type": "string",
+                    "description": "Optional stock/ETF/crypto ticker symbol (e.g. 'AVGO', 'BTC')",
+                },
+                "q": {
+                    "type": "string",
+                    "description": "Optional keyword or theme query (e.g. 'valuation', 'india')",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 20,
+                    "description": "Max research notes to return",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
 ]
 
 
@@ -1412,6 +1466,18 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             seal_kwargs["id"] = str(args["id"])
         return vault.seal_vault_item(payload=VaultSealUpsert(**seal_kwargs), ctx=ctx)
 
+    if name == "get_tracked_portfolios":
+        slug = str(args["slug"]) if args.get("slug") else None
+        return trackers.get_tracked_portfolios_data(ctx.household_id, slug=slug)
+
+    if name == "get_research_brief":
+        return trackers.build_research_brief(
+            ctx,
+            ticker=str(args.get("ticker") or ""),
+            q=str(args.get("q") or ""),
+            limit=int(args.get("limit", 20)),
+        )
+
     raise KeyError(f"Unknown tool: {name}")
 
 
@@ -1450,7 +1516,7 @@ def _handle_jsonrpc_message(
                 "result": {
                     "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": True}},
-                    "serverInfo": {"name": "arca", "version": "1.4.0"},
+                    "serverInfo": {"name": "arca", "version": "1.5.0"},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             },

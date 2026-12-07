@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.db import get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import AutomationToggle, utc_now_iso
+from app.modules.trackers import sync_wisdomhatch_for_household
 from app.modules.wealth import capture_snapshot_for_household, compute_household_net_worth_gbp
 from app.services.market import get_fx_rates
 
@@ -36,16 +37,24 @@ DEFAULT_AUTOMATIONS: list[dict[str, Any]] = [
         "enabled": True,
         "last_run": "Scheduled",
     },
+    {
+        "id": "wisdomhatch_sync",
+        "name": "Wisdom Hatch Portfolio Tracker",
+        "schedule": "Daily · 07:00 UTC",
+        "description": "Syncs Akshat US Portfolio & Smart SIP tables and logs allocation diffs.",
+        "enabled": True,
+        "last_run": "Never",
+    },
 ]
 
 
 def _ensure_automations(household_id: str) -> list[dict[str, Any]]:
     existing = query_prefix(f"HH#{household_id}", "AUTO#")
-    if existing:
-        return existing
-    saved: list[dict[str, Any]] = []
+    existing_ids = {str(item.get("id") or "") for item in existing}
+    saved = list(existing)
     for item in DEFAULT_AUTOMATIONS:
-        saved.append(put_item({"pk": f"HH#{household_id}", "sk": f"AUTO#{item['id']}", **item}))
+        if item["id"] not in existing_ids:
+            saved.append(put_item({"pk": f"HH#{household_id}", "sk": f"AUTO#{item['id']}", **item}))
     return saved
 
 
@@ -152,6 +161,8 @@ def run_automation(
         result = {"rates": get_fx_rates()}
     elif automation_id == "monthly_digest":
         result = generate_monthly_digest(ctx.household_id)
+    elif automation_id == "wisdomhatch_sync":
+        result = sync_wisdomhatch_for_household(ctx.household_id)
 
     item["enabled"] = True
     item["last_run"] = utc_now_iso()
