@@ -471,6 +471,7 @@ def _ingest_single_message(
                 tags.append(theme)
 
     meta: dict[str, Any] = {
+        "knowledge_layer": "raw",
         "wa_message_id": wamid,
         "wa_from": sender_digits,
         "wa_from_name": str(matched_sender.get("name") or sender_name or sender_digits),

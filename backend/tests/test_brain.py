@@ -317,3 +317,122 @@ def test_recurring_todo_auto_rollover_and_bootstrap_briefing(client: TestClient)
     brief = boot.json()["brain_briefing"]
     assert brief["counts"]["open_todos"] == 1
     assert brief["open_todos"][0]["id"] == nxt["id"]
+
+
+def test_two_layer_knowledge_synthesis_inbox_and_commit(client: TestClient) -> None:
+    """Verify Gemini-driven 2-layer synthesis: raw inbox -> distilled dossiers + raw_ref archive."""
+    client.get("/api/v1/bootstrap")
+    key_resp = client.post("/api/v1/api-keys", json={"name": "synth-mcp"})
+    api_key = key_resp.json()["api_key"]
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    # 1. Seed 2 raw WhatsApp captures (1 signal w/ attachment + 1 noise 'test')
+    raw_signal = client.post(
+        "/api/v1/brain/items",
+        json={
+            "type": "memory",
+            "title": "Hi Folks, good morning. AVGO valuation correction",
+            "content": "AVGO is pulling back nicely near long-term support.",
+            "source": "whatsapp",
+            "tags": ["whatsapp", "forwarded"],
+            "metadata": {
+                "knowledge_layer": "raw",
+                "tickers": ["AVGO"],
+                "attachments": [
+                    {
+                        "id": "att1",
+                        "s3_key": "hh/test/avgo.jpg",
+                        "mime_type": "image/jpeg",
+                        "filename": "avgo.jpg",
+                    }
+                ],
+            },
+        },
+    ).json()
+    raw_noise = client.post(
+        "/api/v1/brain/items",
+        json={
+            "type": "memory",
+            "title": "test",
+            "source": "whatsapp",
+            "tags": ["whatsapp"],
+            "metadata": {"knowledge_layer": "raw"},
+        },
+    ).json()
+
+    # 2. Fetch synthesis inbox via MCP (read-only)
+    inbox_res = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "brain_synthesis_inbox", "arguments": {}},
+        },
+    )
+    assert inbox_res.status_code == 200
+    inbox = inbox_res.json()["result"]["structuredContent"]
+    assert inbox["pending_raw_count"] == 2
+    assert "synthesis_instructions" in inbox
+
+    # 3. Commit synthesis in 1 atomic MCP batch call
+    commit_res = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "brain_commit_synthesis",
+                "arguments": {
+                    "upserts": [
+                        {
+                            "type": "memory",
+                            "title": "AVGO — Valuation & Entry Dossier",
+                            "content": "**Core Thesis**\n- Pullback offers entry near support.",
+                            "tags": ["research", "dossier", "semiconductors"],
+                            "tickers": ["AVGO"],
+                            "sentiment": "cautious",
+                            "search_keywords": ["broadcom", "chips", "valuation"],
+                            "source_refs": [raw_signal["id"]],
+                            "carry_attachments": True,
+                        }
+                    ],
+                    "archive_raw_ids": [raw_signal["id"]],
+                    "prune_noise_ids": [raw_noise["id"]],
+                    "summary": "Distilled AVGO dossier and pruned test message",
+                },
+            },
+        },
+    )
+    assert commit_res.status_code == 200
+    commit = commit_res.json()["result"]["structuredContent"]
+    assert len(commit["upserted"]) == 1
+    assert commit["archived_raw_ids"] == [raw_signal["id"]]
+    assert commit["pruned_noise_ids"] == [raw_noise["id"]]
+    dossier_id = commit["upserted"][0]["id"]
+
+    # 4. Subsequent inbox call shows 0 pending raw, 1 archived raw_ref, and 1 existing dossier
+    inbox2 = client.get("/api/v1/brain/synthesis-inbox").json()
+    assert inbox2["pending_raw_count"] == 0
+    assert inbox2["raw_refs_archived_count"] == 1
+    assert any(d["id"] == dossier_id for d in inbox2["existing_dossiers"])
+    assert inbox2["last_synthesis_run"]["pruned_noise_count"] == 1
+
+    # 5. Main Brain list only shows the clean distilled dossier (with carried S3 attachment!)
+    active = client.get("/api/v1/brain/items").json()["items"]
+    assert len(active) == 1
+    assert active[0]["id"] == dossier_id
+    assert active[0]["metadata"]["knowledge_layer"] == "distilled"
+    assert active[0]["metadata"]["source_refs"] == [raw_signal["id"]]
+    assert active[0]["metadata"]["attachments"][0]["s3_key"] == "hh/test/avgo.jpg"
+
+    # 6. Raw reference is preserved verbatim in archived query
+    archived = client.get(
+        "/api/v1/brain/items", params={"include_archived": True, "status": "archived"}
+    ).json()["items"]
+    ref_item = next(i for i in archived if i["id"] == raw_signal["id"])
+    assert ref_item["metadata"]["knowledge_layer"] == "raw_ref"
+    assert dossier_id in ref_item["metadata"]["synthesized_into"]

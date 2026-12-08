@@ -221,6 +221,32 @@ class BrainItemPatch(BaseModel):
     metadata: dict[str, object] | None = None
 
 
+class SynthesisUpsertItem(BaseModel):
+    id: str | None = None
+    type: BrainItemType = "memory"
+    title: str = Field(min_length=1, max_length=240)
+    content: str = Field(default="", max_length=16000)
+    date: str | None = None
+    pinned: bool = False
+    tags: list[str] = Field(default_factory=list)
+    search_keywords: list[str] = Field(default_factory=list)
+    visibility: BrainVisibility = "solo"
+    tickers: list[str] = Field(default_factory=list)
+    sentiment: Literal["bullish", "bearish", "cautious", "neutral", "none"] | None = None
+    priority: Literal["low", "medium", "high"] | None = None
+    recurrence: Literal["daily", "weekly", "monthly"] | None = None
+    source_refs: list[str] = Field(default_factory=list)
+    carry_attachments: bool = True
+
+
+class BrainSynthesisCommitRequest(BaseModel):
+    upserts: list[SynthesisUpsertItem] = Field(default_factory=list, max_length=30)
+    archive_raw_ids: list[str] = Field(default_factory=list, max_length=100)
+    prune_noise_ids: list[str] = Field(default_factory=list, max_length=100)
+    summary: str = Field(default="", max_length=500)
+    source: Literal["gemini", "cli", "mcp", "web"] = "gemini"
+
+
 # ── Zero-Knowledge E2EE Password Vault ────────────────────────────────────────
 class VaultSetupRequest(BaseModel):
     salt_b64: str = Field(min_length=16, max_length=128)

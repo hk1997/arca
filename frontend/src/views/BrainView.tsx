@@ -1,11 +1,15 @@
 import { useMemo, useState, type FormEvent } from 'react'
 import {
+  Archive,
   Brain,
+  Check,
   CheckCircle2,
   Circle,
+  Copy,
   Download,
   Dumbbell,
   Flame,
+  Layers,
   Lock,
   MessageSquare,
   Paperclip,
@@ -33,6 +37,7 @@ import {
   type BrainItemType,
   type BrainVisibility,
 } from '../data/mockData'
+import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
 
 type SubFilter = 'all' | 'todo' | 'workout' | 'memory' | 'trackers' | 'vault'
@@ -94,6 +99,18 @@ function getTickers(item: BrainItem): string[] {
   return raw.map((t) => String(t).toUpperCase()).filter(Boolean)
 }
 
+function getKnowledgeLayer(item: BrainItem): string {
+  const layer = String(item.metadata?.knowledge_layer || '').toLowerCase()
+  if (layer) return layer
+  if (item.source === 'whatsapp' && item.status !== 'archived') return 'raw'
+  return ''
+}
+
+function getSourceRefsCount(item: BrainItem): number {
+  const refs = item.metadata?.source_refs
+  return Array.isArray(refs) ? refs.length : 0
+}
+
 function matchesSearch(item: BrainItem, q: string): boolean {
   const needle = q.trim().toLowerCase()
   if (!needle) return true
@@ -119,6 +136,7 @@ function matchesSearch(item: BrainItem, q: string): boolean {
 
 export function BrainView() {
   const {
+    mode,
     brainItems,
     brainWorkoutStats,
     brainLoading,
@@ -132,6 +150,10 @@ export function BrainView() {
   const [query, setQuery] = useState('')
   const [activeTag, setActiveTag] = useState<string | null>(null)
   const [showCompleted, setShowCompleted] = useState(false)
+  const [showRawRefs, setShowRawRefs] = useState(false)
+  const [rawRefs, setRawRefs] = useState<BrainItem[]>([])
+  const [rawRefsLoading, setRawRefsLoading] = useState(false)
+  const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [lightboxImg, setLightboxImg] = useState<{
     url: string
     title: string
@@ -164,6 +186,48 @@ export function BrainView() {
     () => brainItems.filter((i) => i.status !== 'archived'),
     [brainItems],
   )
+
+  const pendingRawCount = useMemo(
+    () => activeItems.filter((i) => getKnowledgeLayer(i) === 'raw').length,
+    [activeItems],
+  )
+
+  const toggleRawRefs = async () => {
+    const next = !showRawRefs
+    setShowRawRefs(next)
+    if (next && mode === 'live' && rawRefs.length === 0) {
+      setRawRefsLoading(true)
+      try {
+        const res = await apiFetch<{ items: Array<Record<string, unknown>> }>(
+          '/api/v1/brain/items?include_archived=true&status=archived&limit=100',
+        )
+        const mapped: BrainItem[] = (res.items || [])
+          .filter((r) => {
+            const meta = (r.metadata as Record<string, unknown>) || {}
+            return meta.knowledge_layer === 'raw_ref' || r.source === 'whatsapp'
+          })
+          .map((r) => ({
+            id: String(r.id || ''),
+            type: (r.type as BrainItemType) || 'memory',
+            title: String(r.title || ''),
+            content: String(r.content || ''),
+            status: 'archived',
+            date: (r.date as string | null) ?? null,
+            pinned: Boolean(r.pinned),
+            tags: Array.isArray(r.tags) ? r.tags.map(String) : [],
+            searchKeywords: Array.isArray(r.search_keywords) ? r.search_keywords.map(String) : [],
+            visibility: r.visibility === 'household' ? 'household' : 'solo',
+            source: (r.source as BrainItem['source']) || 'whatsapp',
+            metadata: (r.metadata as Record<string, unknown>) || {},
+          }))
+        setRawRefs(mapped)
+      } catch {
+        setRawRefs([])
+      } finally {
+        setRawRefsLoading(false)
+      }
+    }
+  }
 
   const counts = useMemo(() => {
     let openTodos = 0
@@ -439,6 +503,37 @@ export function BrainView() {
                   WhatsApp
                 </span>
               )}
+
+              {getKnowledgeLayer(item) === 'raw' && (
+                <span className="rounded-full bg-[#e5a54b]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#e5a54b]">
+                  Raw Inbox
+                </span>
+              )}
+
+              {getKnowledgeLayer(item) === 'distilled' && (
+                <span className="inline-flex items-center gap-0.5 rounded-full bg-[#a855f7]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#c084fc]">
+                  <Layers className="h-2.5 w-2.5" />
+                  Distilled
+                  {getSourceRefsCount(item) > 0 ? ` · ${getSourceRefsCount(item)} refs` : ''}
+                </span>
+              )}
+
+              {typeof item.metadata?.sentiment === 'string' &&
+                ['bullish', 'bearish', 'cautious', 'neutral'].includes(
+                  item.metadata.sentiment.toLowerCase(),
+                ) && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold capitalize ${
+                      item.metadata.sentiment === 'bullish'
+                        ? 'bg-[#22c58b]/15 text-[#22c58b]'
+                        : item.metadata.sentiment === 'bearish'
+                          ? 'bg-[#f06464]/15 text-[#f06464]'
+                          : 'bg-[#e5a54b]/15 text-[#e5a54b]'
+                    }`}
+                  >
+                    {item.metadata.sentiment}
+                  </span>
+                )}
 
               <span className="inline-flex items-center gap-0.5 rounded-full bg-[#171d26] px-1.5 py-0.5 text-[10px] text-[#687588]">
                 {item.visibility === 'household' ? (
@@ -782,7 +877,79 @@ export function BrainView() {
               <X className="h-3 w-3" />
             </button>
           )}
+          {subTab !== 'vault' && subTab !== 'trackers' && (
+            <button
+              type="button"
+              onClick={() => void toggleRawRefs()}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                showRawRefs
+                  ? 'border-[#e5a54b]/50 bg-[#e5a54b]/15 text-[#e5a54b]'
+                  : 'border-[#1f2733] bg-[#11151b] text-[#687588] hover:text-[#f3f5f7]'
+              }`}
+            >
+              <Archive className="h-3 w-3" />
+              Raw Refs
+            </button>
+          )}
         </div>
+
+        {subTab !== 'vault' && subTab !== 'trackers' && pendingRawCount > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e5a54b]/30 bg-[#e5a54b]/8 px-3 py-2 text-xs">
+            <span className="text-[#f3f5f7]">
+              <strong className="text-[#e5a54b]">{pendingRawCount}</strong> raw capture
+              {pendingRawCount === 1 ? '' : 's'} ready for Gemini synthesis
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(
+                  'Synthesize my Arca inbox into distilled Second Brain dossiers and archive the raw logs.',
+                )
+                setCopiedPrompt(true)
+                window.setTimeout(() => setCopiedPrompt(false), 1800)
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#e5a54b]/40 bg-[#090b0e] px-2.5 py-1 text-[11px] font-medium text-[#e5a54b] hover:bg-[#171d26]"
+            >
+              {copiedPrompt ? (
+                <>
+                  <Check className="h-3 w-3" /> Prompt Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" /> Copy Gemini Prompt
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {subTab !== 'vault' && subTab !== 'trackers' && showRawRefs && (
+          <section className="rounded-xl border border-[#1f2733] bg-[#0d1015] p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[#e5a54b]">
+                <Archive className="h-3.5 w-3.5" />
+                Archived Raw References ({rawRefs.length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowRawRefs(false)}
+                className="text-[11px] text-[#687588] hover:text-[#f3f5f7]"
+              >
+                Hide
+              </button>
+            </div>
+            {rawRefsLoading ? (
+              <p className="text-xs text-[#687588]">Loading raw references…</p>
+            ) : rawRefs.length === 0 ? (
+              <p className="text-xs text-[#687588]">
+                No archived raw references yet — once Gemini synthesizes your raw inbox, original
+                messages &amp; charts are preserved here.
+              </p>
+            ) : (
+              <div className="space-y-2">{rawRefs.map(renderCard)}</div>
+            )}
+          </section>
+        )}
 
         {subTab !== 'vault' && subTab !== 'trackers' && topTags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">

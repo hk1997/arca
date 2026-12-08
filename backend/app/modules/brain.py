@@ -18,7 +18,12 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
-from app.models import BrainItemPatch, BrainItemUpsert, utc_now_iso
+from app.models import (
+    BrainItemPatch,
+    BrainItemUpsert,
+    BrainSynthesisCommitRequest,
+    utc_now_iso,
+)
 from app.services.media import attach_presigned_urls, delete_media_object
 
 router = APIRouter(prefix="/api/v1", tags=["brain"])
@@ -717,8 +722,364 @@ def delete_brain_item(
         raise HTTPException(status_code=404, detail="Brain item not found")
     raw_meta = existing.get("metadata")
     if isinstance(raw_meta, dict) and isinstance(raw_meta.get("attachments"), list):
+        # Only delete S3 objects that aren't still referenced by another Brain item (e.g. raw_ref)
+        other_items = query_prefix(f"HH#{ctx.household_id}", "BRAIN#")
+        referenced_keys: set[str] = set()
+        for other in other_items:
+            if str(other.get("id") or "") == item_id:
+                continue
+            om = other.get("metadata")
+            if isinstance(om, dict) and isinstance(om.get("attachments"), list):
+                for att in om["attachments"]:
+                    if isinstance(att, dict) and att.get("s3_key"):
+                        referenced_keys.add(str(att["s3_key"]))
         for att in raw_meta["attachments"]:
             if isinstance(att, dict) and att.get("s3_key"):
-                delete_media_object(str(att["s3_key"]))
+                key = str(att["s3_key"])
+                if key not in referenced_keys:
+                    delete_media_object(key)
     delete_item(str(existing["pk"]), str(existing["sk"]))
     return {"status": "deleted", "id": item_id}
+
+
+# ── Two-Layer Knowledge Synthesis (Raw Captures -> Distilled Dossiers) ────────
+_SYNTHESIS_PLAYBOOK = (
+    "You are synthesizing the user's raw Arca inbox (WhatsApp forwards, charts, daily dumps) "
+    "into high-signal, incremental Second Brain knowledge.\n"
+    "1. Cluster related raw items (e.g. multiple forwards on the same stock, theme, or personal "
+    "topic) into ONE crisp entry rather than keeping fragmented messages.\n"
+    "2. Prefer UPDATING an existing dossier (pass its `id` from `existing_dossiers`) instead of "
+    "creating duplicates — append dated insights, preserve prior valid points, and prune fluff.\n"
+    "3. For investment notes/dossiers, structure content with: Core Thesis, Key Evidence/Numbers, "
+    "Dated Evolution Log (cross-referencing `recent_tracker_activity` when relevant), and Open "
+    "Questions / Counter-Thesis.\n"
+    "4. Extract actionable reminders into `type='todo'` with `date` and `priority`.\n"
+    "5. Link every distilled item back to its raw sources via `source_refs: ['br_...']` "
+    "(S3 chart attachments from `source_refs` are automatically carried over).\n"
+    "6. Put every synthesized raw item ID in `archive_raw_ids` (preserved as verbatim raw_ref) "
+    "and pure junk/greetings ('test', etc.) in `prune_noise_ids`.\n"
+    "7. Commit everything in ONE single `brain_commit_synthesis` call."
+)
+
+
+def _is_pending_raw(item: dict[str, Any]) -> bool:
+    st = str(item.get("status") or "active")
+    if st == "archived":
+        return False
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    layer = str(meta.get("knowledge_layer") or "").lower()
+    if layer == "raw":
+        return True
+    if layer in {"distilled", "raw_ref", "pruned"}:
+        return False
+    # Treat legacy/untagged WhatsApp captures or explicitly tagged #raw/#inbox items as pending raw
+    if str(item.get("source") or "") == "whatsapp":
+        return True
+    tags = {str(t).lower() for t in (item.get("tags") or [])}
+    return bool(tags & {"raw", "inbox"})
+
+
+@router.get("/brain/synthesis-inbox")
+def get_synthesis_inbox(
+    include_recent_days: int = 0,
+    limit: int = 50,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Fetch unsynthesized raw captures + existing distilled dossiers for Gemini synthesis."""
+    all_raw = query_prefix(f"HH#{ctx.household_id}", "BRAIN#")
+    visible = _visible_items(all_raw, ctx, scope="household")
+
+    cutoff_iso = (
+        (datetime.now(UTC) - timedelta(days=max(0, min(include_recent_days, 30)))).isoformat()
+        if include_recent_days > 0
+        else ""
+    )
+
+    pending_raw: list[dict[str, Any]] = []
+    existing_dossiers: list[dict[str, Any]] = []
+    raw_ref_count = 0
+
+    for it in visible:
+        meta = it.get("metadata") if isinstance(it.get("metadata"), dict) else {}
+        layer = str(meta.get("knowledge_layer") or "").lower()
+        st = str(it.get("status") or _default_status(str(it.get("type") or "note")))
+
+        if layer in {"raw_ref", "pruned"} or st == "archived":
+            if layer == "raw_ref":
+                raw_ref_count += 1
+            continue
+
+        if _is_pending_raw(it):
+            pending_raw.append(it)
+            continue
+
+        if cutoff_iso and str(it.get("created_at") or "") >= cutoff_iso and layer != "distilled":
+            pending_raw.append(it)
+            continue
+
+        if layer == "distilled" or bool(it.get("pinned")):
+            existing_dossiers.append(it)
+
+    pending_raw.sort(key=lambda x: str(x.get("created_at") or ""))
+    existing_dossiers.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+
+    capped_raw = attach_presigned_urls(pending_raw[: max(1, min(limit, 100))])
+
+    # Pull compact recent Wisdom Hatch trades & diffs for investment cross-referencing
+    recent_tracker_activity: dict[str, Any] = {}
+    try:
+        from app.modules import trackers as tr_mod
+
+        tr_data = tr_mod.get_tracked_portfolios_data(ctx.household_id)
+        recent_tracker_activity = {
+            "last_sync_at": tr_data.get("last_sync_at") or "",
+            "recent_diffs": (tr_data.get("recent_diffs") or [])[:5],
+            "recent_trades": [
+                {
+                    "portfolio": p.get("name"),
+                    "date": t.get("date"),
+                    "ticker": t.get("ticker"),
+                    "action": t.get("action"),
+                    "allocation_pct": t.get("allocation_pct"),
+                    "content": t.get("content"),
+                }
+                for p in (tr_data.get("portfolios") or [])
+                for t in (p.get("recent_trades") or [])[:5]
+            ][:15],
+        }
+    except Exception:
+        recent_tracker_activity = {}
+
+    runs = query_prefix(f"HH#{ctx.household_id}", "SYNTH_RUN#")
+    runs.sort(key=lambda r: str(r.get("ran_at") or ""), reverse=True)
+    last_run = runs[0] if runs else None
+
+    return {
+        "today": datetime.now(UTC).strftime("%Y-%m-%d"),
+        "pending_raw_count": len(pending_raw),
+        "raw_refs_archived_count": raw_ref_count,
+        "pending_raw_items": [
+            {
+                "id": it.get("id"),
+                "type": it.get("type"),
+                "title": it.get("title"),
+                "content": it.get("content"),
+                "date": it.get("date"),
+                "source": it.get("source"),
+                "visibility": it.get("visibility"),
+                "tags": it.get("tags") or [],
+                "tickers": (it.get("metadata") or {}).get("tickers") or [],
+                "wa_forwarded": bool((it.get("metadata") or {}).get("wa_forwarded")),
+                "attachments": (it.get("metadata") or {}).get("attachments") or [],
+                "created_at": it.get("created_at"),
+            }
+            for it in capped_raw
+        ],
+        "existing_dossiers": [
+            {
+                "id": it.get("id"),
+                "type": it.get("type"),
+                "title": it.get("title"),
+                "content": str(it.get("content") or "")[:1200],
+                "pinned": bool(it.get("pinned")),
+                "visibility": it.get("visibility"),
+                "tags": it.get("tags") or [],
+                "tickers": (it.get("metadata") or {}).get("tickers") or [],
+                "sentiment": (it.get("metadata") or {}).get("sentiment") or "",
+                "source_refs": (it.get("metadata") or {}).get("source_refs") or [],
+                "updated_at": it.get("updated_at"),
+            }
+            for it in existing_dossiers[:40]
+        ],
+        "recent_tracker_activity": recent_tracker_activity,
+        "last_synthesis_run": (
+            {
+                "ran_at": last_run.get("ran_at"),
+                "summary": last_run.get("summary"),
+                "upserted_count": last_run.get("upserted_count"),
+                "archived_raw_count": last_run.get("archived_raw_count"),
+                "pruned_noise_count": last_run.get("pruned_noise_count"),
+            }
+            if last_run
+            else None
+        ),
+        "synthesis_instructions": _SYNTHESIS_PLAYBOOK,
+    }
+
+
+@router.post("/brain/synthesis-commit")
+def commit_synthesis(
+    payload: BrainSynthesisCommitRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Atomically upsert distilled Second Brain entries and archive/prune processed raw logs."""
+    now = utc_now_iso()
+    today_iso = datetime.now(UTC).strftime("%Y-%m-%d")
+    pk = f"HH#{ctx.household_id}"
+
+    upserted_items: list[dict[str, Any]] = []
+    raw_to_distilled: dict[str, list[str]] = {}
+
+    for entry in payload.upserts:
+        existing = get_item(pk, f"BRAIN#{entry.id}") if entry.id else None
+        if existing and not _can_access_item(existing, ctx):
+            raise HTTPException(status_code=404, detail=f"Brain item not found: {entry.id}")
+
+        item_id = str(existing["id"]) if existing else f"br_{uuid.uuid4().hex[:10]}"
+        prev_meta = dict(existing.get("metadata") or {}) if existing else {}
+
+        # Merge source_refs & carry S3 attachments from referenced raw items
+        merged_refs: list[str] = list(
+            dict.fromkeys(
+                [str(r) for r in (prev_meta.get("source_refs") or []) if str(r).strip()]
+                + [str(r).strip() for r in entry.source_refs if str(r).strip()]
+            )
+        )
+        carried_atts: list[dict[str, Any]] = list(prev_meta.get("attachments") or [])
+        seen_s3 = {str(a.get("s3_key") or "") for a in carried_atts if isinstance(a, dict)}
+
+        for ref_id in merged_refs:
+            raw_to_distilled.setdefault(ref_id, [])
+            if item_id not in raw_to_distilled[ref_id]:
+                raw_to_distilled[ref_id].append(item_id)
+            if entry.carry_attachments:
+                ref_item = get_item(pk, f"BRAIN#{ref_id}")
+                if ref_item and _can_access_item(ref_item, ctx):
+                    rm = ref_item.get("metadata")
+                    if isinstance(rm, dict) and isinstance(rm.get("attachments"), list):
+                        for att in rm["attachments"]:
+                            if not isinstance(att, dict):
+                                continue
+                            s3k = str(att.get("s3_key") or "")
+                            if s3k and s3k not in seen_s3:
+                                seen_s3.add(s3k)
+                                carried_atts.append(
+                                    {k: v for k, v in att.items() if k != "url"}
+                                )
+
+        tickers = list(
+            dict.fromkeys(
+                [
+                    re.sub(r"[^A-Z0-9.]+", "", str(t).upper())
+                    for t in ([*(prev_meta.get("tickers") or []), *entry.tickers])
+                    if re.sub(r"[^A-Z0-9.]+", "", str(t).upper())
+                ]
+            )
+        )[:15]
+
+        meta: dict[str, Any] = {
+            **prev_meta,
+            "knowledge_layer": "distilled",
+            "last_synthesized_at": now,
+        }
+        if merged_refs:
+            meta["source_refs"] = merged_refs[:50]
+        if carried_atts:
+            meta["attachments"] = carried_atts[:20]
+        if tickers:
+            meta["tickers"] = tickers
+        if entry.sentiment and entry.sentiment != "none":
+            meta["sentiment"] = entry.sentiment
+        if entry.priority:
+            meta["priority"] = entry.priority
+        if entry.recurrence:
+            meta["recurrence"] = entry.recurrence
+
+        tags = _clean_str_list(entry.tags + (["distilled"] if entry.type != "todo" else []))
+        keywords = _clean_str_list(
+            entry.search_keywords + [t.lower() for t in tickers] + tags,
+            limit=24,
+        )
+        status = (
+            str(existing.get("status") or _default_status(entry.type))
+            if existing
+            else _default_status(entry.type)
+        )
+        resolved_date = (
+            entry.date
+            if entry.date is not None
+            else (existing or {}).get("date") or today_iso
+        )
+        resolved_pinned = (
+            entry.pinned if existing is None else (entry.pinned or bool(existing.get("pinned")))
+        )
+        item_doc: dict[str, Any] = {
+            **(existing or {}),
+            "pk": pk,
+            "sk": f"BRAIN#{item_id}",
+            "id": item_id,
+            "owner_id": str((existing or {}).get("owner_id") or ctx.user_id),
+            "type": entry.type,
+            "title": entry.title.strip(),
+            "content": entry.content.strip(),
+            "status": status,
+            "date": resolved_date,
+            "pinned": resolved_pinned,
+            "tags": tags,
+            "search_keywords": keywords,
+            "visibility": entry.visibility,
+            "source": str((existing or {}).get("source") or payload.source),
+            "metadata": _normalize_metadata(entry.type, meta),
+            "created_at": str((existing or {}).get("created_at") or now),
+            "updated_at": now,
+        }
+        saved = put_item(item_doc)
+        upserted_items.append({"id": saved["id"], "type": saved["type"], "title": saved["title"]})
+
+    archived_ids: list[str] = []
+    for raw_id in dict.fromkeys(payload.archive_raw_ids):
+        raw_doc = get_item(pk, f"BRAIN#{raw_id}")
+        if not raw_doc or not _can_access_item(raw_doc, ctx):
+            continue
+        rm = dict(raw_doc.get("metadata") or {})
+        rm["knowledge_layer"] = "raw_ref"
+        rm["synthesized_at"] = now
+        linked = list(
+            dict.fromkeys(
+                [str(x) for x in (rm.get("synthesized_into") or [])]
+                + raw_to_distilled.get(raw_id, [])
+            )
+        )
+        if linked:
+            rm["synthesized_into"] = linked
+        raw_doc["status"] = "archived"
+        raw_doc["metadata"] = rm
+        raw_doc["updated_at"] = now
+        put_item(raw_doc)
+        archived_ids.append(raw_id)
+
+    pruned_ids: list[str] = []
+    for noise_id in dict.fromkeys(payload.prune_noise_ids):
+        noise_doc = get_item(pk, f"BRAIN#{noise_id}")
+        if not noise_doc or not _can_access_item(noise_doc, ctx):
+            continue
+        nm = dict(noise_doc.get("metadata") or {})
+        nm["knowledge_layer"] = "pruned"
+        nm["pruned_at"] = now
+        noise_doc["status"] = "archived"
+        noise_doc["metadata"] = nm
+        noise_doc["updated_at"] = now
+        put_item(noise_doc)
+        pruned_ids.append(noise_id)
+
+    put_item(
+        {
+            "pk": pk,
+            "sk": f"SYNTH_RUN#{now}",
+            "ran_at": now,
+            "summary": payload.summary.strip()
+            or f"Synthesized {len(archived_ids)} raw items into {len(upserted_items)} notes",
+            "upserted_count": len(upserted_items),
+            "archived_raw_count": len(archived_ids),
+            "pruned_noise_count": len(pruned_ids),
+            "upserted_ids": [u["id"] for u in upserted_items],
+        }
+    )
+
+    return {
+        "status": "ok",
+        "ran_at": now,
+        "upserted": upserted_items,
+        "archived_raw_ids": archived_ids,
+        "pruned_noise_ids": pruned_ids,
+    }

@@ -23,6 +23,7 @@ from app.models import (
     AccountUpdate,
     BrainItemPatch,
     BrainItemUpsert,
+    BrainSynthesisCommitRequest,
     CategoryRuleCreate,
     ExpenseCommitItem,
     ExpenseCommitRequest,
@@ -60,7 +61,10 @@ SERVER_INSTRUCTIONS = (
     "read back stored passwords. For investment research, use `get_tracked_portfolios` to view "
     "tracked Wisdom Hatch portfolios & allocation diffs vs the user's holdings, and "
     "`get_research_brief` for a unified ticker/topic dossier combining tracked allocations, "
-    "the user's live holdings, and forwarded WhatsApp research notes/charts."
+    "the user's live holdings, and forwarded WhatsApp research notes/charts. When the user asks "
+    "to synthesize/prune/organize their inbox or daily raw captures, call `brain_synthesis_inbox` "
+    "first, follow its returned playbook to merge threads and update existing dossiers, and commit "
+    "all refined entries + archived raw IDs in one single `brain_commit_synthesis` call."
 )
 
 
@@ -946,6 +950,124 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _ro_annotations(),
     },
+    {
+        "name": "brain_synthesis_inbox",
+        "description": (
+            "Fetch all unsynthesized raw captures (WhatsApp forwards, photos, daily dumps) "
+            "alongside existing distilled Second Brain dossiers, recent Wisdom Hatch trades, "
+            "and a built-in synthesis playbook. Call this before `brain_commit_synthesis`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_recent_days": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30,
+                    "default": 0,
+                    "description": (
+                        "Optional: also include non-distilled web/quick notes created in the "
+                        "last N days (0 = pending raw/WhatsApp captures only)"
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 50,
+                    "description": "Max pending raw items to return",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "brain_commit_synthesis",
+        "description": (
+            "Atomically commit synthesized Second Brain knowledge in one batch call: create or "
+            "incrementally update living dossiers/todos/memories (`upserts`), archive synthesized "
+            "raw items as verbatim references (`archive_raw_ids`), and prune junk/noise "
+            "(`prune_noise_ids`). S3 photo attachments from `source_refs` are carried over "
+            "automatically."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "upserts": {
+                    "type": "array",
+                    "maxItems": 30,
+                    "description": "Distilled dossiers, memories, notes, or todos to create/update",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": (
+                                    "Existing dossier ID from brain_synthesis_inbox to update "
+                                    "incrementally; omit to create a new entry"
+                                ),
+                            },
+                            "type": {
+                                "type": "string",
+                                "enum": ["memory", "todo", "workout", "note"],
+                                "default": "memory",
+                            },
+                            "title": {"type": "string"},
+                            "content": {"type": "string"},
+                            "date": {"type": "string"},
+                            "pinned": {"type": "boolean", "default": False},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "search_keywords": {"type": "array", "items": {"type": "string"}},
+                            "visibility": {
+                                "type": "string",
+                                "enum": ["solo", "household"],
+                                "default": "solo",
+                            },
+                            "tickers": {"type": "array", "items": {"type": "string"}},
+                            "sentiment": {
+                                "type": "string",
+                                "enum": ["bullish", "bearish", "cautious", "neutral", "none"],
+                            },
+                            "priority": {
+                                "type": "string",
+                                "enum": ["low", "medium", "high"],
+                            },
+                            "recurrence": {
+                                "type": "string",
+                                "enum": ["daily", "weekly", "monthly"],
+                            },
+                            "source_refs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Raw item IDs contributing to this distilled entry",
+                            },
+                            "carry_attachments": {
+                                "type": "boolean",
+                                "default": True,
+                                "description": "Copy S3 image/doc refs from source_refs",
+                            },
+                        },
+                        "required": ["title", "content"],
+                    },
+                },
+                "archive_raw_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Raw item IDs to move into verbatim Raw References archive",
+                },
+                "prune_noise_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Pure noise/junk raw item IDs (e.g. 'test', empty greetings)",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Brief 1-line summary of this synthesis run",
+                },
+            },
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
 ]
 
 
@@ -1478,6 +1600,23 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             limit=int(args.get("limit", 20)),
         )
 
+    if name == "brain_synthesis_inbox":
+        return brain.get_synthesis_inbox(
+            include_recent_days=int(args.get("include_recent_days", 0)),
+            limit=int(args.get("limit", 50)),
+            ctx=ctx,
+        )
+
+    if name == "brain_commit_synthesis":
+        commit_req = BrainSynthesisCommitRequest(
+            upserts=args.get("upserts") or [],
+            archive_raw_ids=[str(x) for x in (args.get("archive_raw_ids") or [])],
+            prune_noise_ids=[str(x) for x in (args.get("prune_noise_ids") or [])],
+            summary=str(args.get("summary") or ""),
+            source="gemini",
+        )
+        return brain.commit_synthesis(payload=commit_req, ctx=ctx)
+
     raise KeyError(f"Unknown tool: {name}")
 
 
@@ -1516,7 +1655,7 @@ def _handle_jsonrpc_message(
                 "result": {
                     "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": True}},
-                    "serverInfo": {"name": "arca", "version": "1.5.0"},
+                    "serverInfo": {"name": "arca", "version": "1.6.0"},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             },

@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 31 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 33 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,11 +255,13 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 31
+    assert len(tools) == 33
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_daily_snapshot"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_tracked_portfolios"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_research_brief"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["brain_synthesis_inbox"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["brain_commit_synthesis"]["annotations"]["idempotentHint"] is True
     assert tool_map["get_net_worth"]["annotations"]["readOnlyHint"] is True
     assert tool_map["vault_list_labels"]["annotations"]["readOnlyHint"] is True
     assert tool_map["vault_upsert"]["annotations"]["readOnlyHint"] is False

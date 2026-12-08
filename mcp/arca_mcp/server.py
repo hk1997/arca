@@ -794,6 +794,40 @@ def get_research_brief(
     )
 
 
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def brain_synthesis_inbox(
+    include_recent_days: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Fetch unsynthesized raw captures (WhatsApp forwards, charts, daily dumps) + existing distilled dossiers + synthesis playbook."""
+    return _request(
+        "GET",
+        "/brain/synthesis-inbox",
+        params={"include_recent_days": include_recent_days, "limit": limit},
+    )
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+def brain_commit_synthesis(
+    upserts: list[dict[str, Any]] | None = None,
+    archive_raw_ids: list[str] | None = None,
+    prune_noise_ids: list[str] | None = None,
+    summary: str = "",
+) -> dict[str, Any]:
+    """Atomically upsert distilled Second Brain dossiers/todos and archive/prune processed raw captures in one call."""
+    return _request(
+        "POST",
+        "/brain/synthesis-commit",
+        json_body={
+            "upserts": upserts or [],
+            "archive_raw_ids": archive_raw_ids or [],
+            "prune_noise_ids": prune_noise_ids or [],
+            "summary": summary,
+            "source": "cli",
+        },
+    )
+
+
 def main() -> None:
     mcp.run(transport="stdio")
 
