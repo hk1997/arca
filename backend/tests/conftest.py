@@ -58,6 +58,15 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]
             "day_change_pct": 1.5,
         },
     )
+    monkeypatch.setattr(
+        "app.modules.portfolio.get_indian_mf_quote",
+        lambda ticker, fallback_price=0.0, name="": {
+            "ticker": ticker.upper(),
+            "price": fallback_price * 1.12 if fallback_price else 100.0,
+            "currency": "INR",
+            "day_change_pct": 0.4,
+        },
+    )
     mock_series = {
         f"2026-01-{day:02d}": 100.0 + day * (1.2 if day % 3 else -0.4) for day in range(1, 26)
     }

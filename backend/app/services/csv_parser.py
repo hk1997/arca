@@ -565,7 +565,7 @@ def compute_holdings_from_txns(txns: list[dict[str, Any]]) -> tuple[list[dict[st
                 "UK"
                 if pos["ticker"].endswith(".L")
                 else "IN"
-                if pos["ticker"].endswith(".NS")
+                if (pos["ticker"].endswith((".NS", ".BO")) or pos["currency"] == "INR")
                 else "US"
             )
             holdings.append(

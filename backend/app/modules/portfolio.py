@@ -16,7 +16,13 @@ from app.models import (
 )
 from app.services.analytics import compute_portfolio_analytics
 from app.services.csv_parser import compute_holdings_from_txns, parse_broker_csv
-from app.services.market import convert_amount, get_fx_rates, get_live_quote
+from app.services.market import (
+    convert_amount,
+    get_fx_rates,
+    get_indian_mf_quote,
+    get_live_quote,
+    is_indian_mf_holding,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["portfolio"])
 
@@ -28,18 +34,28 @@ def _enrich_holdings(holdings: list[dict[str, Any]], target_currency: str) -> di
     total_cost = 0.0
 
     # Fetch live quotes concurrently once per unique ticker (avoids 30s Lambda timeout)
-    unique_tickers: dict[str, float] = {}
+    unique_specs: dict[str, tuple[float, str, str]] = {}
     for h in holdings:
         tk = str(h["ticker"]).upper()
-        if tk not in unique_tickers:
-            unique_tickers[tk] = float(h["avg_cost"])
+        if tk not in unique_specs:
+            unique_specs[tk] = (
+                float(h["avg_cost"]),
+                str(h.get("name") or ""),
+                str(h.get("currency") or ""),
+            )
+
+    def _quote_one(tk: str, spec: tuple[float, str, str]) -> dict[str, Any]:
+        fallback, h_name, h_curr = spec
+        if is_indian_mf_holding(tk, currency=h_curr, name=h_name):
+            return get_indian_mf_quote(tk, fallback_price=fallback, name=h_name)
+        return get_live_quote(tk, fallback)
 
     quotes: dict[str, dict[str, Any]] = {}
-    if unique_tickers:
-        with ThreadPoolExecutor(max_workers=min(12, len(unique_tickers))) as pool:
+    if unique_specs:
+        with ThreadPoolExecutor(max_workers=min(12, len(unique_specs))) as pool:
             futures = {
-                tk: pool.submit(get_live_quote, tk, fallback)
-                for tk, fallback in unique_tickers.items()
+                tk: pool.submit(_quote_one, tk, spec)
+                for tk, spec in unique_specs.items()
             }
             for tk, fut in futures.items():
                 quotes[tk] = fut.result()
@@ -758,7 +774,13 @@ def record_manual_trade(
             existing["updated_at"] = utc_now_iso()
             put_item(existing)
         else:
-            market = "UK" if ticker.endswith(".L") else "IN" if ticker.endswith(".NS") else "US"
+            market = (
+                "UK"
+                if ticker.endswith(".L")
+                else "IN"
+                if (ticker.endswith((".NS", ".BO")) or payload.currency == "INR")
+                else "US"
+            )
             put_item(
                 {
                     "pk": f"PORT#{portfolio_id}",
