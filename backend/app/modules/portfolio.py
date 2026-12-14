@@ -827,10 +827,24 @@ async def import_broker_csv(
         if ext_id:
             seen_ext_ids.add(ext_id)
 
-    if mode == "replace":
+    cutoff = str(port.get("holdings_as_of") or "")
+    if mode == "replace" or not cutoff:
+        # Order-independent recompute from full TX# ledger (handles out-of-order CSV chunks
+        # like 2026 uploaded before 2025, including sells, without dropping older vests/buys).
+        # In merge mode, preserve any manually added holdings whose ticker has no TX# history.
         holdings, realized_pnl = compute_holdings_from_txns(existing_txns)
+        tx_tickers = {
+            str(t.get("ticker") or "").upper()
+            for t in existing_txns
+            if str(t.get("ticker") or "").upper() not in ("", "CASH")
+        }
+        preserved_manual: list[dict[str, Any]] = []
         for old_h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
-            delete_item(str(old_h["pk"]), str(old_h["sk"]))
+            old_tk = str(old_h.get("ticker") or "").upper()
+            if mode == "replace" or old_tk in tx_tickers:
+                delete_item(str(old_h["pk"]), str(old_h["sk"]))
+            else:
+                preserved_manual.append(old_h)
         for h in holdings:
             put_item(
                 {
@@ -842,11 +856,11 @@ async def import_broker_csv(
                     "updated_at": utc_now_iso(),
                 }
             )
+        holdings = [*holdings, *preserved_manual]
         port["realized_pnl_gbp"] = realized_pnl
     else:
-        # Incremental merge (default): preserve existing holdings and only apply new trades
-        # after holdings_as_of (if set on a migrated baseline portfolio)
-        cutoff = str(port.get("holdings_as_of") or "")
+        # Legacy migrated baseline portfolio: preserve pre-migration holdings snapshot and
+        # only apply newly imported trades strictly after the frozen baseline cutoff
         current_map: dict[str, dict[str, Any]] = {
             str(h["ticker"]).upper(): h for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#")
         }
@@ -937,13 +951,12 @@ async def import_broker_csv(
         act = str(tx.get("action", "")).lower()
         if "dividend" in act:
             tot = float(tx.get("total") or 0.0)
+            tx_curr = str(tx.get("currency") or "USD")
             if tot > 0:
-                total_dividends_gbp += tot
+                total_dividends_gbp += convert_amount(tot, tx_curr, "GBP", rates)
             else:
                 gross = float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0)
-                total_dividends_gbp += convert_amount(
-                    gross, str(tx.get("currency") or "USD"), "GBP", rates
-                )
+                total_dividends_gbp += convert_amount(gross, tx_curr, "GBP", rates)
         elif "sell" in act:
             res = float(tx.get("result") or 0.0)
             if res != 0.0:
@@ -952,11 +965,6 @@ async def import_broker_csv(
     if total_realized_gbp != 0.0:
         port["realized_pnl_gbp"] = round(total_realized_gbp, 2)
     port["dividends_ytd_gbp"] = round(total_dividends_gbp, 2)
-
-    if new_txns:
-        latest_tx_date = max(str(t.get("executed_at", "")) for t in new_txns)
-        if latest_tx_date > str(port.get("holdings_as_of") or ""):
-            port["holdings_as_of"] = latest_tx_date
 
     port["updated_at"] = utc_now_iso()
     put_item(port)

@@ -349,6 +349,34 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert body["uk_tax"]["isa_used"] == 5000.0  # D1 deposit in Trading 212 ISA!
     assert body["uk_tax"]["cgt_allowance"] == 3000.0
 
+    # Regression: uploading 2026 Schwab CSV first and older 2025 CSV second sums all vests
+    rsu_port = client.post(
+        "/api/v1/portfolios", json={"name": "Google RSU", "broker": "Schwab"}
+    ).json()
+    csv_2026 = (
+        "Date,Action,Symbol,Description,Quantity,NetSharesDeposited,FairMarketValuePrice,AwardId,Amount\n"
+        "06/29/2026,Deposit,GOOG,RS,10,6.209,$345.04,C1,$2142.35\n"
+        "12/14/2026,Dividend,GOOG,Credit,,,,,$23.45\n"
+    )
+    csv_2025 = (
+        "Date,Action,Symbol,Description,Quantity,NetSharesDeposited,FairMarketValuePrice,AwardId,Amount\n"
+        "08/27/2025,Deposit,GOOG,RS,20,14.256,$206.72,C1,$2947.00\n"
+    )
+    r1 = client.post(
+        f"/api/v1/portfolios/{rsu_port['id']}/import/csv",
+        files={"file": ("2026.csv", csv_2026.encode("utf-8"), "text/csv")},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        f"/api/v1/portfolios/{rsu_port['id']}/import/csv",
+        files={"file": ("2025.csv", csv_2025.encode("utf-8"), "text/csv")},
+    )
+    assert r2.status_code == 200
+    detail = client.get(f"/api/v1/portfolios/{rsu_port['id']}").json()
+    assert len(detail["holdings"]) == 1
+    assert abs(detail["holdings"][0]["shares"] - 20.465) < 1e-4
+    assert detail["holdings"][0]["name"] == "GOOG"
+
     tax_resp = client.get("/api/v1/tax/uk-summary")
     assert tax_resp.status_code == 200
     assert tax_resp.json()["isa_used"] == 5000.0

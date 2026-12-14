@@ -502,12 +502,14 @@ def parse_broker_csv(content: str) -> list[dict[str, Any]]:
             if ("lapse" in low_act or ("deposit" in low_act and ticker and shares > 0))
             else action
         )
+        raw_name = (row.get(fmap.get("name", "")) or "").strip()
+        clean_name = ticker if raw_name.upper() in {"", "RS", "RSU", "CREDIT"} else raw_name
         txns.append(
             {
                 "external_id": ext_id,
                 "action": norm_action,
                 "ticker": ticker,
-                "name": (row.get(fmap.get("name", "")) or ticker).strip(),
+                "name": clean_name,
                 "shares": shares,
                 "price": price,
                 "currency": norm_curr if norm_curr in ("GBP", "USD", "INR", "EUR") else "USD",
