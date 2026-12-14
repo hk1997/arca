@@ -30,6 +30,7 @@ from app.models import (
     ExpenseCreate,
     ExpenseUpdate,
     GoalContributionCreate,
+    ManualTradeBulkRequest,
     ManualTradeCreate,
     PortfolioCreate,
     TransferCreate,
@@ -54,6 +55,7 @@ SERVER_INSTRUCTIONS = (
     "multi-currency: GBP, USD, INR, EUR). Prefer `get_daily_snapshot` for a single-call overview "
     "of net worth, current-month spend, pinned memories, open todos, and workout streaks. "
     "Prefer batch writes to minimize tool calls: use `log_expenses_bulk` for multiple expenses, "
+    "pass `trades: [...]` to `record_trade` for multiple trades/SIPs in one call, "
     "pass `items: [...]` to `brain_upsert` for multiple memories/todos/workouts, and pass "
     "`items: [...]` to `vault_upsert` for multiple passwords. When saving to Second Brain, "
     "always include 3-8 synonym `search_keywords` for high recall. Password Vault tools "
@@ -541,13 +543,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "record_trade",
         "description": (
-            "Record a manual BUY, SELL, DEPOSIT, WITHDRAW, or DIVIDEND in a portfolio "
-            "(updates holdings & realized P&L)."
+            "Record one manual BUY, SELL, DEPOSIT, WITHDRAW, or DIVIDEND — OR pass `trades: [...]` "
+            "(up to 100 trades) to record multiple trades/SIPs in a portfolio in ONE single call "
+            "(automatically sorted chronologically; updates holdings & realized P&L)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "portfolio_id": {"type": "string"},
+                "trades": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "description": (
+                        "Optional batch array (1-100 trades) to record multiple trades in one call "
+                        "instead of calling record_trade repeatedly"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["buy", "sell", "deposit", "withdraw", "dividend"],
+                            },
+                            "currency": {
+                                "type": "string",
+                                "enum": ["GBP", "USD", "INR", "EUR"],
+                                "default": "USD",
+                            },
+                            "ticker": {"type": "string", "default": ""},
+                            "name": {"type": "string", "default": ""},
+                            "shares": {"type": "number", "default": 0.0},
+                            "price": {"type": "number", "default": 0.0},
+                            "total": {"type": "number", "default": 0.0},
+                            "executed_at": {
+                                "type": "string",
+                                "description": "Optional YYYY-MM-DD date",
+                            },
+                        },
+                        "required": ["action"],
+                    },
+                },
                 "action": {
                     "type": "string",
                     "enum": ["buy", "sell", "deposit", "withdraw", "dividend"],
@@ -564,7 +600,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "total": {"type": "number", "default": 0.0},
                 "executed_at": {"type": "string", "description": "Optional YYYY-MM-DD date"},
             },
-            "required": ["portfolio_id", "action"],
+            "required": ["portfolio_id"],
         },
         "annotations": _write_annotations(idempotent=False),
     },
@@ -1466,6 +1502,37 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         )
 
     if name == "record_trade":
+        pid = str(args["portfolio_id"])
+        raw_trades = args.get("trades")
+        if raw_trades is not None:
+            if not isinstance(raw_trades, list) or not raw_trades:
+                raise ValueError("trades must be a non-empty array")
+            if len(raw_trades) > 100:
+                raise ValueError("Maximum 100 trades per bulk call")
+            batch_list: list[ManualTradeCreate] = []
+            for entry in raw_trades:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each trade in trades must be an object")
+                tk: dict[str, Any] = {
+                    "action": str(entry["action"]),
+                    "currency": str(entry.get("currency") or "USD"),
+                    "ticker": str(entry.get("ticker") or ""),
+                    "name": str(entry.get("name") or ""),
+                    "shares": float(entry.get("shares") or 0.0),
+                    "price": float(entry.get("price") or 0.0),
+                    "total": float(entry.get("total") or 0.0),
+                }
+                if entry.get("executed_at"):
+                    tk["executed_at"] = str(entry["executed_at"])
+                batch_list.append(ManualTradeCreate(**tk))
+            return portfolio.record_manual_trades_bulk(
+                portfolio_id=pid,
+                payload=ManualTradeBulkRequest(trades=batch_list),
+                ctx=ctx,
+            )
+
+        if not args.get("action"):
+            raise ValueError("Provide action (for single trade) or trades array (for bulk)")
         trade_kwargs: dict[str, Any] = {
             "action": str(args["action"]),
             "currency": str(args.get("currency") or "USD"),
@@ -1478,7 +1545,7 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         if args.get("executed_at"):
             trade_kwargs["executed_at"] = str(args["executed_at"])
         return portfolio.record_manual_trade(
-            portfolio_id=str(args["portfolio_id"]),
+            portfolio_id=pid,
             payload=ManualTradeCreate(**trade_kwargs),
             ctx=ctx,
         )
@@ -1655,7 +1722,7 @@ def _handle_jsonrpc_message(
                 "result": {
                     "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": True}},
-                    "serverInfo": {"name": "arca", "version": "1.6.0"},
+                    "serverInfo": {"name": "arca", "version": "1.6.1"},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             },

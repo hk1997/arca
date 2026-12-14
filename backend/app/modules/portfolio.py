@@ -7,7 +7,13 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
-from app.models import HoldingUpsert, ManualTradeCreate, PortfolioCreate, utc_now_iso
+from app.models import (
+    HoldingUpsert,
+    ManualTradeBulkRequest,
+    ManualTradeCreate,
+    PortfolioCreate,
+    utc_now_iso,
+)
 from app.services.analytics import compute_portfolio_analytics
 from app.services.csv_parser import compute_holdings_from_txns, parse_broker_csv
 from app.services.market import convert_amount, get_fx_rates, get_live_quote
@@ -789,6 +795,40 @@ def record_manual_trade(
         }
     )
     return {"transaction": tx_item, "portfolio_id": portfolio_id, "realized_pnl_gbp": realized_gbp}
+
+
+@router.post("/portfolios/{portfolio_id}/trades/bulk")
+def record_manual_trades_bulk(
+    portfolio_id: str,
+    payload: ManualTradeBulkRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Record 1-100 manual trades in chronological order in a single call."""
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    ordered = sorted(
+        payload.trades,
+        key=lambda t: (
+            (t.executed_at or today)[:10],
+            0 if t.action in ("buy", "deposit") else 1,
+        ),
+    )
+    recorded: list[dict[str, Any]] = []
+    total_realized = 0.0
+    for item in ordered:
+        res = record_manual_trade(portfolio_id=portfolio_id, payload=item, ctx=ctx)
+        recorded.append(res["transaction"])
+        total_realized += float(res.get("realized_pnl_gbp") or 0.0)
+
+    return {
+        "portfolio_id": portfolio_id,
+        "count": len(recorded),
+        "realized_pnl_gbp": round(total_realized, 2),
+        "transactions": recorded,
+    }
 
 
 @router.post("/portfolios/{portfolio_id}/import/csv")

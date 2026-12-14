@@ -147,6 +147,10 @@ class ManualTradeCreate(BaseModel):
     executed_at: str | None = None
 
 
+class ManualTradeBulkRequest(BaseModel):
+    trades: list[ManualTradeCreate] = Field(min_length=1, max_length=100)
+
+
 # ── Goals & Automations ───────────────────────────────────────────────────────
 class GoalCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)

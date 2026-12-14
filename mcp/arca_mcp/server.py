@@ -498,7 +498,8 @@ def list_trades(
 @mcp.tool(annotations=WRITE_ANNOTATIONS)
 def record_trade(
     portfolio_id: str,
-    action: Literal["buy", "sell", "deposit", "withdraw", "dividend"],
+    trades: list[dict[str, Any]] | None = None,
+    action: Literal["buy", "sell", "deposit", "withdraw", "dividend"] | None = None,
     currency: Literal["GBP", "USD", "INR", "EUR"] = "USD",
     ticker: str = "",
     name: str = "",
@@ -507,7 +508,13 @@ def record_trade(
     total: float = 0.0,
     executed_at: str | None = None,
 ) -> dict[str, Any]:
-    """Record a manual BUY, SELL, DEPOSIT, WITHDRAW, or DIVIDEND in a portfolio (updates holdings & realized P&L)."""
+    """Record one trade OR a batch (`trades=[...]`, up to 100) in a portfolio in a single call."""
+    if trades is not None:
+        if not trades or len(trades) > 100:
+            raise ValueError("trades must contain 1 to 100 entries")
+        return _request("POST", f"/portfolios/{portfolio_id}/trades/bulk", json_body={"trades": trades})
+    if not action:
+        raise ValueError("Provide action or a trades array")
     payload: dict[str, Any] = {
         "action": action,
         "ticker": ticker,

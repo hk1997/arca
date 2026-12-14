@@ -377,6 +377,39 @@ def test_portfolio_broker_csv_import_and_dedup(client: TestClient) -> None:
     assert abs(detail["holdings"][0]["shares"] - 20.465) < 1e-4
     assert detail["holdings"][0]["name"] == "GOOG"
 
+    # Bulk manual trades endpoint sorts chronologically (buy before sell) in 1 call
+    bulk_res = client.post(
+        f"/api/v1/portfolios/{rsu_port['id']}/trades/bulk",
+        json={
+            "trades": [
+                {
+                    "action": "sell",
+                    "ticker": "PPFCF",
+                    "name": "Parag Parikh Flexi Cap",
+                    "shares": 10,
+                    "price": 80,
+                    "currency": "INR",
+                    "executed_at": "2026-12-10",
+                },
+                {
+                    "action": "buy",
+                    "ticker": "PPFCF",
+                    "name": "Parag Parikh Flexi Cap",
+                    "shares": 25,
+                    "price": 70,
+                    "currency": "INR",
+                    "executed_at": "2026-11-10",
+                },
+            ]
+        },
+    )
+    assert bulk_res.status_code == 200
+    assert bulk_res.json()["count"] == 2
+    assert bulk_res.json()["realized_pnl_gbp"] > 0
+    detail2 = client.get(f"/api/v1/portfolios/{rsu_port['id']}").json()
+    ppfcf = next(h for h in detail2["holdings"] if h["ticker"] == "PPFCF")
+    assert abs(ppfcf["shares"] - 15.0) < 1e-4
+
     tax_resp = client.get("/api/v1/tax/uk-summary")
     assert tax_resp.status_code == 200
     assert tax_resp.json()["isa_used"] == 5000.0
