@@ -12,10 +12,12 @@ from app.models import (
     ManualTradeBulkRequest,
     ManualTradeCreate,
     PortfolioCreate,
+    TradeDeleteRequest,
+    TradeMoveRequest,
     utc_now_iso,
 )
 from app.services.analytics import compute_portfolio_analytics
-from app.services.csv_parser import compute_holdings_from_txns, parse_broker_csv
+from app.services.csv_parser import parse_broker_csv
 from app.services.market import (
     convert_amount,
     get_fx_rates,
@@ -658,28 +660,245 @@ def delete_holding(
     return {"status": "deleted", "ticker": ticker.upper()}
 
 
-@router.post("/portfolios/{portfolio_id}/trades")
-def record_manual_trade(
+DUST_SHARES_THRESHOLD = 1e-4
+
+
+def _tx_sort_key(tx: dict[str, Any]) -> tuple[str, int, str]:
+    """Chronological ordering: buys/vests before sells before dividends on same day."""
+    act = str(tx.get("action") or "").lower()
+    if "sell" in act:
+        rank = 1
+    elif "dividend" in act:
+        rank = 2
+    else:
+        rank = 0
+    return (str(tx.get("executed_at") or "")[:10], rank, str(tx.get("id") or ""))
+
+
+def _is_position_affecting_action(action: str) -> bool:
+    low = action.lower()
+    return not any(k in low for k in ("deposit", "withdraw", "dividend", "split"))
+
+
+def _dividend_amount_gbp(tx: dict[str, Any], rates: dict[str, float]) -> float:
+    tot = float(tx.get("total") or 0.0)
+    if tot > 0:
+        tot_curr = str(
+            tx.get("total_currency")
+            or (
+                "GBP"
+                if str(tx.get("id") or "").startswith("manual_")
+                else tx.get("currency") or "USD"
+            )
+        )
+        return convert_amount(tot, tot_curr, "GBP", rates)
+    gross = float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0)
+    return convert_amount(gross, str(tx.get("currency") or "USD"), "GBP", rates)
+
+
+def recompute_portfolio(
+    portfolio_id: str,
+    tickers: set[str] | list[str] | None = None,
+    *,
+    household_id: str | None = None,
+    port: dict[str, Any] | None = None,
+    rates: dict[str, float] | None = None,
+    remove_untracked_holdings: bool = False,
+) -> dict[str, Any]:
+    """Deterministically replay the chronological TX# ledger to recompute holdings, P&L & dividends.
+
+    Shared by record_trade, delete_trade, move_trade, and import_broker_csv so average cost,
+    realized P&L (GBP), dividends (GBP), and holding cleanup can never drift.
+    """
+    fx = rates or get_fx_rates()
+    all_txns = query_prefix(f"PORT#{portfolio_id}", "TX#")
+    ordered_txns = sorted(all_txns, key=_tx_sort_key)
+
+    positions: dict[str, dict[str, Any]] = {}
+    total_realized_gbp = 0.0
+    total_dividends_gbp = 0.0
+    tx_results_by_id: dict[str, float] = {}
+
+    for tx in ordered_txns:
+        act = str(tx.get("action") or "").lower()
+        tx_id = str(tx.get("id") or "")
+
+        if "deposit" in act or "withdraw" in act or "split" in act:
+            continue
+
+        if "dividend" in act:
+            total_dividends_gbp += _dividend_amount_gbp(tx, fx)
+            continue
+
+        ticker = str(tx.get("ticker") or "").strip().upper()
+        if not ticker or ticker == "CASH":
+            continue
+
+        shares = float(tx.get("shares") or 0.0)
+        price = float(tx.get("price") or 0.0)
+        tx_curr = str(tx.get("currency") or "USD")
+        tx_name = str(tx.get("name") or "").strip()
+
+        if "sell" in act:
+            pos = positions.get(ticker)
+            if pos and pos["shares"] > 0:
+                avg_cost = pos["total_cost"] / pos["shares"]
+                sold = min(shares, pos["shares"])
+                pnl_gbp = round(convert_amount((price - avg_cost) * sold, tx_curr, "GBP", fx), 2)
+                pos["shares"] -= sold
+                pos["total_cost"] = max(0.0, pos["shares"] * avg_cost)
+                if abs(float(tx.get("result") or 0.0) - pnl_gbp) > 1e-6:
+                    tx["result"] = pnl_gbp
+                    put_item(tx)
+                tx_results_by_id[tx_id] = pnl_gbp
+                total_realized_gbp += pnl_gbp
+            else:
+                pnl_gbp = round(float(tx.get("result") or 0.0), 2)
+                tx_results_by_id[tx_id] = pnl_gbp
+                total_realized_gbp += pnl_gbp
+            continue
+
+        if shares <= 0:
+            continue
+
+        pos = positions.setdefault(
+            ticker,
+            {
+                "ticker": ticker,
+                "name": tx_name or ticker,
+                "shares": 0.0,
+                "total_cost": 0.0,
+                "currency": tx_curr,
+            },
+        )
+        pos["shares"] += shares
+        pos["total_cost"] += shares * price
+        if tx_name and (tx_name.upper() != ticker or pos["name"] == ticker):
+            pos["name"] = tx_name
+        pos["currency"] = tx_curr
+
+    existing_holdings: dict[str, dict[str, Any]] = {
+        str(h.get("ticker") or "").upper(): h
+        for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#")
+    }
+
+    if tickers is not None:
+        target_tickers = {
+            str(t).strip().upper()
+            for t in tickers
+            if str(t).strip() and str(t).strip().upper() != "CASH"
+        }
+    else:
+        target_tickers = set(positions.keys())
+        if remove_untracked_holdings:
+            target_tickers |= set(existing_holdings.keys())
+
+    now = utc_now_iso()
+    holding_snapshots: list[dict[str, Any]] = []
+    active_target_count = 0
+
+    for tk in sorted(target_tickers):
+        pos = positions.get(tk)
+        if pos and pos["shares"] > DUST_SHARES_THRESHOLD:
+            clean_shares = round(pos["shares"], 6)
+            avg_cost = round(pos["total_cost"] / pos["shares"], 4)
+            cost_basis = round(clean_shares * avg_cost, 2)
+            prev = existing_holdings.get(tk) or {}
+            inferred_market = (
+                "UK"
+                if tk.endswith(".L")
+                else "IN"
+                if (tk.endswith((".NS", ".BO")) or pos["currency"] == "INR")
+                else "US"
+            )
+            saved = put_item(
+                {
+                    "pk": f"PORT#{portfolio_id}",
+                    "sk": f"HOLDING#{tk}",
+                    "id": f"{portfolio_id}_{tk}",
+                    "portfolio_id": portfolio_id,
+                    "ticker": tk,
+                    "name": pos["name"] or str(prev.get("name") or tk),
+                    "shares": clean_shares,
+                    "avg_cost": avg_cost,
+                    "cost_basis": cost_basis,
+                    "currency": pos["currency"],
+                    "market": str(prev.get("market") or inferred_market),
+                    "sector": str(prev.get("sector") or "Equity"),
+                    "updated_at": now,
+                }
+            )
+            active_target_count += 1
+            holding_snapshots.append(
+                {
+                    "ticker": tk,
+                    "name": saved["name"],
+                    "shares": saved["shares"],
+                    "avg_cost": saved["avg_cost"],
+                    "cost_basis": saved["cost_basis"],
+                    "currency": saved["currency"],
+                    "market": saved["market"],
+                    "status": "active",
+                }
+            )
+        else:
+            if tk in existing_holdings:
+                delete_item(f"PORT#{portfolio_id}", f"HOLDING#{tk}")
+            holding_snapshots.append(
+                {
+                    "ticker": tk,
+                    "shares": 0.0,
+                    "avg_cost": 0.0,
+                    "cost_basis": 0.0,
+                    "status": "deleted",
+                }
+            )
+
+    untouched_count = sum(1 for tk in existing_holdings if tk not in target_tickers)
+    realized_pnl_gbp = round(total_realized_gbp, 2)
+    dividends_ytd_gbp = round(total_dividends_gbp, 2)
+
+    port_item = port
+    if port_item is None and household_id:
+        port_item = get_item(f"HH#{household_id}", f"PORT#{portfolio_id}")
+    if port_item is not None:
+        port_item["realized_pnl_gbp"] = realized_pnl_gbp
+        port_item["dividends_ytd_gbp"] = dividends_ytd_gbp
+        port_item["updated_at"] = now
+        put_item(port_item)
+
+    return {
+        "portfolio_id": portfolio_id,
+        "realized_pnl_gbp": realized_pnl_gbp,
+        "dividends_ytd_gbp": dividends_ytd_gbp,
+        "updated_at": now,
+        "holdings": holding_snapshots,
+        "total_holdings_count": active_target_count + untouched_count,
+        "tx_results_by_id": tx_results_by_id,
+    }
+
+
+def _build_manual_trade_item(
     portfolio_id: str,
     payload: ManualTradeCreate,
-    ctx: AuthContext = Depends(get_auth_context),
-) -> dict[str, Any]:
-    """Record a manual BUY / SELL / DEPOSIT / WITHDRAW / DIVIDEND and update holdings."""
-    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
-    if not port:
-        raise HTTPException(status_code=404, detail="Portfolio not found")
+    rates: dict[str, float],
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Validate a ManualTradeCreate and build its DynamoDB TX# item.
 
-    rates = get_fx_rates()
+    Returns (tx_item, affected_holding_ticker_or_none, explicit_external_id_or_none).
+    """
     action = payload.action.lower()
     exec_date = (payload.executed_at or datetime.now(UTC).strftime("%Y-%m-%d"))[:10]
-    tx_id = f"manual_{uuid.uuid4().hex[:10]}"
+    explicit_ext_id = (payload.external_id or "").strip() or None
+    tx_id = explicit_ext_id or f"manual_{uuid.uuid4().hex[:10]}"
+    now = utc_now_iso()
 
     if action in ("deposit", "withdraw"):
         amount = payload.total or payload.price
         if amount <= 0:
             raise HTTPException(status_code=400, detail="Amount must be greater than zero")
         action_label = "Deposit" if action == "deposit" else "Withdrawal"
-        tx_item = put_item(
+        return (
             {
                 "pk": f"PORT#{portfolio_id}",
                 "sk": f"TX#{exec_date}#{tx_id}",
@@ -694,10 +913,11 @@ def record_manual_trade(
                 "result": 0.0,
                 "total": round(amount, 2),
                 "executed_at": exec_date,
-                "imported_at": utc_now_iso(),
-            }
+                "imported_at": now,
+            },
+            None,
+            explicit_ext_id,
         )
-        return {"transaction": tx_item, "portfolio_id": portfolio_id}
 
     ticker = payload.ticker.strip().upper()
     if not ticker:
@@ -706,7 +926,7 @@ def record_manual_trade(
     if action == "dividend":
         raw_div = payload.total or (payload.shares * payload.price)
         amount_gbp = round(convert_amount(raw_div, payload.currency, "GBP", rates), 2)
-        tx_item = put_item(
+        return (
             {
                 "pk": f"PORT#{portfolio_id}",
                 "sk": f"TX#{exec_date}#{tx_id}",
@@ -720,85 +940,21 @@ def record_manual_trade(
                 "currency": payload.currency,
                 "result": 0.0,
                 "total": amount_gbp,
+                "total_currency": "GBP",
                 "executed_at": exec_date,
-                "imported_at": utc_now_iso(),
-            }
+                "imported_at": now,
+            },
+            None,
+            explicit_ext_id,
         )
-        port["dividends_ytd_gbp"] = round(
-            float(port.get("dividends_ytd_gbp", 0.0)) + amount_gbp, 2
-        )
-        port["updated_at"] = utc_now_iso()
-        put_item(port)
-        return {"transaction": tx_item, "portfolio_id": portfolio_id}
 
     if payload.shares <= 0 or payload.price < 0:
         raise HTTPException(status_code=400, detail="Shares must be > 0 and price >= 0")
 
-    existing = get_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
-    realized_gbp = 0.0
     total_gbp = round(
         convert_amount(payload.shares * payload.price, payload.currency, "GBP", rates), 2
     )
-
-    if action == "sell":
-        if existing:
-            old_shares = float(existing.get("shares", 0.0))
-            old_avg = float(existing.get("avg_cost", 0.0))
-            sold = min(payload.shares, old_shares)
-            realized_gbp = round(
-                convert_amount((payload.price - old_avg) * sold, payload.currency, "GBP", rates), 2
-            )
-            remaining = round(old_shares - sold, 6)
-            if remaining <= 1e-4:
-                delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
-            else:
-                existing["shares"] = remaining
-                existing["updated_at"] = utc_now_iso()
-                put_item(existing)
-        port["realized_pnl_gbp"] = round(
-            float(port.get("realized_pnl_gbp", 0.0)) + realized_gbp, 2
-        )
-        port["updated_at"] = utc_now_iso()
-        put_item(port)
-    else:
-        if existing:
-            old_shares = float(existing.get("shares", 0.0))
-            old_avg = float(existing.get("avg_cost", 0.0))
-            total_shares = round(old_shares + payload.shares, 6)
-            weighted = old_shares * old_avg + payload.shares * payload.price
-            new_avg = round(weighted / total_shares, 4)
-            existing["shares"] = total_shares
-            existing["avg_cost"] = new_avg
-            if payload.name.strip():
-                existing["name"] = payload.name.strip()
-            existing["updated_at"] = utc_now_iso()
-            put_item(existing)
-        else:
-            market = (
-                "UK"
-                if ticker.endswith(".L")
-                else "IN"
-                if (ticker.endswith((".NS", ".BO")) or payload.currency == "INR")
-                else "US"
-            )
-            put_item(
-                {
-                    "pk": f"PORT#{portfolio_id}",
-                    "sk": f"HOLDING#{ticker}",
-                    "id": f"{portfolio_id}_{ticker}",
-                    "portfolio_id": portfolio_id,
-                    "ticker": ticker,
-                    "name": payload.name.strip() or ticker,
-                    "shares": round(payload.shares, 6),
-                    "avg_cost": round(payload.price, 4),
-                    "currency": payload.currency,
-                    "market": market,
-                    "sector": "Equity",
-                    "updated_at": utc_now_iso(),
-                }
-            )
-
-    tx_item = put_item(
+    return (
         {
             "pk": f"PORT#{portfolio_id}",
             "sk": f"TX#{exec_date}#{tx_id}",
@@ -810,13 +966,68 @@ def record_manual_trade(
             "shares": round(payload.shares, 6),
             "price": round(payload.price, 4),
             "currency": payload.currency,
-            "result": realized_gbp,
+            "result": 0.0,
             "total": total_gbp,
+            "total_currency": "GBP",
             "executed_at": exec_date,
-            "imported_at": utc_now_iso(),
-        }
+            "imported_at": now,
+        },
+        ticker,
+        explicit_ext_id,
     )
-    return {"transaction": tx_item, "portfolio_id": portfolio_id, "realized_pnl_gbp": realized_gbp}
+
+
+@router.post("/portfolios/{portfolio_id}/trades")
+def record_manual_trade(
+    portfolio_id: str,
+    payload: ManualTradeCreate,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Record a manual BUY / SELL / DEPOSIT / WITHDRAW / DIVIDEND and recompute holdings."""
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    rates = get_fx_rates()
+    tx_data, affected_ticker, explicit_ext_id = _build_manual_trade_item(
+        portfolio_id=portfolio_id,
+        payload=payload,
+        rates=rates,
+    )
+
+    if explicit_ext_id:
+        existing_txns = query_prefix(f"PORT#{portfolio_id}", "TX#")
+        existing_match = next(
+            (
+                t
+                for t in existing_txns
+                if str(t.get("external_id") or "") == explicit_ext_id
+                or str(t.get("id") or "") == explicit_ext_id
+            ),
+            None,
+        )
+        if existing_match is not None:
+            return {
+                "portfolio_id": portfolio_id,
+                "duplicate": True,
+                "skipped_duplicates": [explicit_ext_id],
+                "transaction": existing_match,
+                "realized_pnl_gbp": 0.0,
+            }
+
+    tx_item = put_item(tx_data)
+    affected = {affected_ticker} if affected_ticker else set()
+    recomp = recompute_portfolio(portfolio_id, tickers=affected, port=port, rates=rates)
+    tx_realized = round(float(recomp["tx_results_by_id"].get(str(tx_item["id"]), 0.0)), 2)
+    if tx_realized != 0.0:
+        tx_item["result"] = tx_realized
+
+    return {
+        "transaction": tx_item,
+        "portfolio_id": portfolio_id,
+        "realized_pnl_gbp": tx_realized,
+        "skipped_duplicates": [],
+    }
 
 
 @router.post("/portfolios/{portfolio_id}/trades/bulk")
@@ -825,10 +1036,16 @@ def record_manual_trades_bulk(
     payload: ManualTradeBulkRequest,
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
-    """Record 1-100 manual trades in chronological order in a single call."""
+    """Record 1-100 manual trades in chronological order with optional external_id dedup."""
     port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
     if not port:
         raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    rates = get_fx_rates()
+    existing_txns = query_prefix(f"PORT#{portfolio_id}", "TX#")
+    seen_ext_ids: set[str] = {
+        str(t.get("external_id")) for t in existing_txns if t.get("external_id")
+    } | {str(t.get("id")) for t in existing_txns if t.get("id")}
 
     today = datetime.now(UTC).strftime("%Y-%m-%d")
     ordered = sorted(
@@ -838,18 +1055,256 @@ def record_manual_trades_bulk(
             0 if t.action in ("buy", "deposit") else 1,
         ),
     )
+
     recorded: list[dict[str, Any]] = []
-    total_realized = 0.0
+    skipped_duplicates: list[str] = []
+    affected_tickers: set[str] = set()
+
     for item in ordered:
-        res = record_manual_trade(portfolio_id=portfolio_id, payload=item, ctx=ctx)
-        recorded.append(res["transaction"])
-        total_realized += float(res.get("realized_pnl_gbp") or 0.0)
+        tx_data, affected_ticker, explicit_ext_id = _build_manual_trade_item(
+            portfolio_id=portfolio_id,
+            payload=item,
+            rates=rates,
+        )
+        if explicit_ext_id and explicit_ext_id in seen_ext_ids:
+            skipped_duplicates.append(explicit_ext_id)
+            continue
+        seen_ext_ids.add(str(tx_data["id"]))
+        saved = put_item(tx_data)
+        recorded.append(saved)
+        if affected_ticker:
+            affected_tickers.add(affected_ticker)
+
+    if recorded:
+        recomp = recompute_portfolio(portfolio_id, tickers=affected_tickers, port=port, rates=rates)
+        tx_results = recomp["tx_results_by_id"]
+        total_realized = 0.0
+        for tx in recorded:
+            res_gbp = round(float(tx_results.get(str(tx["id"]), 0.0)), 2)
+            tx["result"] = res_gbp
+            total_realized += res_gbp
+        port_realized = recomp["realized_pnl_gbp"]
+        port_dividends = recomp["dividends_ytd_gbp"]
+    else:
+        total_realized = 0.0
+        port_realized = round(float(port.get("realized_pnl_gbp") or 0.0), 2)
+        port_dividends = round(float(port.get("dividends_ytd_gbp") or 0.0), 2)
 
     return {
         "portfolio_id": portfolio_id,
         "count": len(recorded),
+        "skipped_duplicates": skipped_duplicates,
         "realized_pnl_gbp": round(total_realized, 2),
+        "portfolio_realized_pnl_gbp": port_realized,
+        "dividends_ytd_gbp": port_dividends,
         "transactions": recorded,
+    }
+
+
+def _normalize_trade_ids(
+    trade_id: str | None = None,
+    trade_ids: list[str] | None = None,
+    *,
+    max_items: int = 50,
+) -> list[str]:
+    raw: list[str] = []
+    if trade_id is not None and str(trade_id).strip():
+        raw.append(str(trade_id).strip())
+    if trade_ids is not None:
+        for tid in trade_ids:
+            cleaned = str(tid).strip()
+            if cleaned:
+                raw.append(cleaned)
+    deduped = list(dict.fromkeys(raw))
+    if not deduped:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide trade_id or a non-empty trade_ids array (1-50 IDs)",
+        )
+    if len(deduped) > max_items:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {max_items} trade IDs per request",
+        )
+    return deduped
+
+
+@router.post("/portfolios/{portfolio_id}/trades/delete")
+def delete_trades(
+    portfolio_id: str,
+    payload: TradeDeleteRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Delete one or more trades from a portfolio and deterministically recompute its ledger."""
+    port = get_item(f"HH#{ctx.household_id}", f"PORT#{portfolio_id}")
+    if not port:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    target_ids = _normalize_trade_ids(payload.trade_id, payload.trade_ids, max_items=50)
+    existing_txns = query_prefix(f"PORT#{portfolio_id}", "TX#")
+    by_id = {str(t.get("id")): t for t in existing_txns if t.get("id")}
+    by_ext = {str(t.get("external_id")): t for t in existing_txns if t.get("external_id")}
+
+    deleted_ids: list[str] = []
+    not_found_ids: list[str] = []
+    deleted_sks: set[str] = set()
+    affected_tickers: set[str] = set()
+
+    for req_id in target_ids:
+        tx = by_id.get(req_id) or by_ext.get(req_id)
+        if not tx or str(tx["sk"]) in deleted_sks:
+            not_found_ids.append(req_id)
+            continue
+        delete_item(str(tx["pk"]), str(tx["sk"]))
+        deleted_sks.add(str(tx["sk"]))
+        deleted_ids.append(req_id)
+        ticker = str(tx.get("ticker") or "").strip().upper()
+        if (
+            ticker
+            and ticker != "CASH"
+            and _is_position_affecting_action(str(tx.get("action") or ""))
+        ):
+            affected_tickers.add(ticker)
+
+    if deleted_ids:
+        recomp = recompute_portfolio(portfolio_id, tickers=affected_tickers, port=port)
+        return {
+            "portfolio_id": portfolio_id,
+            "deleted_ids": deleted_ids,
+            "not_found_ids": not_found_ids,
+            "realized_pnl_gbp": recomp["realized_pnl_gbp"],
+            "dividends_ytd_gbp": recomp["dividends_ytd_gbp"],
+            "updated_at": recomp["updated_at"],
+            "holdings": recomp["holdings"],
+        }
+
+    return {
+        "portfolio_id": portfolio_id,
+        "deleted_ids": [],
+        "not_found_ids": not_found_ids,
+        "realized_pnl_gbp": round(float(port.get("realized_pnl_gbp") or 0.0), 2),
+        "dividends_ytd_gbp": round(float(port.get("dividends_ytd_gbp") or 0.0), 2),
+        "updated_at": port.get("updated_at"),
+        "holdings": [],
+    }
+
+
+@router.delete("/portfolios/{portfolio_id}/trades/{trade_id}")
+def delete_single_trade(
+    portfolio_id: str,
+    trade_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Delete a single trade by ID and deterministically recompute its portfolio ledger."""
+    return delete_trades(
+        portfolio_id=portfolio_id,
+        payload=TradeDeleteRequest(trade_id=trade_id),
+        ctx=ctx,
+    )
+
+
+@router.post("/portfolios/trades/move")
+def move_trades(
+    payload: TradeMoveRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Move 1-50 trades from source portfolio to target portfolio and recompute both ledgers."""
+    source_id = payload.source_portfolio_id.strip()
+    target_id = payload.target_portfolio_id.strip()
+    if source_id == target_id:
+        raise HTTPException(
+            status_code=400,
+            detail="source_portfolio_id and target_portfolio_id must be different",
+        )
+
+    src_port = get_item(f"HH#{ctx.household_id}", f"PORT#{source_id}")
+    if not src_port:
+        raise HTTPException(status_code=404, detail="Source portfolio not found")
+    tgt_port = get_item(f"HH#{ctx.household_id}", f"PORT#{target_id}")
+    if not tgt_port:
+        raise HTTPException(status_code=404, detail="Target portfolio not found")
+
+    target_ids = _normalize_trade_ids(trade_ids=payload.trade_ids, max_items=50)
+    source_txns = query_prefix(f"PORT#{source_id}", "TX#")
+    by_id = {str(t.get("id")): t for t in source_txns if t.get("id")}
+    by_ext = {str(t.get("external_id")): t for t in source_txns if t.get("external_id")}
+
+    moved_ids: list[str] = []
+    not_found_ids: list[str] = []
+    moved_sks: set[str] = set()
+    affected_tickers: set[str] = set()
+
+    for req_id in target_ids:
+        tx = by_id.get(req_id) or by_ext.get(req_id)
+        if not tx or str(tx["sk"]) in moved_sks:
+            not_found_ids.append(req_id)
+            continue
+
+        new_tx = {
+            **tx,
+            "pk": f"PORT#{target_id}",
+            "sk": str(tx["sk"]),
+        }
+        put_item(new_tx)
+        delete_item(str(tx["pk"]), str(tx["sk"]))
+
+        moved_sks.add(str(tx["sk"]))
+        moved_ids.append(req_id)
+        ticker = str(tx.get("ticker") or "").strip().upper()
+        if (
+            ticker
+            and ticker != "CASH"
+            and _is_position_affecting_action(str(tx.get("action") or ""))
+        ):
+            affected_tickers.add(ticker)
+
+    if moved_ids:
+        rates = get_fx_rates()
+        src_recomp = recompute_portfolio(
+            source_id, tickers=affected_tickers, port=src_port, rates=rates
+        )
+        tgt_recomp = recompute_portfolio(
+            target_id, tickers=affected_tickers, port=tgt_port, rates=rates
+        )
+        src_summary = {
+            "portfolio_id": source_id,
+            "name": src_port.get("name", ""),
+            "realized_pnl_gbp": src_recomp["realized_pnl_gbp"],
+            "dividends_ytd_gbp": src_recomp["dividends_ytd_gbp"],
+            "updated_at": src_recomp["updated_at"],
+            "holdings": src_recomp["holdings"],
+        }
+        tgt_summary = {
+            "portfolio_id": target_id,
+            "name": tgt_port.get("name", ""),
+            "realized_pnl_gbp": tgt_recomp["realized_pnl_gbp"],
+            "dividends_ytd_gbp": tgt_recomp["dividends_ytd_gbp"],
+            "updated_at": tgt_recomp["updated_at"],
+            "holdings": tgt_recomp["holdings"],
+        }
+    else:
+        src_summary = {
+            "portfolio_id": source_id,
+            "name": src_port.get("name", ""),
+            "realized_pnl_gbp": round(float(src_port.get("realized_pnl_gbp") or 0.0), 2),
+            "dividends_ytd_gbp": round(float(src_port.get("dividends_ytd_gbp") or 0.0), 2),
+            "updated_at": src_port.get("updated_at"),
+            "holdings": [],
+        }
+        tgt_summary = {
+            "portfolio_id": target_id,
+            "name": tgt_port.get("name", ""),
+            "realized_pnl_gbp": round(float(tgt_port.get("realized_pnl_gbp") or 0.0), 2),
+            "dividends_ytd_gbp": round(float(tgt_port.get("dividends_ytd_gbp") or 0.0), 2),
+            "updated_at": tgt_port.get("updated_at"),
+            "holdings": [],
+        }
+
+    return {
+        "moved_ids": moved_ids,
+        "not_found_ids": not_found_ids,
+        "source_portfolio": src_summary,
+        "target_portfolio": tgt_summary,
     }
 
 
@@ -889,136 +1344,118 @@ async def import_broker_csv(
         if ext_id:
             seen_ext_ids.add(ext_id)
 
+    rates = get_fx_rates()
     cutoff = str(port.get("holdings_as_of") or "")
     if mode == "replace" or not cutoff:
         # Order-independent recompute from full TX# ledger (handles out-of-order CSV chunks
         # like 2026 uploaded before 2025, including sells, without dropping older vests/buys).
         # In merge mode, preserve any manually added holdings whose ticker has no TX# history.
-        holdings, realized_pnl = compute_holdings_from_txns(existing_txns)
-        tx_tickers = {
-            str(t.get("ticker") or "").upper()
-            for t in existing_txns
-            if str(t.get("ticker") or "").upper() not in ("", "CASH")
+        recomp = recompute_portfolio(
+            portfolio_id,
+            tickers=None,
+            port=port,
+            rates=rates,
+            remove_untracked_holdings=(mode == "replace"),
+        )
+        return {
+            "imported_transactions": len(new_txns),
+            "holdings_count": recomp["total_holdings_count"],
+            "realized_pnl_gbp": recomp["realized_pnl_gbp"],
+            "dividends_ytd_gbp": recomp["dividends_ytd_gbp"],
         }
-        preserved_manual: list[dict[str, Any]] = []
-        for old_h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#"):
-            old_tk = str(old_h.get("ticker") or "").upper()
-            if mode == "replace" or old_tk in tx_tickers:
-                delete_item(str(old_h["pk"]), str(old_h["sk"]))
-            else:
-                preserved_manual.append(old_h)
-        for h in holdings:
-            put_item(
-                {
-                    "pk": f"PORT#{portfolio_id}",
-                    "sk": f"HOLDING#{h['ticker']}",
-                    "id": f"{portfolio_id}_{h['ticker']}",
-                    "portfolio_id": portfolio_id,
-                    **h,
-                    "updated_at": utc_now_iso(),
-                }
-            )
-        holdings = [*holdings, *preserved_manual]
-        port["realized_pnl_gbp"] = realized_pnl
-    else:
-        # Legacy migrated baseline portfolio: preserve pre-migration holdings snapshot and
-        # only apply newly imported trades strictly after the frozen baseline cutoff
-        current_map: dict[str, dict[str, Any]] = {
-            str(h["ticker"]).upper(): h for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#")
-        }
-        realized_pnl = float(port.get("realized_pnl_gbp", 0.0))
 
-        for tx in sorted(new_txns, key=lambda x: str(x.get("executed_at", ""))):
-            if cutoff and str(tx.get("executed_at", "")) <= cutoff:
-                continue
-            ticker = str(tx["ticker"]).upper()
-            action = str(tx.get("action", "")).lower()
-            shares = float(tx["shares"])
-            price = float(tx["price"])
+    # Legacy migrated baseline portfolio: preserve pre-migration holdings snapshot and
+    # only apply newly imported trades strictly after the frozen baseline cutoff
+    current_map: dict[str, dict[str, Any]] = {
+        str(h["ticker"]).upper(): h for h in query_prefix(f"PORT#{portfolio_id}", "HOLDING#")
+    }
+    realized_pnl = float(port.get("realized_pnl_gbp", 0.0))
 
-            if "deposit" in action or "withdraw" in action or "split" in action:
-                continue
+    for tx in sorted(new_txns, key=lambda x: str(x.get("executed_at", ""))):
+        if cutoff and str(tx.get("executed_at", "")) <= cutoff:
+            continue
+        ticker = str(tx["ticker"]).upper()
+        action = str(tx.get("action", "")).lower()
+        shares = float(tx["shares"])
+        price = float(tx["price"])
 
-            if "dividend" in action:
-                realized_pnl += float(tx.get("result") or 0.0)
-                continue
+        if "deposit" in action or "withdraw" in action or "split" in action:
+            continue
 
-            if "sell" in action:
-                existing = current_map.get(ticker)
-                if existing:
-                    old_shares = float(existing["shares"])
-                    old_avg = float(existing["avg_cost"])
-                    sold = min(shares, old_shares)
-                    raw_res = float(tx.get("result") or 0.0)
-                    if raw_res == 0.0 and sold > 0:
-                        tx_curr = str(tx.get("currency") or existing.get("currency") or "USD")
-                        pnl_gbp = round(
-                            convert_amount((price - old_avg) * sold, tx_curr, "GBP"), 2
-                        )
-                        tx["result"] = pnl_gbp
-                        put_item(tx)
-                        realized_pnl += pnl_gbp
-                    else:
-                        realized_pnl += raw_res
-                    remaining = round(old_shares - sold, 6)
-                    if remaining <= 1e-4:
-                        delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
-                        current_map.pop(ticker, None)
-                    else:
-                        existing["shares"] = remaining
-                        existing["updated_at"] = utc_now_iso()
-                        put_item(existing)
-                continue
+        if "dividend" in action:
+            realized_pnl += float(tx.get("result") or 0.0)
+            continue
 
-            # Buy / Vest / Deposit
+        if "sell" in action:
             existing = current_map.get(ticker)
             if existing:
                 old_shares = float(existing["shares"])
                 old_avg = float(existing["avg_cost"])
-                total_shares = round(old_shares + shares, 6)
-                new_avg = round((old_shares * old_avg + shares * price) / total_shares, 4)
-                existing["shares"] = total_shares
-                existing["avg_cost"] = new_avg
-                existing["updated_at"] = utc_now_iso()
-                put_item(existing)
-            else:
-                market = (
-                    "UK" if ticker.endswith(".L") else "IN" if ticker.endswith(".NS") else "US"
-                )
-                created = put_item(
-                    {
-                        "pk": f"PORT#{portfolio_id}",
-                        "sk": f"HOLDING#{ticker}",
-                        "id": f"{portfolio_id}_{ticker}",
-                        "portfolio_id": portfolio_id,
-                        "ticker": ticker,
-                        "name": str(tx.get("name") or ticker),
-                        "shares": round(shares, 6),
-                        "avg_cost": round(price, 4),
-                        "currency": str(tx.get("currency") or "USD"),
-                        "market": market,
-                        "sector": "Equity",
-                        "updated_at": utc_now_iso(),
-                    }
-                )
-                current_map[ticker] = created
+                sold = min(shares, old_shares)
+                raw_res = float(tx.get("result") or 0.0)
+                if raw_res == 0.0 and sold > 0:
+                    tx_curr = str(tx.get("currency") or existing.get("currency") or "USD")
+                    pnl_gbp = round(
+                        convert_amount((price - old_avg) * sold, tx_curr, "GBP", rates), 2
+                    )
+                    tx["result"] = pnl_gbp
+                    put_item(tx)
+                    realized_pnl += pnl_gbp
+                else:
+                    realized_pnl += raw_res
+                remaining = round(old_shares - sold, 6)
+                if remaining <= DUST_SHARES_THRESHOLD:
+                    delete_item(f"PORT#{portfolio_id}", f"HOLDING#{ticker}")
+                    current_map.pop(ticker, None)
+                else:
+                    existing["shares"] = remaining
+                    existing["cost_basis"] = round(remaining * old_avg, 2)
+                    existing["updated_at"] = utc_now_iso()
+                    put_item(existing)
+            continue
 
-        holdings = list(current_map.values())
+        # Buy / Vest / Deposit
+        existing = current_map.get(ticker)
+        if existing:
+            old_shares = float(existing["shares"])
+            old_avg = float(existing["avg_cost"])
+            total_shares = round(old_shares + shares, 6)
+            new_avg = round((old_shares * old_avg + shares * price) / total_shares, 4)
+            existing["shares"] = total_shares
+            existing["avg_cost"] = new_avg
+            existing["cost_basis"] = round(total_shares * new_avg, 2)
+            existing["updated_at"] = utc_now_iso()
+            put_item(existing)
+        else:
+            market = "UK" if ticker.endswith(".L") else "IN" if ticker.endswith(".NS") else "US"
+            created = put_item(
+                {
+                    "pk": f"PORT#{portfolio_id}",
+                    "sk": f"HOLDING#{ticker}",
+                    "id": f"{portfolio_id}_{ticker}",
+                    "portfolio_id": portfolio_id,
+                    "ticker": ticker,
+                    "name": str(tx.get("name") or ticker),
+                    "shares": round(shares, 6),
+                    "avg_cost": round(price, 4),
+                    "cost_basis": round(shares * price, 2),
+                    "currency": str(tx.get("currency") or "USD"),
+                    "market": market,
+                    "sector": "Equity",
+                    "updated_at": utc_now_iso(),
+                }
+            )
+            current_map[ticker] = created
+
+    holdings = list(current_map.values())
 
     # Always derive realized P&L and dividends cleanly from all stored TX# history (GBP)
-    rates = get_fx_rates()
     total_realized_gbp = 0.0
     total_dividends_gbp = 0.0
     for tx in existing_txns:
         act = str(tx.get("action", "")).lower()
         if "dividend" in act:
-            tot = float(tx.get("total") or 0.0)
-            tx_curr = str(tx.get("currency") or "USD")
-            if tot > 0:
-                total_dividends_gbp += convert_amount(tot, tx_curr, "GBP", rates)
-            else:
-                gross = float(tx.get("shares") or 0.0) * float(tx.get("price") or 0.0)
-                total_dividends_gbp += convert_amount(gross, tx_curr, "GBP", rates)
+            total_dividends_gbp += _dividend_amount_gbp(tx, rates)
         elif "sell" in act:
             res = float(tx.get("result") or 0.0)
             if res != 0.0:

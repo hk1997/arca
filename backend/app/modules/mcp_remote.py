@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 29 remote Arca tools execute directly in-process against DynamoDB.
+all 35 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ from app.models import (
     ManualTradeBulkRequest,
     ManualTradeCreate,
     PortfolioCreate,
+    TradeDeleteRequest,
+    TradeMoveRequest,
     TransferCreate,
     VaultSealUpsert,
 )
@@ -123,7 +125,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (29 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (35 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -545,7 +547,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Record one manual BUY, SELL, DEPOSIT, WITHDRAW, or DIVIDEND — OR pass `trades: [...]` "
             "(up to 100 trades) to record multiple trades/SIPs in a portfolio in ONE single call "
-            "(automatically sorted chronologically; updates holdings & realized P&L)."
+            "(automatically sorted chronologically; updates holdings & realized P&L; supports "
+            "optional broker `external_id` for idempotent deduplication)."
         ),
         "inputSchema": {
             "type": "object",
@@ -580,6 +583,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                 "type": "string",
                                 "description": "Optional YYYY-MM-DD date",
                             },
+                            "external_id": {
+                                "type": "string",
+                                "description": (
+                                    "Optional broker fill/transaction ID (e.g. Trading 212 "
+                                    "EOF62706275901) for idempotent deduplication"
+                                ),
+                            },
                         },
                         "required": ["action"],
                     },
@@ -599,8 +609,73 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "price": {"type": "number", "default": 0.0},
                 "total": {"type": "number", "default": 0.0},
                 "executed_at": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+                "external_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional broker fill/transaction ID (e.g. Trading 212 EOF62706275901) "
+                        "for idempotent deduplication"
+                    ),
+                },
             },
             "required": ["portfolio_id"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "delete_trade",
+        "description": (
+            "Delete one trade (`trade_id`) OR a batch of trades (`trade_ids`, 1-50 IDs) from a "
+            "portfolio and deterministically recompute holdings (shares, avg_cost, cost_basis), "
+            "realized P&L, and dividends from the remaining chronological ledger. Idempotent: "
+            "missing IDs are returned in `not_found_ids`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "portfolio_id": {"type": "string", "description": "Target portfolio ID"},
+                "trade_id": {
+                    "type": "string",
+                    "description": "Single trade ID from list_trades to delete",
+                },
+                "trade_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string"},
+                    "description": "Batch array of 1-50 trade IDs to delete in one call",
+                },
+            },
+            "required": ["portfolio_id"],
+        },
+        "annotations": _destructive_annotations(idempotent=True),
+    },
+    {
+        "name": "move_trade",
+        "description": (
+            "Move 1-50 trades from `source_portfolio_id` to `target_portfolio_id` (preserving "
+            "executed_at, action, ticker, shares, price, currency, total, and external_id) and "
+            "deterministically recompute holdings, realized P&L, and dividends on BOTH portfolios."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_portfolio_id": {
+                    "type": "string",
+                    "description": "Portfolio ID currently holding the trade(s)",
+                },
+                "target_portfolio_id": {
+                    "type": "string",
+                    "description": "Destination portfolio ID (must differ from source)",
+                },
+                "trade_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string"},
+                    "description": "1-50 trade IDs to move from source to target portfolio",
+                },
+            },
+            "required": ["source_portfolio_id", "target_portfolio_id", "trade_ids"],
         },
         "annotations": _write_annotations(idempotent=False),
     },
@@ -1524,6 +1599,8 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                 }
                 if entry.get("executed_at"):
                     tk["executed_at"] = str(entry["executed_at"])
+                if entry.get("external_id"):
+                    tk["external_id"] = str(entry["external_id"])
                 batch_list.append(ManualTradeCreate(**tk))
             return portfolio.record_manual_trades_bulk(
                 portfolio_id=pid,
@@ -1544,9 +1621,49 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         }
         if args.get("executed_at"):
             trade_kwargs["executed_at"] = str(args["executed_at"])
+        if args.get("external_id"):
+            trade_kwargs["external_id"] = str(args["external_id"])
         return portfolio.record_manual_trade(
             portfolio_id=pid,
             payload=ManualTradeCreate(**trade_kwargs),
+            ctx=ctx,
+        )
+
+    if name == "delete_trade":
+        pid = str(args["portfolio_id"])
+        raw_tid = args.get("trade_id")
+        raw_tids = args.get("trade_ids")
+        if raw_tids is not None:
+            if not isinstance(raw_tids, list) or not raw_tids:
+                raise ValueError("trade_ids must be a non-empty array (1-50 IDs)")
+            if len(raw_tids) > 50:
+                raise ValueError("Maximum 50 trade IDs per delete_trade call")
+            tids_list: list[str] | None = [str(x) for x in raw_tids]
+        else:
+            tids_list = None
+        tid_str = str(raw_tid) if raw_tid is not None and str(raw_tid).strip() else None
+        if not tid_str and not tids_list:
+            raise ValueError("Provide trade_id or trade_ids (1-50 IDs)")
+        return portfolio.delete_trades(
+            portfolio_id=pid,
+            payload=TradeDeleteRequest(trade_id=tid_str, trade_ids=tids_list),
+            ctx=ctx,
+        )
+
+    if name == "move_trade":
+        src_pid = str(args["source_portfolio_id"])
+        tgt_pid = str(args["target_portfolio_id"])
+        raw_tids = args.get("trade_ids")
+        if not isinstance(raw_tids, list) or not raw_tids:
+            raise ValueError("trade_ids must be a non-empty array (1-50 IDs)")
+        if len(raw_tids) > 50:
+            raise ValueError("Maximum 50 trade IDs per move_trade call")
+        return portfolio.move_trades(
+            payload=TradeMoveRequest(
+                source_portfolio_id=src_pid,
+                target_portfolio_id=tgt_pid,
+                trade_ids=[str(x) for x in raw_tids],
+            ),
             ctx=ctx,
         )
 

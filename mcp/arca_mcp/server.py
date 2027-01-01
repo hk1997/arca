@@ -507,8 +507,12 @@ def record_trade(
     price: float = 0.0,
     total: float = 0.0,
     executed_at: str | None = None,
+    external_id: str | None = None,
 ) -> dict[str, Any]:
-    """Record one trade OR a batch (`trades=[...]`, up to 100) in a portfolio in a single call."""
+    """Record one trade OR a batch (`trades=[...]`, up to 100) in a portfolio in a single call.
+
+    Supports optional broker `external_id` (per trade or top-level) for idempotent deduplication.
+    """
     if trades is not None:
         if not trades or len(trades) > 100:
             raise ValueError("trades must contain 1 to 100 entries")
@@ -526,7 +530,50 @@ def record_trade(
     }
     if executed_at:
         payload["executed_at"] = executed_at
+    if external_id:
+        payload["external_id"] = external_id
     return _request("POST", f"/portfolios/{portfolio_id}/trades", json_body=payload)
+
+
+@mcp.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
+def delete_trade(
+    portfolio_id: str,
+    trade_id: str | None = None,
+    trade_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Delete one trade (`trade_id`) or 1-50 trades (`trade_ids`) and recompute portfolio ledger."""
+    if not trade_id and not trade_ids:
+        raise ValueError("Provide trade_id or a non-empty trade_ids list (1-50 IDs)")
+    if trade_ids is not None and (not trade_ids or len(trade_ids) > 50):
+        raise ValueError("trade_ids must contain 1 to 50 IDs")
+    payload: dict[str, Any] = {}
+    if trade_id is not None:
+        payload["trade_id"] = trade_id
+    if trade_ids is not None:
+        payload["trade_ids"] = trade_ids
+    return _request("POST", f"/portfolios/{portfolio_id}/trades/delete", json_body=payload)
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+def move_trade(
+    source_portfolio_id: str,
+    target_portfolio_id: str,
+    trade_ids: list[str],
+) -> dict[str, Any]:
+    """Move 1-50 trades from source_portfolio_id to target_portfolio_id and recompute both."""
+    if not trade_ids or len(trade_ids) > 50:
+        raise ValueError("trade_ids must contain 1 to 50 IDs")
+    if source_portfolio_id.strip() == target_portfolio_id.strip():
+        raise ValueError("source_portfolio_id and target_portfolio_id must be different")
+    return _request(
+        "POST",
+        "/portfolios/trades/move",
+        json_body={
+            "source_portfolio_id": source_portfolio_id,
+            "target_portfolio_id": target_portfolio_id,
+            "trade_ids": trade_ids,
+        },
+    )
 
 
 # ── Goals & Local CSV Importer ────────────────────────────────────────────────
