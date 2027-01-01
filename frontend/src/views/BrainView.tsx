@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   Archive,
   Brain,
@@ -137,6 +137,7 @@ function matchesSearch(item: BrainItem, q: string): boolean {
 export function BrainView() {
   const {
     mode,
+    scope,
     brainItems,
     brainWorkoutStats,
     brainLoading,
@@ -192,15 +193,23 @@ export function BrainView() {
     [activeItems],
   )
 
-  const toggleRawRefs = async () => {
-    const next = !showRawRefs
-    setShowRawRefs(next)
-    if (next && mode === 'live' && rawRefs.length === 0) {
-      setRawRefsLoading(true)
-      try {
-        const res = await apiFetch<{ items: Array<Record<string, unknown>> }>(
-          '/api/v1/brain/items?include_archived=true&status=archived&limit=100',
-        )
+  const toggleRawRefs = () => {
+    setShowRawRefs((prev) => !prev)
+  }
+
+  useEffect(() => {
+    setRawRefs([])
+    if (!showRawRefs || mode !== 'live') {
+      setRawRefsLoading(false)
+      return
+    }
+    let active = true
+    setRawRefsLoading(true)
+    apiFetch<{ items: Array<Record<string, unknown>> }>(
+      `/api/v1/brain/items?include_archived=true&status=archived&scope=${encodeURIComponent(scope)}&limit=100`,
+    )
+      .then((res) => {
+        if (!active) return
         const mapped: BrainItem[] = (res.items || [])
           .filter((r) => {
             const meta = (r.metadata as Record<string, unknown>) || {}
@@ -221,13 +230,17 @@ export function BrainView() {
             metadata: (r.metadata as Record<string, unknown>) || {},
           }))
         setRawRefs(mapped)
-      } catch {
-        setRawRefs([])
-      } finally {
-        setRawRefsLoading(false)
-      }
+      })
+      .catch(() => {
+        if (active) setRawRefs([])
+      })
+      .finally(() => {
+        if (active) setRawRefsLoading(false)
+      })
+    return () => {
+      active = false
     }
-  }
+  }, [showRawRefs, mode, scope])
 
   const counts = useMemo(() => {
     let openTodos = 0
@@ -880,7 +893,7 @@ export function BrainView() {
           {subTab !== 'vault' && subTab !== 'trackers' && (
             <button
               type="button"
-              onClick={() => void toggleRawRefs()}
+              onClick={toggleRawRefs}
               className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
                 showRawRefs
                   ? 'border-[#e5a54b]/50 bg-[#e5a54b]/15 text-[#e5a54b]'

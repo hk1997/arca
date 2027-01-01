@@ -164,19 +164,6 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 <button
                   type="button"
-                  onClick={() => setScope('household')}
-                  aria-pressed={scope === 'household'}
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
-                    scope === 'household'
-                      ? 'bg-[#22c58b] font-semibold text-[#06130e]'
-                      : 'text-[#98a4b5] hover:text-[#f3f5f7]'
-                  }`}
-                >
-                  <Users className="h-3 w-3" />
-                  <span>Household</span>
-                </button>
-                <button
-                  type="button"
                   onClick={() => setScope('solo')}
                   aria-pressed={scope === 'solo'}
                   className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
@@ -187,6 +174,19 @@ export function AppShell({ children }: { children: ReactNode }) {
                 >
                   <User className="h-3 w-3" />
                   <span>Solo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScope('household')}
+                  aria-pressed={scope === 'household'}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
+                    scope === 'household'
+                      ? 'bg-[#22c58b] font-semibold text-[#06130e]'
+                      : 'text-[#98a4b5] hover:text-[#f3f5f7]'
+                  }`}
+                >
+                  <Users className="h-3 w-3" />
+                  <span>Household</span>
                 </button>
               </div>
 
