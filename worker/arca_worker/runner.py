@@ -16,12 +16,14 @@ from arca_worker.guardrails import (
 from arca_worker.interfaces import (
     AgentExecutor,
     ClaimedWork,
+    IssueTracker,
     JobQueue,
     RunnerStatus,
     RunnerUpdate,
     VcsPublisher,
     WorktreeHandle,
 )
+from arca_worker.publishers.github_issues import AWAITING_APPROVAL_LABEL, PR_OPEN_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +42,12 @@ class FeatureWorker:
         lease_seconds: int = 1800,
         timeout_seconds: int = 1200,
         heartbeat_interval_seconds: int | None = None,
+        issue_tracker: IssueTracker | None = None,
     ) -> None:
         self._queue = queue
         self._executor = executor
         self._publisher = publisher
+        self._issue_tracker = issue_tracker
         self._runner_id = runner_id
         self._target_repo = target_repo
         self._lease_seconds = max(lease_seconds, timeout_seconds + 300)
@@ -91,8 +95,146 @@ class FeatureWorker:
         thread.start()
         return stop_hb, thread
 
+    def _safe_notify_issue(
+        self,
+        issue_number: int | None,
+        *,
+        target_repo: str,
+        body: str,
+        add_labels: tuple[str, ...] = (),
+        remove_labels: tuple[str, ...] = (),
+        close: bool = False,
+    ) -> None:
+        if self._issue_tracker is None or not issue_number:
+            return
+        try:
+            self._issue_tracker.notify_issue(
+                issue_number,
+                target_repo=target_repo,
+                body=body,
+                add_labels=add_labels,
+                remove_labels=remove_labels,
+                close=close,
+            )
+        except Exception as exc:
+            logger.warning("Failed to notify GitHub issue #%s: %s", issue_number, exc)
+
+    def _sync_github_issues(self) -> None:
+        """Ingest new `agent-feature` GitHub issues and apply `/approve`/`/revise`/`/cancel`."""
+        if self._issue_tracker is None:
+            return
+        try:
+            jobs = self._queue.list_jobs(limit=50)
+        except Exception as exc:
+            logger.warning("Skipping GitHub issue sync (failed to list Arca jobs): %s", exc)
+            return
+
+        tracked_nums = {
+            j.issue_number
+            for j in jobs
+            if j.issue_number is not None and j.target_repo == self._target_repo
+        }
+
+        # 1. Ingest new user-opened GitHub issues labeled `agent-feature`
+        try:
+            new_issues = self._issue_tracker.list_untracked_feature_issues(
+                target_repo=self._target_repo,
+                tracked_issue_numbers=tracked_nums,
+            )
+            for ext in new_issues:
+                created = self._queue.create_job(
+                    title=ext.title,
+                    description=ext.description,
+                    mode=ext.mode,
+                    target_repo=self._target_repo,
+                    issue_url=ext.issue_url,
+                    issue_number=ext.issue_number,
+                    source="github",
+                )
+                tracked_nums.add(ext.issue_number)
+                logger.info(
+                    "Ingested GitHub issue #%s as Arca DevJob %s (%s)",
+                    ext.issue_number,
+                    created.id,
+                    ext.mode,
+                )
+                self._safe_notify_issue(
+                    ext.issue_number,
+                    target_repo=self._target_repo,
+                    body=(
+                        f"Queued in Arca as `{created.id}` (`mode={ext.mode}`). "
+                        f"Your Mac worker will pick this up shortly."
+                    ),
+                )
+        except Exception as exc:
+            logger.warning("Failed to ingest untracked GitHub issues: %s", exc)
+
+        # 2. Poll slash commands on tracked issues waiting on human review
+        for job in jobs:
+            if not job.issue_number or job.target_repo != self._target_repo:
+                continue
+            if job.status not in {"awaiting_approval", "pr_open", "failed"}:
+                continue
+            try:
+                cmds = self._issue_tracker.fetch_new_commands(
+                    job.issue_number,
+                    target_repo=job.target_repo,
+                )
+            except Exception as exc:
+                logger.warning("Failed to fetch commands for issue #%s: %s", job.issue_number, exc)
+                continue
+            if not cmds:
+                continue
+
+            # Process newest command; mark all unseen commands processed to prevent replays
+            latest = cmds[-1]
+            for c in cmds:
+                self._issue_tracker.mark_command_processed(job.issue_number, c.comment_id)
+
+            try:
+                if latest.command == "approve":
+                    self._queue.apply_action(job.id, action="approve", comment=latest.comment)
+                    self._safe_notify_issue(
+                        job.issue_number,
+                        target_repo=job.target_repo,
+                        body=f"Approved `{job.id}` — starting implementation on Mac worker.",
+                        remove_labels=(AWAITING_APPROVAL_LABEL,),
+                    )
+                elif latest.command == "revise":
+                    self._queue.apply_action(
+                        job.id, action="request_revision", comment=latest.comment
+                    )
+                    self._safe_notify_issue(
+                        job.issue_number,
+                        target_repo=job.target_repo,
+                        body=f"Revision requested for `{job.id}` — updating now.",
+                        remove_labels=(AWAITING_APPROVAL_LABEL,),
+                    )
+                elif latest.command == "cancel":
+                    self._queue.apply_action(job.id, action="cancel", comment=latest.comment)
+                    self._safe_notify_issue(
+                        job.issue_number,
+                        target_repo=job.target_repo,
+                        body=f"Cancelled `{job.id}`.",
+                        remove_labels=(AWAITING_APPROVAL_LABEL, PR_OPEN_LABEL),
+                        close=True,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to apply GitHub command '/%s' on job %s: %s",
+                    latest.command,
+                    job.id,
+                    exc,
+                )
+                self._safe_notify_issue(
+                    job.issue_number,
+                    target_repo=job.target_repo,
+                    body=f"Could not apply `/{latest.command}` to `{job.id}`: {exc}",
+                )
+
     def run_once(self) -> bool:
-        """Claim and execute at most one job. Returns True if a job was processed."""
+        """Sync GitHub issues/commands, then claim and execute at most one job."""
+        self._sync_github_issues()
         claimed = self._queue.claim_next(
             runner_id=self._runner_id,
             executor_kind=self._executor.executor_kind,
@@ -138,6 +280,15 @@ class FeatureWorker:
                         error=err_msg[:3800],
                     ),
                 )
+                self._safe_notify_issue(
+                    job.issue_number,
+                    target_repo=job.target_repo,
+                    body=(
+                        f"Execution failed during `{work.phase}` (exit {result.exit_code}):\n\n"
+                        f"```\n{err_msg[:1000]}\n```\n\n"
+                        "Reply `/revise <instructions>`, `/approve` to retry, or `/cancel`."
+                    ),
+                )
                 return
 
             if work.phase == "plan":
@@ -153,6 +304,19 @@ class FeatureWorker:
                         ),
                     )
                     return
+
+                issue_url: str | None = job.issue_url or None
+                issue_number: int | None = job.issue_number
+                if self._issue_tracker is not None:
+                    try:
+                        published_issue = self._issue_tracker.ensure_issue_with_plan(
+                            job, plan_markdown=plan_md
+                        )
+                        issue_url = published_issue.issue_url
+                        issue_number = published_issue.issue_number
+                    except Exception as exc:
+                        logger.warning("Failed to publish plan to GitHub issue: %s", exc)
+
                 self._queue.report_update(
                     job.id,
                     RunnerUpdate(
@@ -160,6 +324,8 @@ class FeatureWorker:
                         status="awaiting_approval",
                         summary="Implementation plan ready for user approval",
                         plan_markdown=plan_md[:24000],
+                        issue_url=issue_url,
+                        issue_number=issue_number,
                     ),
                 )
                 return
@@ -230,6 +396,14 @@ class FeatureWorker:
                         ),
                     ),
                 )
+                self._safe_notify_issue(
+                    job.issue_number,
+                    target_repo=job.target_repo,
+                    body=(
+                        "Blocked push because protected files were modified without explicit "
+                        f"authorization: `{', '.join(blocked)}`."
+                    ),
+                )
                 return
 
             published = self._publisher.ensure_committed_and_publish(
@@ -249,6 +423,17 @@ class FeatureWorker:
                     pr_number=published.pr_number,
                     artifacts={"changed_files": changed_files},
                 ),
+            )
+            self._safe_notify_issue(
+                job.issue_number,
+                target_repo=job.target_repo,
+                body=(
+                    f"PR is open and ready for review: {published.pr_url}\n\n"
+                    f"Branch: `{published.branch_name}`\n"
+                    "Reply `/revise <feedback>` to iterate on the PR, or merge directly on GitHub."
+                ),
+                add_labels=(PR_OPEN_LABEL,),
+                remove_labels=(AWAITING_APPROVAL_LABEL,),
             )
         except Exception as exc:
             logger.exception("Unhandled error while processing job %s", job.id)

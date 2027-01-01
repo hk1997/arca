@@ -329,7 +329,9 @@ class DevJobCreate(BaseModel):
     target_repo: str = Field(default="hk1997/arca", min_length=3, max_length=120)
     base_branch: str = Field(default="main", min_length=1, max_length=80)
     allow_protected_paths: bool = False
-    source: Literal["gemini", "cli", "mcp", "web"] = "gemini"
+    issue_url: str = Field(default="", max_length=500)
+    issue_number: int | None = Field(default=None, ge=1)
+    source: Literal["gemini", "cli", "mcp", "web", "github"] = "gemini"
     metadata: dict[str, object] = Field(default_factory=dict)
 
     @field_validator("title", "description", mode="before")

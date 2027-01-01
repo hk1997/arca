@@ -80,6 +80,31 @@ class PublishedPR:
 
 
 @dataclass(frozen=True)
+class PublishedIssue:
+    issue_url: str
+    issue_number: int
+
+
+@dataclass(frozen=True)
+class IssueCommand:
+    command: Literal["approve", "revise", "cancel"]
+    comment: str
+    comment_id: str
+    author: str
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ExternalFeatureRequest:
+    issue_number: int
+    issue_url: str
+    title: str
+    description: str
+    mode: Literal["plan_first", "auto_pr"] = "plan_first"
+    author: str = ""
+
+
+@dataclass(frozen=True)
 class ExecutionResult:
     ok: bool
     output_text: str
@@ -148,6 +173,68 @@ class JobQueue(Protocol):
     ) -> ClaimedWork | None: ...
 
     def report_update(self, job_id: str, update: RunnerUpdate) -> dict[str, Any]: ...
+
+    def list_jobs(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[FeatureJob]: ...
+
+    def create_job(
+        self,
+        *,
+        title: str,
+        description: str,
+        mode: Literal["plan_first", "auto_pr"] = "plan_first",
+        target_repo: str = "hk1997/arca",
+        issue_url: str = "",
+        issue_number: int | None = None,
+        source: Literal["gemini", "cli", "mcp", "web", "github"] = "github",
+    ) -> FeatureJob: ...
+
+    def apply_action(
+        self,
+        job_id: str,
+        *,
+        action: Literal["approve", "request_revision", "cancel", "requeue", "complete"],
+        comment: str = "",
+    ) -> dict[str, Any]: ...
+
+
+class IssueTracker(Protocol):
+    """Optional async issue/notification tracker (GitHub Issues today, Linear/Jira tomorrow)."""
+
+    def ensure_issue_with_plan(
+        self,
+        job: FeatureJob,
+        *,
+        plan_markdown: str,
+    ) -> PublishedIssue: ...
+
+    def notify_issue(
+        self,
+        issue_number: int,
+        *,
+        target_repo: str,
+        body: str,
+        add_labels: tuple[str, ...] = (),
+        remove_labels: tuple[str, ...] = (),
+        close: bool = False,
+    ) -> None: ...
+
+    def fetch_new_commands(
+        self,
+        issue_number: int,
+        *,
+        target_repo: str,
+    ) -> list[IssueCommand]: ...
+
+    def mark_command_processed(self, issue_number: int, comment_id: str) -> None: ...
+
+    def list_untracked_feature_issues(
+        self,
+        *,
+        target_repo: str,
+        tracked_issue_numbers: set[int],
+    ) -> list[ExternalFeatureRequest]: ...
 
 
 class AgentExecutor(Protocol):

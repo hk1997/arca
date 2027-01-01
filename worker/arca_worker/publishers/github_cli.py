@@ -300,7 +300,9 @@ class GitHubCliPublisher:
                     pr_number=pr_num,
                 )
 
+        closes_line = f"Closes #{job.issue_number}\n\n" if job.issue_number else ""
         pr_body = (
+            f"{closes_line}"
             f"Automated Arca Feature Job `{job.id}` (triggered via Gemini / Arca MCP).\n\n"
             f"## Request\n"
             f"**Title:** {job.title}\n\n"
