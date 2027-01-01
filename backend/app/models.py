@@ -1,13 +1,15 @@
+import math
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 CurrencyCode = Literal["GBP", "USD", "INR", "EUR"]
 AccountClass = Literal[
     "cash", "brokerage", "pension", "property", "gold", "credit_card", "loan", "other"
 ]
 CommodityType = Literal["gold_24k", "gold_22k", "gold_18k", "silver"]
+ExpenseEntryType = Literal["expense", "credit", "refund"]
 
 
 def utc_now_iso() -> str:
@@ -78,13 +80,41 @@ class TransferCreate(BaseModel):
 
 
 # ── Expenses & Rules ──────────────────────────────────────────────────────────
+def _normalize_signed_expense_amount(
+    amount: float,
+    is_refund: bool,
+    entry_type: ExpenseEntryType | None,
+) -> tuple[float, bool, Literal["expense", "credit"]]:
+    if not math.isfinite(amount) or amount == 0:
+        raise ValueError("amount must be a finite non-zero number")
+    if entry_type == "expense" and (is_refund or amount < 0):
+        raise ValueError(
+            "entry_type='expense' cannot be combined with a negative amount or is_refund=True"
+        )
+    if amount < 0 or is_refund or entry_type in ("credit", "refund"):
+        return -abs(amount), True, "credit"
+    return abs(amount), False, "expense"
+
+
 class ExpenseCreate(BaseModel):
     merchant: str = Field(min_length=1, max_length=200)
     category: str = Field(default="Uncategorized", max_length=100)
-    amount: float = Field(gt=0)
+    amount: float
     currency: CurrencyCode = "GBP"
     date: str | None = None
     is_joint: bool = False
+    is_refund: bool = False
+    entry_type: ExpenseEntryType | None = None
+
+    @model_validator(mode="after")
+    def _normalize_refund(self) -> "ExpenseCreate":
+        amount, is_refund, entry_type = _normalize_signed_expense_amount(
+            self.amount, self.is_refund, self.entry_type
+        )
+        self.amount = amount
+        self.is_refund = is_refund
+        self.entry_type = entry_type
+        return self
 
 
 class ExpenseUpdate(BaseModel):
@@ -92,17 +122,96 @@ class ExpenseUpdate(BaseModel):
     category: str | None = None
     amount: float | None = None
     is_joint: bool | None = None
+    is_refund: bool | None = None
+    entry_type: ExpenseEntryType | None = None
     uncategorized: bool | None = None
     save_rule: bool = False
+
+    @model_validator(mode="after")
+    def _validate_refund_patch(self) -> "ExpenseUpdate":
+        if self.entry_type == "expense" and self.is_refund is True:
+            raise ValueError("entry_type='expense' cannot be combined with is_refund=True")
+        if self.entry_type in ("credit", "refund") and self.is_refund is False:
+            raise ValueError(
+                f"entry_type='{self.entry_type}' cannot be combined with is_refund=False"
+            )
+
+        if self.amount is not None:
+            if not math.isfinite(self.amount) or self.amount == 0:
+                raise ValueError("amount must be a finite non-zero number")
+            if self.amount < 0 and (self.entry_type == "expense" or self.is_refund is False):
+                raise ValueError(
+                    "Negative amount cannot be combined with expense / is_refund=False"
+                )
+            is_credit = (
+                self.amount < 0
+                or self.is_refund is True
+                or self.entry_type in ("credit", "refund")
+            )
+            if is_credit:
+                self.amount = -abs(self.amount)
+                self.is_refund = True
+                self.entry_type = "credit"
+            else:
+                self.amount = abs(self.amount)
+                self.is_refund = False
+                self.entry_type = "expense"
+        elif self.is_refund is not None or self.entry_type is not None:
+            want_refund = (
+                self.is_refund
+                if self.is_refund is not None
+                else self.entry_type in ("credit", "refund")
+            )
+            self.is_refund = bool(want_refund)
+            self.entry_type = "credit" if want_refund else "expense"
+        return self
+
+
+class ExpenseDeleteRequest(BaseModel):
+    expense_id: str | None = None
+    expense_ids: list[str] | None = Field(default=None, min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def _require_any_id(self) -> "ExpenseDeleteRequest":
+        has_single = bool(self.expense_id and self.expense_id.strip())
+        has_batch = bool(self.expense_ids and any(str(x).strip() for x in self.expense_ids))
+        if not has_single and not has_batch:
+            raise ValueError("Provide expense_id or a non-empty expense_ids list (1-50 IDs)")
+        return self
+
+
+class ExpenseUpdateItem(ExpenseUpdate):
+    expense_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("expense_id", mode="before")
+    @classmethod
+    def _strip_expense_id(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class ExpenseBatchUpdateRequest(BaseModel):
+    items: list[ExpenseUpdateItem] = Field(min_length=1, max_length=50)
 
 
 class ExpenseCommitItem(BaseModel):
     date: str
     merchant: str = Field(min_length=1, max_length=200)
-    amount: float = Field(gt=0)
+    amount: float
     currency: CurrencyCode = "GBP"
     category: str = Field(default="Uncategorized", max_length=100)
     is_joint: bool = False
+    is_refund: bool = False
+    entry_type: ExpenseEntryType | None = None
+
+    @model_validator(mode="after")
+    def _normalize_refund(self) -> "ExpenseCommitItem":
+        amount, is_refund, entry_type = _normalize_signed_expense_amount(
+            self.amount, self.is_refund, self.entry_type
+        )
+        self.amount = amount
+        self.is_refund = is_refund
+        self.entry_type = entry_type
+        return self
 
 
 class ExpenseCommitRequest(BaseModel):

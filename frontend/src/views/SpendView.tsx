@@ -108,6 +108,7 @@ export function SpendView() {
   const [editCategory, setEditCategory] = useState('Groceries')
   const [editCustomCategory, setEditCustomCategory] = useState('')
   const [editJoint, setEditJoint] = useState(false)
+  const [editIsRefund, setEditIsRefund] = useState(false)
   const [confirmDelExp, setConfirmDelExp] = useState(false)
   const [savingExp, setSavingExp] = useState(false)
 
@@ -231,8 +232,9 @@ export function SpendView() {
       }
     }
     const total = jointGbp + individualGbp
-    const jointPct = total > 0 ? Math.round((jointGbp / total) * 100) : 0
-    const individualPct = total > 0 ? 100 - jointPct : 0
+    const rawJointPct = total > 0 ? Math.round((jointGbp / total) * 100) : 0
+    const jointPct = Math.max(0, Math.min(100, rawJointPct))
+    const individualPct = total > 0 ? Math.max(0, Math.min(100, 100 - jointPct)) : 0
     return {
       jointGbp,
       jointCount,
@@ -300,7 +302,7 @@ export function SpendView() {
       }
     >()
     for (const e of expenses) {
-      if (e.uncategorized || !e.merchant) continue
+      if (e.uncategorized || !e.merchant || e.amountGbp <= 0 || e.isRefund) continue
       const key = normalizeMerchantKey(e.merchant)
       if (!key || key.length < 3) continue
       const g = groups.get(key) ?? {
@@ -374,12 +376,16 @@ export function SpendView() {
   }
 
   const openEditExpense = (item: ExpenseItem) => {
+    const isRef = Boolean(item.isRefund) || item.amountGbp < 0
     setEditingExpense(item)
     setEditMerchant(item.merchant)
-    setEditAmount(String(Number(convertCurrency(item.amountGbp, 'GBP', currency).toFixed(2))))
+    setEditAmount(
+      String(Number(Math.abs(convertCurrency(item.amountGbp, 'GBP', currency)).toFixed(2))),
+    )
     setEditCategory(item.category)
     setEditCustomCategory('')
     setEditJoint(item.isJoint)
+    setEditIsRefund(isRef)
     setConfirmDelExp(false)
   }
 
@@ -395,6 +401,7 @@ export function SpendView() {
         amount: num,
         category: editCustomCategory.trim() || editCategory,
         isJoint: editJoint,
+        isRefund: editIsRefund,
       })
       setEditingExpense(null)
     } finally {
@@ -676,7 +683,7 @@ export function SpendView() {
                             ? 'bg-[#e5a54b]'
                             : 'bg-[#22c58b]'
                       }`}
-                      style={{ width: `${Math.min(100, budgetPct)}%` }}
+                      style={{ width: `${Math.max(0, Math.min(100, budgetPct))}%` }}
                     />
                   </div>
                   <div className="mt-1.5 flex justify-between text-[11px] tabular-nums text-[#687588]">
@@ -777,13 +784,24 @@ export function SpendView() {
                     >
                       <div className="flex items-center justify-between">
                         <div>
-                          <p className="text-sm font-medium text-[#f3f5f7]">{item.merchant}</p>
+                          <div className="flex items-center gap-1.5">
+                            <p className="text-sm font-medium text-[#f3f5f7]">{item.merchant}</p>
+                            {(item.isRefund || item.amountGbp < 0) && (
+                              <span className="rounded-full bg-[#22c58b]/15 px-2 py-0.5 text-[10px] font-semibold text-[#22c58b]">
+                                Refund
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-[#687588]">
                             {item.date}
                             {item.month !== month && ` · ${formatMonthLabel(item.month)}`}
                           </p>
                         </div>
-                        <span className="text-sm font-semibold tabular-nums">
+                        <span
+                          className={`text-sm font-semibold tabular-nums ${
+                            item.isRefund || item.amountGbp < 0 ? 'text-[#22c58b]' : ''
+                          }`}
+                        >
                           {formatMoney(convertCurrency(item.amountGbp, 'GBP', currency), currency)}
                         </span>
                       </div>
@@ -850,6 +868,13 @@ export function SpendView() {
                   const pct = totalGbp > 0 ? Math.round((gbp / totalGbp) * 100) : 0
                   const catLimitGbp = budget.categoryLimitsGbp[cat] || 0
                   const catBudgetPct = catLimitGbp > 0 ? (gbp / catLimitGbp) * 100 : 0
+                  const barWidth =
+                    gbp <= 0
+                      ? 0
+                      : Math.min(
+                          100,
+                          Math.max(4, catLimitGbp > 0 ? Math.max(0, catBudgetPct) : Math.max(0, pct)),
+                        )
                   const isActive = selectedCategoryFilter === cat
                   return (
                     <button
@@ -875,15 +900,18 @@ export function SpendView() {
                                     : 'bg-[#22c58b]/15 text-[#22c58b]'
                               }`}
                             >
-                              {catBudgetPct.toFixed(0)}% of{' '}
+                              {Math.max(0, catBudgetPct).toFixed(0)}% of{' '}
                               {formatMoney(convertCurrency(catLimitGbp, 'GBP', currency), currency, {
                                 compact: true,
                               })}
                             </span>
                           )}
                         </div>
-                        <span className="tabular-nums text-[#98a4b5]">
-                          {formatMoney(convertCurrency(gbp, 'GBP', currency), currency)} · {pct}%
+                        <span
+                          className={`tabular-nums ${gbp < 0 ? 'font-medium text-[#22c58b]' : 'text-[#98a4b5]'}`}
+                        >
+                          {formatMoney(convertCurrency(gbp, 'GBP', currency), currency)} ·{' '}
+                          {gbp < 0 ? 'Net credit' : `${Math.max(0, pct)}%`}
                         </span>
                       </div>
                       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#171d26]">
@@ -895,9 +923,7 @@ export function SpendView() {
                                 ? 'bg-[#e5a54b]'
                                 : 'bg-[#22c58b]'
                           }`}
-                          style={{
-                            width: `${Math.min(100, Math.max(4, catLimitGbp > 0 ? catBudgetPct : pct))}%`,
-                          }}
+                          style={{ width: `${barWidth}%` }}
                         />
                       </div>
                     </button>
@@ -939,6 +965,11 @@ export function SpendView() {
                           <p className="truncate text-sm font-medium text-[#f3f5f7]">
                             {item.merchant}
                           </p>
+                          {(item.isRefund || item.amountGbp < 0) && (
+                            <span className="rounded-full bg-[#22c58b]/15 px-2 py-0.5 text-[10px] font-semibold text-[#22c58b]">
+                              Refund
+                            </span>
+                          )}
                           {scope === 'household' && (
                             <OwnerChip name={item.ownerName} isMe={item.owner === 'me'} />
                           )}
@@ -953,7 +984,11 @@ export function SpendView() {
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
-                        <span className="text-sm font-semibold tabular-nums">
+                        <span
+                          className={`text-sm font-semibold tabular-nums ${
+                            item.isRefund || item.amountGbp < 0 ? 'text-[#22c58b]' : ''
+                          }`}
+                        >
                           {formatMoney(convertCurrency(item.amountGbp, 'GBP', currency), currency)}
                         </span>
                         <Pencil className="h-3.5 w-3.5 text-[#455061]" />
@@ -1483,6 +1518,36 @@ export function SpendView() {
               </button>
             </div>
             <form onSubmit={(e) => void handleSaveExpenseEdit(e)} className="mt-4 space-y-3.5">
+              <div
+                role="group"
+                aria-label="Edit entry type"
+                className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#090b0e] p-1"
+              >
+                <button
+                  type="button"
+                  aria-pressed={!editIsRefund}
+                  onClick={() => setEditIsRefund(false)}
+                  className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                    !editIsRefund
+                      ? 'bg-[#171d26] text-[#f3f5f7]'
+                      : 'text-[#687588] hover:text-[#98a4b5]'
+                  }`}
+                >
+                  Expense
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={editIsRefund}
+                  onClick={() => setEditIsRefund(true)}
+                  className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                    editIsRefund
+                      ? 'bg-[#22c58b]/20 text-[#22c58b] ring-1 ring-[#22c58b]/40'
+                      : 'text-[#687588] hover:text-[#98a4b5]'
+                  }`}
+                >
+                  Refund / Credit
+                </button>
+              </div>
               <div>
                 <label htmlFor="ed-merch" className="block text-xs font-medium text-[#98a4b5]">
                   Merchant

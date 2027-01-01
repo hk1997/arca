@@ -32,6 +32,7 @@ export function QuickAddSheet() {
   const [category, setCategory] = useState('Groceries')
   const [customCategory, setCustomCategory] = useState('')
   const [isJoint, setIsJoint] = useState(true)
+  const [isRefund, setIsRefund] = useState(false)
   const [fromId, setFromId] = useState('')
   const [toId, setToId] = useState('')
   const [goalId, setGoalId] = useState('')
@@ -50,6 +51,7 @@ export function QuickAddSheet() {
   useEffect(() => {
     if (!quickAddOpen) return
     setMode(quickAddMode)
+    setIsRefund(false)
     setFromId((prev) => (accounts.some((a) => a.id === prev) ? prev : (accounts[0]?.id ?? '')))
     setToId((prev) => {
       if (accounts.some((a) => a.id === prev)) return prev
@@ -122,7 +124,7 @@ export function QuickAddSheet() {
 
     if (mode === 'expense') {
       const finalCategory = customCategory.trim() || category
-      addExpense({ merchant, category: finalCategory, amount: num, isJoint })
+      addExpense({ merchant, category: finalCategory, amount: num, isJoint, isRefund })
     } else if (mode === 'transfer') {
       addTransfer({ fromId, toId, amount: num, note: merchant })
     } else {
@@ -132,6 +134,7 @@ export function QuickAddSheet() {
     setAmount('')
     setMerchant('')
     setCustomCategory('')
+    setIsRefund(false)
     closeQuickAdd()
   }
 
@@ -182,15 +185,50 @@ export function QuickAddSheet() {
         </div>
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+          {mode === 'expense' && (
+            <div
+              role="group"
+              aria-label="Entry type"
+              className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#090b0e] p-1"
+            >
+              <button
+                type="button"
+                aria-pressed={!isRefund}
+                onClick={() => setIsRefund(false)}
+                className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                  !isRefund ? 'bg-[#171d26] text-[#f3f5f7]' : 'text-[#687588] hover:text-[#98a4b5]'
+                }`}
+              >
+                Expense
+              </button>
+              <button
+                type="button"
+                aria-pressed={isRefund}
+                onClick={() => setIsRefund(true)}
+                className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                  isRefund
+                    ? 'bg-[#22c58b]/20 text-[#22c58b] ring-1 ring-[#22c58b]/40'
+                    : 'text-[#687588] hover:text-[#98a4b5]'
+                }`}
+              >
+                Refund / Credit
+              </button>
+            </div>
+          )}
+
           {/* Amount Input (Finance modes only) */}
           {!isBrainMode && (
             <div>
               <label htmlFor="qa-amount" className="block text-xs font-medium text-[#98a4b5]">
-                Amount ({currency})
+                {mode === 'expense' && isRefund ? `Refund Amount (${currency})` : `Amount (${currency})`}
               </label>
               <div className="mt-1.5 flex items-center rounded-xl border border-[#1f2733] bg-[#090b0e] px-3.5 py-2.5 focus-within:border-[#22c58b]">
-                <span className="mr-2 text-lg font-semibold text-[#687588]">
-                  {CURRENCY_SYMBOL[currency]}
+                <span
+                  className={`mr-2 text-lg font-semibold ${
+                    mode === 'expense' && isRefund ? 'text-[#22c58b]' : 'text-[#687588]'
+                  }`}
+                >
+                  {mode === 'expense' && isRefund ? `-${CURRENCY_SYMBOL[currency]}` : CURRENCY_SYMBOL[currency]}
                 </span>
                 <input
                   id="qa-amount"
@@ -509,7 +547,9 @@ export function QuickAddSheet() {
             className="w-full rounded-xl bg-[#22c58b] py-3 text-sm font-semibold text-[#06130e] transition hover:bg-[#1eb37d] disabled:opacity-40"
           >
             {mode === 'expense'
-              ? 'Save Expense'
+              ? isRefund
+                ? 'Save Refund'
+                : 'Save Expense'
               : mode === 'transfer'
                 ? 'Log Transfer'
                 : mode === 'goal'

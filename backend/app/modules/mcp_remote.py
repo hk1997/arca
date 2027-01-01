@@ -27,10 +27,13 @@ from app.models import (
     CategoryRuleCreate,
     DevJobActionRequest,
     DevJobCreate,
+    ExpenseBatchUpdateRequest,
     ExpenseCommitItem,
     ExpenseCommitRequest,
     ExpenseCreate,
+    ExpenseDeleteRequest,
     ExpenseUpdate,
+    ExpenseUpdateItem,
     GoalContributionCreate,
     ManualTradeBulkRequest,
     ManualTradeCreate,
@@ -58,7 +61,10 @@ SERVER_INSTRUCTIONS = (
     "Arca is the user's household personal finance, wealth, and Second Brain OS (UK/India/US/EU "
     "multi-currency: GBP, USD, INR, EUR). Prefer `get_daily_snapshot` for a single-call overview "
     "of net worth, current-month spend, pinned memories, open todos, and workout streaks. "
-    "Prefer batch writes to minimize tool calls: use `log_expenses_bulk` for multiple expenses, "
+    "Prefer batch writes to minimize tool calls: use `log_expenses_bulk` for multiple expenses "
+    "(including negative amounts or `is_refund=true` / `entry_type='credit'` for statement "
+    "refunds), pass `items: [...]` to `update_expense` to edit/recategorize 1-50 expenses in one "
+    "call, pass `expense_ids: [...]` to `delete_expense` to delete 1-50 expenses idempotently, "
     "pass `trades: [...]` to `record_trade` for multiple trades/SIPs in one call, "
     "pass `items: [...]` to `brain_upsert` for multiple memories/todos/workouts, and pass "
     "`items: [...]` to `vault_upsert` for multiple passwords. When saving to Second Brain, "
@@ -314,8 +320,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_expenses",
         "description": (
-            "List expenses (optionally filtered by YYYY-MM month and category) with category "
-            "breakdown and joint totals."
+            "List expenses and refunds/credits (optionally filtered by YYYY-MM month and "
+            "category) with net spend totals, gross spend, refunds total, category breakdown, "
+            "and joint totals."
         ),
         "inputSchema": {
             "type": "object",
@@ -331,14 +338,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "add_expense",
         "description": (
-            "Log a new household or personal expense into Arca. If category is omitted, "
-            "automatically matches household regex category rules."
+            "Log a new household or personal expense — or a refund/credit (via negative `amount`, "
+            "`is_refund=true`, or `entry_type='credit'`/`'refund'`) — into Arca. If category is "
+            "omitted, automatically matches household regex category rules."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "merchant": {"type": "string"},
-                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "amount": {
+                    "type": "number",
+                    "description": "Non-zero amount; negative values represent refunds/credits",
+                },
                 "category": {
                     "type": "string",
                     "description": "Optional category; auto-matched from rules if omitted",
@@ -349,6 +360,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": "GBP",
                 },
                 "is_joint": {"type": "boolean", "default": True},
+                "is_refund": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Mark entry as a refund/credit (stored as negative amount)",
+                },
+                "entry_type": {
+                    "type": "string",
+                    "enum": ["expense", "credit", "refund"],
+                    "description": (
+                        "Optional entry type ('credit' or 'refund' stores negative amount)"
+                    ),
+                },
                 "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
             },
             "required": ["merchant", "amount"],
@@ -358,8 +381,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "log_expenses_bulk",
         "description": (
-            "Batch-log multiple expenses in a single call with deterministic deduplication and "
-            "automatic regex category-rule matching."
+            "Batch-log multiple expenses and refunds/credits in a single call with deterministic "
+            "deduplication and automatic regex category-rule matching. Negative `amount` or "
+            "`is_refund=true` / `entry_type='credit'` logs native statement refunds."
         ),
         "inputSchema": {
             "type": "object",
@@ -372,7 +396,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "merchant": {"type": "string"},
-                            "amount": {"type": "number", "exclusiveMinimum": 0},
+                            "amount": {
+                                "type": "number",
+                                "description": (
+                                    "Non-zero amount; negative values represent refunds/credits"
+                                ),
+                            },
                             "date": {
                                 "type": "string",
                                 "description": "Optional YYYY-MM-DD date (defaults to today)",
@@ -387,6 +416,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                 "default": "GBP",
                             },
                             "is_joint": {"type": "boolean", "default": True},
+                            "is_refund": {
+                                "type": "boolean",
+                                "default": False,
+                                "description": "Mark as refund/credit (stored as negative amount)",
+                            },
+                            "entry_type": {
+                                "type": "string",
+                                "enum": ["expense", "credit", "refund"],
+                                "description": (
+                                    "Optional explicit type ('expense', 'credit', 'refund')"
+                                ),
+                            },
                         },
                         "required": ["merchant", "amount"],
                     },
@@ -399,36 +440,92 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "update_expense",
         "description": (
-            "Edit or recategorize an existing expense (optionally saving a regex rule for the "
-            "merchant)."
+            "Edit or recategorize one expense (`expense_id`) OR a batch of 1-50 expenses "
+            "(`items: [...]`) in a single call (optionally saving regex rules or toggling "
+            "refund/credit status)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": (
+                        "Optional batch array (1-50 items) to update/recategorize multiple "
+                        "expenses in one call"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "expense_id": {
+                                "type": "string",
+                                "description": "Expense ID from list_expenses",
+                            },
+                            "merchant": {"type": "string"},
+                            "category": {"type": "string"},
+                            "amount": {
+                                "type": "number",
+                                "description": "Non-zero amount (negative for refunds/credits)",
+                            },
+                            "is_joint": {"type": "boolean"},
+                            "is_refund": {"type": "boolean"},
+                            "entry_type": {
+                                "type": "string",
+                                "enum": ["expense", "credit", "refund"],
+                            },
+                            "save_rule": {"type": "boolean", "default": False},
+                        },
+                        "required": ["expense_id"],
+                    },
+                },
                 "expense_id": {"type": "string", "description": "Expense ID from list_expenses"},
                 "merchant": {"type": "string"},
                 "category": {"type": "string"},
-                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "amount": {
+                    "type": "number",
+                    "description": "Non-zero amount (negative for refunds/credits)",
+                },
                 "is_joint": {"type": "boolean"},
+                "is_refund": {
+                    "type": "boolean",
+                    "description": "Toggle refund/credit sign without re-entering amount",
+                },
+                "entry_type": {
+                    "type": "string",
+                    "enum": ["expense", "credit", "refund"],
+                },
                 "save_rule": {
                     "type": "boolean",
                     "default": False,
                     "description": "Save a regex auto-categorization rule for this merchant",
                 },
             },
-            "required": ["expense_id"],
         },
         "annotations": _write_annotations(idempotent=True),
     },
     {
         "name": "delete_expense",
-        "description": "Delete an expense by expense_id (e.g. to remove a duplicate or mistake).",
+        "description": (
+            "Delete one expense (`expense_id`) OR a batch of expenses (`expense_ids`, 1-50 IDs) "
+            "idempotently (e.g. to remove duplicates or mistakes). Missing IDs are returned in "
+            "`not_found_ids`."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "expense_id": {"type": "string", "description": "Expense ID from list_expenses"},
+                "expense_id": {
+                    "type": "string",
+                    "description": "Single expense ID from list_expenses to delete",
+                },
+                "expense_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string"},
+                    "description": "Batch array of 1-50 expense IDs to delete in one call",
+                },
             },
-            "required": ["expense_id"],
         },
         "annotations": _destructive_annotations(idempotent=True),
     },
@@ -1434,15 +1531,25 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
 
         by_cat: dict[str, float] = {}
         total_gbp = 0.0
+        gross_spend_gbp = 0.0
+        refunds_gbp = 0.0
         joint_gbp = 0.0
         for r in exp_rows:
             amt = float(r.get("amount_gbp", r.get("amount", 0.0)))
             total_gbp += amt
+            if amt > 0:
+                gross_spend_gbp += amt
+            elif amt < 0:
+                refunds_gbp += abs(amt)
             if r.get("is_joint"):
                 joint_gbp += amt
             c = str(r.get("category", "Uncategorized"))
-            by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+            cat_val = round(by_cat.get(c, 0.0) + amt, 2)
+            by_cat[c] = 0.0 if cat_val == 0.0 else cat_val
 
+        net_total = round(total_gbp, 2)
+        net_joint = round(joint_gbp, 2)
+        net_indiv = round(total_gbp - joint_gbp, 2)
         return {
             "scope": scope,
             "currency": currency,
@@ -1451,9 +1558,11 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             "month_spend": {
                 "month": month,
                 "count": len(exp_rows),
-                "total_gbp": round(total_gbp, 2),
-                "joint_gbp": round(joint_gbp, 2),
-                "individual_gbp": round(total_gbp - joint_gbp, 2),
+                "total_gbp": 0.0 if net_total == 0.0 else net_total,
+                "gross_spend_gbp": round(gross_spend_gbp, 2),
+                "refunds_gbp": round(refunds_gbp, 2),
+                "joint_gbp": 0.0 if net_joint == 0.0 else net_joint,
+                "individual_gbp": 0.0 if net_indiv == 0.0 else net_indiv,
                 "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
             },
             "brain": brief,
@@ -1573,18 +1682,29 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             rows = [r for r in rows if str(r.get("category", "")).lower() == str(category).lower()]
         by_cat: dict[str, float] = {}
         total_gbp = 0.0
+        gross_spend_gbp = 0.0
+        refunds_gbp = 0.0
         joint_gbp = 0.0
         for r in rows:
             amt = float(r.get("amount_gbp", r.get("amount", 0.0)))
             total_gbp += amt
+            if amt > 0:
+                gross_spend_gbp += amt
+            elif amt < 0:
+                refunds_gbp += abs(amt)
             if r.get("is_joint"):
                 joint_gbp += amt
             c = str(r.get("category", "Uncategorized"))
-            by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+            cat_val = round(by_cat.get(c, 0.0) + amt, 2)
+            by_cat[c] = 0.0 if cat_val == 0.0 else cat_val
+        net_total = round(total_gbp, 2)
+        net_joint = round(joint_gbp, 2)
         return {
             "count": len(rows),
-            "total_gbp": round(total_gbp, 2),
-            "joint_gbp": round(joint_gbp, 2),
+            "total_gbp": 0.0 if net_total == 0.0 else net_total,
+            "gross_spend_gbp": round(gross_spend_gbp, 2),
+            "refunds_gbp": round(refunds_gbp, 2),
+            "joint_gbp": 0.0 if net_joint == 0.0 else net_joint,
             "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
             "items": rows[:limit],
         }
@@ -1601,7 +1721,10 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             "category": raw_cat,
             "currency": str(args.get("currency") or "GBP"),
             "is_joint": bool(args.get("is_joint", True)),
+            "is_refund": bool(args.get("is_refund", False)),
         }
+        if args.get("entry_type") is not None:
+            exp_kwargs["entry_type"] = str(args["entry_type"])
         if args.get("date"):
             exp_kwargs["date"] = str(args["date"])
         return expenses.create_expense(payload=ExpenseCreate(**exp_kwargs), ctx=ctx)
@@ -1617,23 +1740,63 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         for entry in raw_items:
             if not isinstance(entry, dict):
                 raise ValueError("Each item must be an object")
-            commit_items.append(
-                ExpenseCommitItem(
-                    date=str(entry.get("date") or today),
-                    merchant=str(entry["merchant"]).strip(),
-                    amount=float(entry["amount"]),
-                    currency=str(entry.get("currency") or "GBP"),  # type: ignore[arg-type]
-                    category=str(entry.get("category") or "Uncategorized").strip()
-                    or "Uncategorized",
-                    is_joint=bool(entry.get("is_joint", True)),
-                )
-            )
+            item_kwargs: dict[str, Any] = {
+                "date": str(entry.get("date") or today),
+                "merchant": str(entry["merchant"]).strip(),
+                "amount": float(entry["amount"]),
+                "currency": str(entry.get("currency") or "GBP"),
+                "category": str(entry.get("category") or "Uncategorized").strip()
+                or "Uncategorized",
+                "is_joint": bool(entry.get("is_joint", True)),
+                "is_refund": bool(entry.get("is_refund", False)),
+            }
+            if entry.get("entry_type") is not None:
+                item_kwargs["entry_type"] = str(entry["entry_type"])
+            commit_items.append(ExpenseCommitItem(**item_kwargs))
         return expenses.commit_previewed_expenses(
             payload=ExpenseCommitRequest(items=commit_items),
             ctx=ctx,
         )
 
     if name == "update_expense":
+        raw_items = args.get("items")
+        if raw_items is not None:
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("items must be a non-empty array (1-50 items)")
+            if len(raw_items) > 50:
+                raise ValueError("Maximum 50 items per update_expense batch")
+            batch_items: list[ExpenseUpdateItem] = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each item in items must be an object")
+                eid = str(entry.get("expense_id") or "").strip()
+                if not eid:
+                    raise ValueError("Each item requires a non-empty expense_id")
+                item_kw: dict[str, Any] = {
+                    "expense_id": eid,
+                    "save_rule": bool(entry.get("save_rule", False)),
+                }
+                if entry.get("merchant") is not None:
+                    item_kw["merchant"] = str(entry["merchant"])
+                if entry.get("category") is not None:
+                    item_kw["category"] = str(entry["category"])
+                if entry.get("amount") is not None:
+                    item_kw["amount"] = float(entry["amount"])
+                if entry.get("is_joint") is not None:
+                    item_kw["is_joint"] = bool(entry["is_joint"])
+                if entry.get("is_refund") is not None:
+                    item_kw["is_refund"] = bool(entry["is_refund"])
+                if entry.get("entry_type") is not None:
+                    item_kw["entry_type"] = str(entry["entry_type"])
+                batch_items.append(ExpenseUpdateItem(**item_kw))
+            return expenses.batch_update_expenses(
+                payload=ExpenseBatchUpdateRequest(items=batch_items),
+                ctx=ctx,
+            )
+
+        single_id = str(args.get("expense_id") or "").strip()
+        if not single_id:
+            raise ValueError("Provide expense_id (for single update) or items array (1-50 items)")
         upd_kwargs: dict[str, Any] = {"save_rule": bool(args.get("save_rule", False))}
         if args.get("merchant") is not None:
             upd_kwargs["merchant"] = str(args["merchant"])
@@ -1643,14 +1806,34 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             upd_kwargs["amount"] = float(args["amount"])
         if args.get("is_joint") is not None:
             upd_kwargs["is_joint"] = bool(args["is_joint"])
+        if args.get("is_refund") is not None:
+            upd_kwargs["is_refund"] = bool(args["is_refund"])
+        if args.get("entry_type") is not None:
+            upd_kwargs["entry_type"] = str(args["entry_type"])
         return expenses.update_expense(
-            expense_id=str(args["expense_id"]),
+            expense_id=single_id,
             payload=ExpenseUpdate(**upd_kwargs),
             ctx=ctx,
         )
 
     if name == "delete_expense":
-        return expenses.delete_expense(expense_id=str(args["expense_id"]), ctx=ctx)
+        raw_eid = args.get("expense_id")
+        raw_eids = args.get("expense_ids")
+        if raw_eids is not None:
+            if not isinstance(raw_eids, list) or not raw_eids:
+                raise ValueError("expense_ids must be a non-empty array (1-50 IDs)")
+            if len(raw_eids) > 50:
+                raise ValueError("Maximum 50 expense IDs per delete_expense call")
+            eids_list: list[str] | None = [str(x) for x in raw_eids]
+        else:
+            eids_list = None
+        eid_str = str(raw_eid).strip() if raw_eid is not None and str(raw_eid).strip() else None
+        if not eid_str and not eids_list:
+            raise ValueError("Provide expense_id or expense_ids (1-50 IDs)")
+        return expenses.delete_expenses(
+            payload=ExpenseDeleteRequest(expense_id=eid_str, expense_ids=eids_list),
+            ctx=ctx,
+        )
 
     if name == "list_category_rules":
         return expenses.list_category_rules(ctx=ctx)
