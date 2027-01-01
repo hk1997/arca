@@ -180,9 +180,10 @@ export function WealthView() {
   const historyChart = useMemo(() => {
     if (mode !== 'live') {
       const s = NET_WORTH_SERIES['1Y']
+      const scaleFactor = scope === 'household' ? 1 : 0.82
       return {
         labels: s.labels,
-        values: s.valuesGbp.map((v) => convertCurrency(v, 'GBP', currency)),
+        values: s.valuesGbp.map((v) => convertCurrency(v * scaleFactor, 'GBP', currency)),
         hasTrend: true,
       }
     }

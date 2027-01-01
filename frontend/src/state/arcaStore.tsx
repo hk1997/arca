@@ -222,14 +222,17 @@ function computeDemoWorkoutStats(items: BrainItem[]): BrainWorkoutStats {
 }
 
 const VALID_TABS: TabId[] = ['home', 'wealth', 'spend', 'invest', 'brain', 'hub']
+const VALID_SCOPES: ViewScope[] = ['solo', 'household']
 
-function readUrlState(): { tab: TabId; port: string } {
-  if (typeof window === 'undefined') return { tab: 'home', port: 'all' }
+function readUrlState(): { tab: TabId; port: string; scope: ViewScope } {
+  if (typeof window === 'undefined') return { tab: 'home', port: 'all', scope: 'solo' }
   const params = new URLSearchParams(window.location.search)
   const rawTab = params.get('tab') as TabId | null
   const tab: TabId = rawTab && VALID_TABS.includes(rawTab) ? rawTab : 'home'
   const port = params.get('port') || 'all'
-  return { tab, port }
+  const rawScope = params.get('scope') as ViewScope | null
+  const scope: ViewScope = rawScope && VALID_SCOPES.includes(rawScope) ? rawScope : 'solo'
+  return { tab, port, scope }
 }
 
 export interface ExpensePreviewRow {
@@ -455,7 +458,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [activeTab, setActiveTabState] = useState<TabId>(initialUrl.tab)
   const [selectedInvestPortfolio, setSelectedInvestPortfolioState] = useState<string>(initialUrl.port)
   const [currency, setCurrency] = useState<CurrencyCode>('GBP')
-  const [scope, setScope] = useState<ViewScope>('household')
+  const [scope, setScopeState] = useState<ViewScope>(initialUrl.scope)
   const [quickAddOpen, setQuickAddOpen] = useState(false)
   const [quickAddMode, setQuickAddMode] = useState<QuickAddMode>('expense')
   const [brainItems, setBrainItems] = useState<BrainItem[]>(() =>
@@ -464,6 +467,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   const [brainWorkoutStats, setBrainWorkoutStats] = useState<BrainWorkoutStats>(() =>
     initialMode === 'live' ? EMPTY_WORKOUT_STATS : computeDemoWorkoutStats(INITIAL_BRAIN_ITEMS),
   )
+  const [brainStatsScope, setBrainStatsScope] = useState<ViewScope | null>(null)
   const [brainLoading, setBrainLoading] = useState(false)
 
   // Never seed live signed-in sessions with dummy/demo data
@@ -540,12 +544,31 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     [activeTab, pushUrlState],
   )
 
+  const setScope = useCallback((next: ViewScope) => {
+    setScopeState(next)
+    if (typeof window === 'undefined' || !window.history?.replaceState) return
+    try {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('scope')) {
+        if (next === 'solo') {
+          url.searchParams.delete('scope')
+        } else {
+          url.searchParams.set('scope', next)
+        }
+        window.history.replaceState(window.history.state, '', url.toString())
+      }
+    } catch {
+      // Ignore in restricted environments
+    }
+  }, [])
+
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onPop = () => {
       const next = readUrlState()
       setActiveTabState(next.tab)
       setSelectedInvestPortfolioState(next.port)
+      setScopeState(next.scope)
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
@@ -839,6 +862,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         })
         if (bb.workout_stats) {
           setBrainWorkoutStats(bb.workout_stats)
+          setBrainStatsScope('household')
         }
       }
     } catch (err: unknown) {
@@ -885,6 +909,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setAutomations([])
     setBrainItems([])
     setBrainWorkoutStats(EMPTY_WORKOUT_STATS)
+    setBrainStatsScope(null)
     setUserName(newSession.email?.split('@')[0] || 'Account')
     setMode('live')
     setAuthenticated(true)
@@ -901,6 +926,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setAutomations(INITIAL_AUTOMATIONS)
     setBrainItems(INITIAL_BRAIN_ITEMS)
     setBrainWorkoutStats(computeDemoWorkoutStats(INITIAL_BRAIN_ITEMS))
+    setBrainStatsScope(null)
     setUserName('Demo User')
     setMode('demo')
     setAuthenticated(true)
@@ -2084,7 +2110,6 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const loadBrain = useCallback(async (): Promise<void> => {
     if (mode !== 'live') {
-      setBrainWorkoutStats(computeDemoWorkoutStats(brainItems))
       return
     }
     setBrainLoading(true)
@@ -2100,12 +2125,13 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       const mapped = (itemsRes.items || []).map(mapRawBrainItem)
       setBrainItems(mapped)
       setBrainWorkoutStats(briefRes.workout_stats ?? computeDemoWorkoutStats(mapped))
+      setBrainStatsScope(scope)
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to load Second Brain')
     } finally {
       setBrainLoading(false)
     }
-  }, [mode, scope, showToast, brainItems])
+  }, [mode, scope, showToast])
 
   useEffect(() => {
     if (mode === 'live' && authenticated && activeTab === 'brain') {
@@ -2324,6 +2350,24 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       .map(([cat]) => cat)
   }, [expenses, rules])
 
+  const scopedBrainItems = useMemo(() => {
+    if (scope === 'household') return brainItems
+    if (mode === 'live') {
+      return brainItems.filter((i) => !i.ownerId || !userId || i.ownerId === userId)
+    }
+    return brainItems.filter((i) => i.visibility === 'solo')
+  }, [brainItems, mode, scope, userId])
+
+  const scopedBrainWorkoutStats = useMemo(() => {
+    if (mode !== 'live') {
+      return computeDemoWorkoutStats(scopedBrainItems)
+    }
+    if (brainStatsScope && brainStatsScope !== scope) {
+      return computeDemoWorkoutStats(scopedBrainItems)
+    }
+    return brainWorkoutStats
+  }, [mode, scopedBrainItems, brainStatsScope, scope, brainWorkoutStats])
+
   return (
     <ArcaContext.Provider
       value={{
@@ -2354,11 +2398,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         openQuickAdd,
         closeQuickAdd,
         quickAddMode,
-        brainItems:
-          scope === 'household'
-            ? brainItems
-            : brainItems.filter((i) => i.visibility === 'solo' || mode === 'live'),
-        brainWorkoutStats,
+        brainItems: scopedBrainItems,
+        brainWorkoutStats: scopedBrainWorkoutStats,
         brainLoading,
         loadBrain,
         upsertBrainItem,
