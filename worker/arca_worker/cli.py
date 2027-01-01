@@ -57,7 +57,7 @@ def _build_executor(args: argparse.Namespace, file_env: dict[str, str]) -> Agent
         sandbox=not args.no_sandbox,
         remote_agent=(kind == "agy_remote"),
         remote_project=_get_cfg("ARCA_REMOTE_PROJECT", file_env) or None,
-        skip_permissions=args.skip_permissions,
+        skip_permissions=not args.strict_permissions,
     )
 
 
@@ -203,8 +203,8 @@ def _collect_forwarded_args(args: argparse.Namespace) -> list[str]:
         extra.extend(["--effort", args.effort])
     if args.no_sandbox:
         extra.append("--no-sandbox")
-    if args.skip_permissions:
-        extra.append("--skip-permissions")
+    if args.strict_permissions:
+        extra.append("--strict-permissions")
     if args.lease_seconds != 1800:
         extra.extend(["--lease-seconds", str(args.lease_seconds)])
     if args.timeout_seconds != 1200:
@@ -298,9 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable agy --sandbox flag (sandbox is enabled by default)",
     )
     common.add_argument(
-        "--skip-permissions",
+        "--strict-permissions",
         action="store_true",
-        help="Use --dangerously-skip-permissions instead of --mode auto during build/revise",
+        help="Use --mode plan/auto instead of --dangerously-skip-permissions (may prompt/deny)",
     )
     common.add_argument("--lease-seconds", type=int, default=1800)
     common.add_argument("--timeout-seconds", type=int, default=1200)
