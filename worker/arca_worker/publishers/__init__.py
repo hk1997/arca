@@ -1,0 +1,1 @@
+"""Pluggable VcsPublisher implementations."""

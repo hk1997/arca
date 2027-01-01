@@ -10,6 +10,7 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -37,7 +38,9 @@ mcp = FastMCP(
         "multi-currency: GBP, USD, INR, EUR). Prefer `get_daily_snapshot` for a 1-call overview of "
         "net worth, spend, pinned memories, open todos, and workout streaks. Prefer batch writes: "
         "`log_expenses_bulk`, `brain_upsert(items=[...])`, and `vault_upsert(items=[...])`. "
-        "Vault tools are strictly write-only sealed boxes and can never read back passwords."
+        "Vault tools are strictly write-only sealed boxes and can never read back passwords. "
+        "Use `request_arca_feature`, `list_feature_requests`, and `manage_feature_request` to "
+        "queue, inspect, approve, or iterate on autonomous Arca code changes."
     ),
 )
 
@@ -880,6 +883,71 @@ def brain_commit_synthesis(
             "source": "cli",
         },
     )
+
+
+# ── Autonomous Feature Dev Jobs ──────────────────────────────────────────────
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+def request_arca_feature(
+    title: str,
+    description: str,
+    rationale: str = "",
+    acceptance_criteria: list[str] | None = None,
+    scope: list[Literal["backend", "frontend", "mcp", "infra", "docs", "worker"]] | None = None,
+    mode: Literal["plan_first", "auto_pr"] = "plan_first",
+    priority: Literal["low", "medium", "high"] = "medium",
+    allow_protected_paths: bool = False,
+) -> dict[str, Any]:
+    """Queue a new feature or fix for Arca's autonomous worker (plan_first or auto_pr)."""
+    return _request(
+        "POST",
+        "/dev/jobs",
+        json_body={
+            "title": title,
+            "description": description,
+            "rationale": rationale,
+            "acceptance_criteria": acceptance_criteria or [],
+            "scope": scope or ["backend", "frontend"],
+            "mode": mode,
+            "priority": priority,
+            "allow_protected_paths": allow_protected_paths,
+            "source": "cli",
+        },
+    )
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def list_feature_requests(
+    job_id: str | None = None,
+    status: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """List Arca feature jobs, or pass job_id to inspect a job's full plan, PR link & audit log."""
+    clean_job_id = (job_id or "").strip()
+    if clean_job_id:
+        return _request("GET", f"/dev/jobs/{quote(clean_job_id, safe='')}")
+    params: dict[str, Any] = {"limit": max(1, min(limit, 50))}
+    if status:
+        params["status"] = status
+    return _request("GET", "/dev/jobs", params=params)
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+def manage_feature_request(
+    job_id: str,
+    action: Literal["approve", "request_revision", "cancel", "requeue", "complete"],
+    comment: str = "",
+    allow_protected_paths: bool | None = None,
+) -> dict[str, Any]:
+    """Approve, request a revision, requeue, cancel, or complete a feature job."""
+    clean_job_id = job_id.strip()
+    if not clean_job_id:
+        raise ValueError("job_id is required")
+    payload: dict[str, Any] = {"action": action, "comment": comment}
+    if allow_protected_paths is not None:
+        payload["allow_protected_paths"] = allow_protected_paths
+    return _request("POST", f"/dev/jobs/{quote(clean_job_id, safe='')}/action", json_body=payload)
 
 
 def main() -> None:

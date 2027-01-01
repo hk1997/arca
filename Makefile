@@ -11,10 +11,14 @@ build-lambda:
 
 test:
 	cd backend && uv run pytest -v
+	cd worker && uv run pytest -v
+	cd mcp && uv run pytest -v
 	cd frontend && npm test
 
 lint:
 	cd backend && uv run ruff check .
+	cd worker && uv run ruff check .
+	cd mcp && uv run ruff check .
 	cd frontend && npm run lint && npm run typecheck
 	cd infra && uv run ruff check .
 

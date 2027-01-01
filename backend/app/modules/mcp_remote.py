@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 35 remote Arca tools execute directly in-process against DynamoDB.
+all 38 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ from app.models import (
     BrainItemUpsert,
     BrainSynthesisCommitRequest,
     CategoryRuleCreate,
+    DevJobActionRequest,
+    DevJobCreate,
     ExpenseCommitItem,
     ExpenseCommitRequest,
     ExpenseCreate,
@@ -38,7 +40,7 @@ from app.models import (
     TransferCreate,
     VaultSealUpsert,
 )
-from app.modules import brain, expenses, goals, portfolio, trackers, vault, wealth
+from app.modules import brain, dev_jobs, expenses, goals, portfolio, trackers, vault, wealth
 from app.modules.oauth import (
     DEFAULT_SCOPES,
     MCP_CORS_HEADERS,
@@ -68,7 +70,11 @@ SERVER_INSTRUCTIONS = (
     "the user's live holdings, and forwarded WhatsApp research notes/charts. When the user asks "
     "to synthesize/prune/organize their inbox or daily raw captures, call `brain_synthesis_inbox` "
     "first, follow its returned playbook to merge threads and update existing dossiers, and commit "
-    "all refined entries + archived raw IDs in one single `brain_commit_synthesis` call."
+    "all refined entries + archived raw IDs in one single `brain_commit_synthesis` call. "
+    "When the user asks to add a new feature, fix a bug, or inspect/approve an autonomous Arca "
+    "engineering build, use `request_arca_feature` (default `mode='plan_first'` for safety, or "
+    "`mode='auto_pr'` for small self-contained tweaks), `list_feature_requests` to check plans/PR "
+    "status, and `manage_feature_request` to approve plans or send revision feedback."
 )
 
 
@@ -125,7 +131,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (35 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (38 Remote Arca Tools) ─────────────────────────────────────
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -1179,6 +1185,140 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _write_annotations(idempotent=True),
     },
+    {
+        "name": "request_arca_feature",
+        "description": (
+            "Queue a new feature, UI improvement, MCP tool, or bug fix to be planned and "
+            "implemented autonomously for Arca by the configured worker runner (Mac Antigravity "
+            "CLI or future cloud/CI runner). Defaults to `mode='plan_first'` so the runner "
+            "drafts a plan for approval before opening a PR; use `mode='auto_pr'` for small "
+            "low-risk changes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short feature or fix title (3-180 chars)",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Detailed requirements, UX behavior, and technical context",
+                },
+                "rationale": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Why this feature matters and what user problem it solves",
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {"type": "string"},
+                    "description": "Concrete, verifiable acceptance criteria checklist",
+                },
+                "scope": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {
+                        "type": "string",
+                        "enum": ["backend", "frontend", "mcp", "infra", "docs", "worker"],
+                    },
+                    "description": "Affected layers of Arca",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["plan_first", "auto_pr"],
+                    "default": "plan_first",
+                    "description": (
+                        "'plan_first' stops for approval after planning; 'auto_pr' implements and "
+                        "opens a PR immediately"
+                    ),
+                },
+                "priority": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "default": "medium",
+                },
+                "allow_protected_paths": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Must remain false unless explicitly authorizing edits to auth/vault/OIDC"
+                    ),
+                },
+            },
+            "required": ["title", "description"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "list_feature_requests",
+        "description": (
+            "List queued, planning, awaiting-approval, building, or PR-open Arca feature jobs, "
+            "or pass `job_id` to inspect a single job's full Markdown plan, PR URL, revision "
+            "notes, and audit log."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional specific feature job ID (e.g. feat_abc123) for full detail"
+                    ),
+                },
+                "status": {
+                    "type": "string",
+                    "description": (
+                        "Optional comma-separated status filter (queued, planning, "
+                        "awaiting_approval, approved, building, pr_open, needs_revision, "
+                        "completed, failed, cancelled)"
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 20,
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "manage_feature_request",
+        "description": (
+            "Control an Arca feature job lifecycle: `approve` a plan to begin coding, "
+            "`request_revision` with feedback comment on a plan or open PR, `requeue` a failed "
+            "job, `cancel`, or mark `complete` after merging."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Feature job ID from list_feature_requests",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["approve", "request_revision", "cancel", "requeue", "complete"],
+                },
+                "comment": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Feedback or instructions (required for request_revision)",
+                },
+                "allow_protected_paths": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional explicit override to allow editing protected security files"
+                    ),
+                },
+            },
+            "required": ["job_id", "action"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
 ]
 
 
@@ -1800,6 +1940,56 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             source="gemini",
         )
         return brain.commit_synthesis(payload=commit_req, ctx=ctx)
+
+    if name == "request_arca_feature":
+        raw_scope = args.get("scope")
+        scope_list = (
+            [str(s) for s in raw_scope if str(s).strip()]
+            if isinstance(raw_scope, list) and raw_scope
+            else ["backend", "frontend"]
+        )
+        raw_ac = args.get("acceptance_criteria")
+        ac_list = [str(c) for c in raw_ac if str(c).strip()] if isinstance(raw_ac, list) else []
+        job_req = DevJobCreate(
+            title=str(args["title"]),
+            description=str(args["description"]),
+            rationale=str(args.get("rationale") or ""),
+            acceptance_criteria=ac_list,
+            scope=scope_list,  # type: ignore[arg-type]
+            mode=str(args.get("mode") or "plan_first"),  # type: ignore[arg-type]
+            priority=str(args.get("priority") or "medium"),  # type: ignore[arg-type]
+            allow_protected_paths=bool(args.get("allow_protected_paths", False)),
+            source="gemini",
+        )
+        return dev_jobs.create_dev_job(payload=job_req, ctx=ctx)
+
+    if name == "list_feature_requests":
+        job_id = str(args.get("job_id") or "").strip()
+        if job_id:
+            return dev_jobs.get_dev_job(job_id=job_id, ctx=ctx)
+        status_filter = str(args["status"]) if args.get("status") else None
+        limit = max(1, min(int(args.get("limit") or 20), 50))
+        return dev_jobs.list_dev_jobs(
+            status=status_filter,
+            limit=limit,
+            offset=0,
+            include_plan=False,
+            ctx=ctx,
+        )
+
+    if name == "manage_feature_request":
+        job_id = str(args["job_id"]).strip()
+        action_kwargs: dict[str, Any] = {
+            "action": str(args["action"]),
+            "comment": str(args.get("comment") or ""),
+        }
+        if args.get("allow_protected_paths") is not None:
+            action_kwargs["allow_protected_paths"] = bool(args["allow_protected_paths"])
+        return dev_jobs.act_on_dev_job(
+            job_id=job_id,
+            payload=DevJobActionRequest(**action_kwargs),
+            ctx=ctx,
+        )
 
     raise KeyError(f"Unknown tool: {name}")
 

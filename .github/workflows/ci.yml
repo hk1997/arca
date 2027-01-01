@@ -34,6 +34,61 @@ jobs:
       - name: Run unit tests (moto DynamoDB)
         run: uv run pytest -v
 
+  worker:
+    name: Feature Worker (Lint & Test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Run worker unit tests
+        run: uv run pytest -v
+
+      - name: Verify console entrypoint
+        run: uv run arca-worker --help
+
+  mcp:
+    name: Local MCP (Lint & Test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen || uv sync
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Run MCP unit tests
+        run: uv run pytest -v
+
   frontend:
     name: Frontend (Lint, Typecheck, Test, Build)
     runs-on: ubuntu-latest
