@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -46,16 +46,27 @@ class ArcaApiQueue:
         self._retry_backoff = max(0.0, float(retry_backoff_seconds))
         self._client = client
 
-    def _post(self, path: str, json_body: dict[str, Any]) -> dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         url = f"{self._api_url}/{path.lstrip('/')}"
         last_exc: Exception | None = None
         for attempt in range(self._max_retries):
             try:
                 if self._client is not None:
-                    resp = self._client.post(url, headers=self._headers, json=json_body)
+                    resp = self._client.request(
+                        method, url, headers=self._headers, params=params, json=json_body
+                    )
                 else:
                     with httpx.Client(timeout=self._timeout) as client:
-                        resp = client.post(url, headers=self._headers, json=json_body)
+                        resp = client.request(
+                            method, url, headers=self._headers, params=params, json=json_body
+                        )
             except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt + 1 < self._max_retries:
@@ -80,6 +91,9 @@ class ArcaApiQueue:
 
         assert last_exc is not None
         raise last_exc
+
+    def _post(self, path: str, json_body: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", path, json_body=json_body)
 
     def claim_next(
         self,
@@ -111,3 +125,48 @@ class ArcaApiQueue:
     def report_update(self, job_id: str, update: RunnerUpdate) -> dict[str, Any]:
         safe_id = quote(job_id.strip(), safe="")
         return self._post(f"/dev/jobs/{safe_id}/runner-update", update.to_payload())
+
+    def list_jobs(self, *, status: str | None = None, limit: int = 50) -> list[FeatureJob]:
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 100))}
+        if status:
+            params["status"] = status
+        data = self._request("GET", "/dev/jobs", params=params)
+        return [FeatureJob.from_dict(dict(row)) for row in (data.get("items") or [])]
+
+    def create_job(
+        self,
+        *,
+        title: str,
+        description: str,
+        mode: Literal["plan_first", "auto_pr"] = "plan_first",
+        target_repo: str = "hk1997/arca",
+        issue_url: str = "",
+        issue_number: int | None = None,
+        source: Literal["gemini", "cli", "mcp", "web", "github"] = "github",
+    ) -> FeatureJob:
+        payload: dict[str, Any] = {
+            "title": title,
+            "description": description,
+            "mode": mode,
+            "target_repo": target_repo,
+            "source": source,
+        }
+        if issue_url:
+            payload["issue_url"] = issue_url
+        if issue_number is not None:
+            payload["issue_number"] = issue_number
+        data = self._post("/dev/jobs", payload)
+        return FeatureJob.from_dict(data)
+
+    def apply_action(
+        self,
+        job_id: str,
+        *,
+        action: Literal["approve", "request_revision", "cancel", "requeue", "complete"],
+        comment: str = "",
+    ) -> dict[str, Any]:
+        safe_id = quote(job_id.strip(), safe="")
+        return self._post(
+            f"/dev/jobs/{safe_id}/action",
+            {"action": action, "comment": comment},
+        )

@@ -12,8 +12,9 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from arca_worker.executors.agy_cli import AgyCliExecutor, DryRunExecutor
-from arca_worker.interfaces import AgentExecutor
+from arca_worker.interfaces import AgentExecutor, IssueTracker
 from arca_worker.publishers.github_cli import GitHubCliPublisher
+from arca_worker.publishers.github_issues import GitHubIssueTracker
 from arca_worker.queues.arca_api import DEFAULT_API_URL, ArcaApiQueue
 from arca_worker.runner import FeatureWorker
 
@@ -81,10 +82,23 @@ def _build_worker(args: argparse.Namespace) -> FeatureWorker:
         repo_path=repo_path,
         keep_worktrees=args.keep_worktrees,
     )
+    issue_tracker: IssueTracker | None = None
+    if not args.no_github_issues and args.executor != "dry_run":
+        raw_authors = args.github_allowed_authors or _get_cfg(
+            "ARCA_GITHUB_ALLOWED_AUTHORS", file_env
+        )
+        allowed = (
+            {a.strip().lower() for a in raw_authors.split(",") if a.strip()}
+            if raw_authors
+            else None
+        )
+        issue_tracker = GitHubIssueTracker(allowed_authors=allowed)
+
     return FeatureWorker(
         queue=queue,
         executor=executor,
         publisher=publisher,
+        issue_tracker=issue_tracker,
         runner_id=runner_id,
         target_repo=args.target_repo,
         lease_seconds=args.lease_seconds,
@@ -197,6 +211,10 @@ def _collect_forwarded_args(args: argparse.Namespace) -> list[str]:
         extra.extend(["--timeout-seconds", str(args.timeout_seconds)])
     if args.keep_worktrees:
         extra.append("--keep-worktrees")
+    if args.no_github_issues:
+        extra.append("--no-github-issues")
+    if args.github_allowed_authors:
+        extra.extend(["--github-allowed-authors", args.github_allowed_authors])
     return extra
 
 
@@ -287,6 +305,16 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--lease-seconds", type=int, default=1800)
     common.add_argument("--timeout-seconds", type=int, default=1200)
     common.add_argument("--keep-worktrees", action="store_true")
+    common.add_argument(
+        "--no-github-issues",
+        action="store_true",
+        help="Disable GitHub Issue plan notifications and /approve slash-command polling",
+    )
+    common.add_argument(
+        "--github-allowed-authors",
+        default="",
+        help="Comma-separated GitHub usernames allowed to trigger /approve or agent-feature issues",
+    )
     common.add_argument("--verbose", action="store_true")
 
     sub = parser.add_subparsers(dest="command", required=True)

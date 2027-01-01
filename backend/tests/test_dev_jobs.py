@@ -11,7 +11,23 @@ from app.db import delete_item, get_item, put_item
 
 
 def test_dev_job_plan_first_full_lifecycle(client: TestClient) -> None:
-    # 1. Queue a new plan_first feature job
+    # 1. Queue a new plan_first feature job (verifying optional issue_url/issue_number fields too)
+    gh_res = client.post(
+        "/api/v1/dev/jobs",
+        json={
+            "title": "Direct GitHub issue job",
+            "description": "Ingested from GitHub issue #12.",
+            "source": "github",
+            "issue_url": "https://github.com/hk1997/arca/issues/12",
+            "issue_number": 12,
+        },
+    )
+    assert gh_res.status_code == 201
+    assert gh_res.json()["issue_number"] == 12
+    assert gh_res.json()["source"] == "github"
+    # Cancel it so the rest of this test focuses on the primary job
+    client.post(f"/api/v1/dev/jobs/{gh_res.json()['id']}/action", json={"action": "cancel"})
+
     create_res = client.post(
         "/api/v1/dev/jobs",
         json={

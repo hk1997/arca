@@ -9,6 +9,14 @@ Pluggable autonomous feature execution engine for **Arca**. Runs on your Mac at 
 | `JobQueue` | `ArcaApiQueue` (`/api/key/v1/dev/jobs/*`) | `GitHubIssueQueue`, SQS |
 | `AgentExecutor` | `AgyCliExecutor` (`agy -p --sandbox`) | `--executor agy_remote` (`agy --remote-agent`), `GeminiCliExecutor` (GH Actions) |
 | `VcsPublisher` | `GitHubCliPublisher` (isolated `git worktree` + `gh pr`) | GitHub REST/GraphQL API publisher |
+| `IssueTracker` | `GitHubIssueTracker` (`gh issue` notifications + `/approve` / `/revise` / `/cancel`) | Linear, Jira, Slack |
+
+## GitHub Issue Approval Workflow (Enabled by Default)
+
+- Trigger from **Gemini App** (`request_arca_feature`) **or** open a GitHub Issue directly with the `agent-feature` label (add `auto-pr` label to skip plan approval).
+- When planning finishes, the worker creates/updates a GitHub Issue with the full Markdown plan + `awaiting-approval` label so GitHub Mobile sends you an instant push notification.
+- Reply on the issue with `/approve`, `/revise <feedback>`, or `/cancel` (strictly restricted to the repo owner / `--github-allowed-authors`).
+- When the PR opens, it automatically includes `Closes #<issue_number>` and posts the PR link back onto the issue.
 
 ## Quickstart (Mac)
 

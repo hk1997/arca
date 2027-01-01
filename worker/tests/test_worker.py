@@ -55,6 +55,15 @@ class FakeQueue:
         self.updates.append((job_id, update))
         return {"id": job_id, "status": update.status}
 
+    def list_jobs(self, *, status: str | None = None, limit: int = 50) -> list[FeatureJob]:
+        return []
+
+    def create_job(self, **kwargs: Any) -> FeatureJob:
+        return FeatureJob(id="feat_fake", title=kwargs["title"], description=kwargs["description"])
+
+    def apply_action(self, job_id: str, *, action: str, comment: str = "") -> dict[str, Any]:
+        return {"id": job_id, "action": action}
+
 
 class FakeExecutor:
     def __init__(
