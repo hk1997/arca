@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 33 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 35 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,7 +255,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 33
+    assert len(tools) == 35
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_daily_snapshot"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_tracked_portfolios"]["annotations"]["readOnlyHint"] is True
@@ -275,6 +275,17 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     assert tool_map["brain_upsert"]["annotations"]["readOnlyHint"] is False
     assert tool_map["delete_expense"]["annotations"]["destructiveHint"] is True
     assert tool_map["brain_delete"]["annotations"]["destructiveHint"] is True
+    assert tool_map["delete_trade"]["annotations"]["destructiveHint"] is True
+    assert tool_map["delete_trade"]["annotations"]["idempotentHint"] is True
+    assert tool_map["delete_trade"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["move_trade"]["annotations"]["destructiveHint"] is False
+    assert tool_map["move_trade"]["annotations"]["idempotentHint"] is False
+    assert tool_map["move_trade"]["annotations"]["readOnlyHint"] is False
+    assert "external_id" in tool_map["record_trade"]["inputSchema"]["properties"]
+    assert (
+        "external_id"
+        in tool_map["record_trade"]["inputSchema"]["properties"]["trades"]["items"]["properties"]
+    )
 
     # Call get_net_worth
     nw_res = client.post(

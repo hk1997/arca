@@ -145,10 +145,22 @@ class ManualTradeCreate(BaseModel):
     total: float = Field(default=0.0, ge=0)
     currency: CurrencyCode = "USD"
     executed_at: str | None = None
+    external_id: str | None = Field(default=None, max_length=128)
 
 
 class ManualTradeBulkRequest(BaseModel):
     trades: list[ManualTradeCreate] = Field(min_length=1, max_length=100)
+
+
+class TradeDeleteRequest(BaseModel):
+    trade_id: str | None = None
+    trade_ids: list[str] | None = Field(default=None, min_length=1, max_length=50)
+
+
+class TradeMoveRequest(BaseModel):
+    source_portfolio_id: str = Field(min_length=1)
+    target_portfolio_id: str = Field(min_length=1)
+    trade_ids: list[str] = Field(min_length=1, max_length=50)
 
 
 # ── Goals & Automations ───────────────────────────────────────────────────────
