@@ -179,9 +179,14 @@ def test_agy_cli_command_modes_and_subprocess_handling(monkeypatch: pytest.Monke
     plan_cmd = local_exec.build_command(prompt="plan it", phase="plan", timeout_seconds=600)
     assert local_exec.executor_kind == "agy_local"
     assert local_exec.requires_local_worktree is True
-    assert "--mode" in plan_cmd and "plan" in plan_cmd
+    assert "--dangerously-skip-permissions" in plan_cmd
     assert "--sandbox" in plan_cmd
     assert "--remote-agent" not in plan_cmd
+
+    strict_exec = AgyCliExecutor(agy_bin="agy", sandbox=True, skip_permissions=False)
+    strict_plan_cmd = strict_exec.build_command(prompt="plan", phase="plan", timeout_seconds=600)
+    assert "--mode" in strict_plan_cmd and "plan" in strict_plan_cmd
+    assert "--dangerously-skip-permissions" not in strict_plan_cmd
 
     remote_exec = AgyCliExecutor(
         agy_bin="agy",
@@ -214,6 +219,30 @@ def test_agy_cli_command_modes_and_subprocess_handling(monkeypatch: pytest.Monke
     assert res.output_text == "## Plan\nDone"
     assert "ARCA_API_KEY" not in captured_env
 
+    # Regression: denied_actions with empty response MUST fail and NEVER dump raw JSON as plan
+    def fake_denied(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps(
+                {
+                    "conversation_id": "abc",
+                    "status": "SUCCESS",
+                    "response": "",
+                    "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_denied)
+    denied_res = local_exec.run(
+        worktree_path=Path("/tmp"), prompt="hi", phase="plan", timeout_seconds=60
+    )
+    assert denied_res.ok is False
+    assert denied_res.output_text == ""
+    assert "Bash" in denied_res.stderr
+
     # TimeoutExpired with bytes stdout decodes safely
     def fake_timeout(*_args: Any, **_kwargs: Any) -> None:
         raise subprocess.TimeoutExpired(cmd=["agy"], timeout=60, output=b"partial output")
@@ -226,11 +255,20 @@ def test_agy_cli_command_modes_and_subprocess_handling(monkeypatch: pytest.Monke
     assert t_res.exit_code == 124
     assert t_res.output_text == "partial output"
 
-    # Structured is_error=true returns ok=False even on rc=0
-    text, meta, is_err = _extract_agy_text(json.dumps({"result": "quota hit", "is_error": True}))
+    # Structured is_error / status=ERROR returns ok=False even on rc=0
+    text, meta, is_err, _detail = _extract_agy_text(
+        json.dumps({"result": "quota hit", "is_error": True})
+    )
     assert text == "quota hit"
     assert is_err is True
     assert meta["is_error"] is True
+
+    err_text, _err_meta, err_flag, err_detail = _extract_agy_text(
+        json.dumps({"status": "ERROR", "response": "", "error": "invalid model"})
+    )
+    assert err_text == ""
+    assert err_flag is True
+    assert "invalid model" in err_detail
 
     # DryRunExecutor
     dry = DryRunExecutor().run(
