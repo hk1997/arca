@@ -211,3 +211,35 @@ def test_publish_build_and_revise_lifecycle_against_bare_repo(
     )
     with pytest.raises(RuntimeError):
         pub.prepare_worktree(bad_job, phase="revise")
+
+
+def test_helper_frontend_node_modules_symlink_does_not_trip_guardrail(
+    git_sandbox: tuple[Path, Path, Path],
+) -> None:
+    _, repo, worktrees = git_sandbox
+    # Simulate trailing-slash .gitignore + existing local frontend/node_modules directory
+    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    (repo / "frontend").mkdir()
+    (repo / "frontend" / "package.json").write_text('{"name":"ui"}\n', encoding="utf-8")
+    _git(["add", ".gitignore", "frontend/package.json"], cwd=repo)
+    _git(["commit", "-m", "add frontend"], cwd=repo)
+    _git(["push", "origin", "main"], cwd=repo)
+    (repo / "frontend" / "node_modules" / "pkg").mkdir(parents=True)
+
+    pub = GitHubCliPublisher(repo_path=repo, worktrees_dir=worktrees)
+    job = FeatureJob(id="feat_nm1", title="UI tweak", description="Edit frontend")
+    handle = pub.prepare_worktree(job, phase="build")
+    try:
+        assert (handle.path / "frontend" / "node_modules").is_symlink()
+        (handle.path / "frontend" / "package.json").write_text('{"name":"ui2"}\n', encoding="utf-8")
+        changed = pub.list_changed_files(handle, base_branch="main")
+        assert changed == ["frontend/package.json"]
+        assert find_unsafe_symlinks(handle.path, changed) == []
+        assert not (handle.path / "frontend" / "node_modules").exists()
+
+        # A malicious symlink at the same path pointing elsewhere MUST still be caught!
+        os.symlink("/etc/hosts", handle.path / "frontend" / "evil_link")
+        changed2 = pub.list_changed_files(handle, base_branch="main")
+        assert any("evil_link" in v for v in find_unsafe_symlinks(handle.path, changed2))
+    finally:
+        pub.cleanup_worktree(handle)

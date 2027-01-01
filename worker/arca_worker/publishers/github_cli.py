@@ -97,15 +97,47 @@ class GitHubCliPublisher:
             )
         return proc.stdout.strip()
 
+    def _ensure_local_exclude(self, pattern: str) -> None:
+        """Ensure pattern is in the repo's local .git/info/exclude (never committed)."""
+        try:
+            common_dir = self._git(["rev-parse", "--git-common-dir"])
+            exclude_path = (self._repo_path / common_dir / "info" / "exclude").resolve()
+            exclude_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = (
+                exclude_path.read_text(encoding="utf-8").splitlines()
+                if exclude_path.is_file()
+                else []
+            )
+            if pattern not in existing:
+                with exclude_path.open("a", encoding="utf-8") as fh:
+                    if existing and existing[-1].strip():
+                        fh.write("\n")
+                    fh.write(f"{pattern}\n")
+        except (OSError, RuntimeError):
+            pass
+
     def _link_local_frontend_deps(self, worktree_path: Path) -> None:
         """Reuse local gitignored frontend/node_modules if present so `make lint/test` works."""
         src_modules = self._repo_path / "frontend" / "node_modules"
         dst_modules = worktree_path / "frontend" / "node_modules"
         if src_modules.is_dir() and dst_modules.parent.is_dir() and not dst_modules.exists():
+            self._ensure_local_exclude("frontend/node_modules")
             try:
                 os.symlink(src_modules, dst_modules)
             except OSError:
                 pass
+
+    def _unlink_helper_frontend_deps(self, worktree_path: Path) -> None:
+        """Remove ONLY our own helper symlink to repo/frontend/node_modules (never agent links)."""
+        src_modules = (self._repo_path / "frontend" / "node_modules").resolve()
+        dst_modules = worktree_path / "frontend" / "node_modules"
+        if not dst_modules.is_symlink():
+            return
+        try:
+            if dst_modules.resolve(strict=False) == src_modules:
+                dst_modules.unlink()
+        except OSError:
+            pass
 
     def prepare_worktree(self, job: FeatureJob, *, phase: PhaseKind) -> WorktreeHandle:
         safe_job_id = _validate_job_id(job.id)
@@ -167,6 +199,7 @@ class GitHubCliPublisher:
 
     def list_changed_files(self, handle: WorktreeHandle, *, base_branch: str) -> list[str]:
         """Fail-closed detection of all committed, staged, unstaged, renamed & untracked paths."""
+        self._unlink_helper_frontend_deps(handle.path)
         safe_base = _validate_ref(base_branch, label="base_branch")
         raw_outputs = [
             # Committed diffs vs base branch (no-renames reports BOTH delete + add paths)
@@ -245,9 +278,7 @@ class GitHubCliPublisher:
     ) -> PublishedPR:
         base_branch = _validate_ref(job.base_branch, label="base_branch")
         # Remove helper symlink before staging so it can never be committed
-        dst_modules = handle.path / "frontend" / "node_modules"
-        if dst_modules.is_symlink():
-            dst_modules.unlink()
+        self._unlink_helper_frontend_deps(handle.path)
 
         porcelain = self._git_raw(["status", "--porcelain"], cwd=handle.path, check=True)
         if porcelain.strip():
