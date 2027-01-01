@@ -11,6 +11,7 @@ from app.modules import (
     auth,
     automations,
     brain,
+    dev_jobs,
     expenses,
     goals,
     mcp_remote,
@@ -67,6 +68,7 @@ def create_app() -> FastAPI:
     app.include_router(vault.router)
     app.include_router(whatsapp.router)
     app.include_router(trackers.router)
+    app.include_router(dev_jobs.router)
 
     return app
 

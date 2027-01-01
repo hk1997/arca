@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 CurrencyCode = Literal["GBP", "USD", "INR", "EUR"]
 AccountClass = Literal[
@@ -296,3 +296,83 @@ class VaultSealUpsert(BaseModel):
 
 class VaultSealBulkRequest(BaseModel):
     items: list[VaultSealUpsert] = Field(min_length=1, max_length=50)
+
+
+# ── Autonomous Feature Dev Jobs (Runner-Agnostic Control Plane) ──────────────
+DevJobStatus = Literal[
+    "queued",
+    "planning",
+    "awaiting_approval",
+    "approved",
+    "building",
+    "pr_open",
+    "needs_revision",
+    "completed",
+    "failed",
+    "cancelled",
+]
+DevJobMode = Literal["plan_first", "auto_pr"]
+DevJobScope = Literal["backend", "frontend", "mcp", "infra", "docs", "worker"]
+DevJobPriority = Literal["low", "medium", "high"]
+DevJobExecutorKind = Literal["agy_local", "agy_remote", "github_actions", "custom"]
+DevJobAction = Literal["approve", "request_revision", "cancel", "requeue", "complete"]
+
+
+class DevJobCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=180)
+    description: str = Field(min_length=5, max_length=8000)
+    rationale: str = Field(default="", max_length=2000)
+    acceptance_criteria: list[str] = Field(default_factory=list, max_length=20)
+    scope: list[DevJobScope] = Field(default_factory=lambda: ["backend", "frontend"], max_length=6)
+    mode: DevJobMode = "plan_first"
+    priority: DevJobPriority = "medium"
+    target_repo: str = Field(default="hk1997/arca", min_length=3, max_length=120)
+    base_branch: str = Field(default="main", min_length=1, max_length=80)
+    allow_protected_paths: bool = False
+    source: Literal["gemini", "cli", "mcp", "web"] = "gemini"
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+    @field_validator("title", "description", mode="before")
+    @classmethod
+    def _strip_required_text(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class DevJobActionRequest(BaseModel):
+    action: DevJobAction
+    comment: str = Field(default="", max_length=4000)
+    allow_protected_paths: bool | None = None
+
+
+class DevJobClaimRequest(BaseModel):
+    runner_id: str = Field(min_length=2, max_length=120)
+    executor_kind: DevJobExecutorKind = "agy_local"
+    lease_seconds: int = Field(default=1800, ge=60, le=7200)
+    target_repo: str = Field(default="hk1997/arca", min_length=3, max_length=120)
+
+    @field_validator("runner_id", "target_repo", mode="before")
+    @classmethod
+    def _strip_claim_fields(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class DevJobRunnerUpdate(BaseModel):
+    runner_id: str = Field(min_length=2, max_length=120)
+    status: Literal["planning", "awaiting_approval", "building", "pr_open", "failed"]
+    summary: str = Field(default="", max_length=1000)
+    plan_markdown: str | None = Field(default=None, max_length=24000)
+    branch_name: str | None = Field(default=None, max_length=160)
+    pr_url: str | None = Field(default=None, max_length=500)
+    pr_number: int | None = Field(default=None, ge=1)
+    issue_url: str | None = Field(default=None, max_length=500)
+    issue_number: int | None = Field(default=None, ge=1)
+    blocked_paths: list[str] | None = Field(default=None, max_length=50)
+    error: str | None = Field(default=None, max_length=4000)
+    extend_lease_seconds: int | None = Field(default=None, ge=60, le=7200)
+    artifacts: dict[str, object] | None = None
+
+    @field_validator("runner_id", mode="before")
+    @classmethod
+    def _strip_runner_id(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+

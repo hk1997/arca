@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 35 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 38 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,8 +255,11 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 35
+    assert len(tools) == 38
     tool_map = {t["name"]: t for t in tools}
+    assert tool_map["request_arca_feature"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["list_feature_requests"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["manage_feature_request"]["annotations"]["readOnlyHint"] is False
     assert tool_map["get_daily_snapshot"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_tracked_portfolios"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_research_brief"]["annotations"]["readOnlyHint"] is True
@@ -636,3 +639,34 @@ def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
     assert port["id"].startswith("port_")
     assert port["name"] == "Vanguard SIPP"
     assert port["broker"] == "Vanguard"
+
+    # 8. request_arca_feature + list_feature_requests + manage_feature_request via MCP
+    feat = call_tool(
+        14,
+        "request_arca_feature",
+        {
+            "title": "Add dividend calendar view",
+            "description": "Show upcoming dividends by month on InvestView.",
+            "rationale": "Plan passive cashflow.",
+            "acceptance_criteria": ["Monthly dividend bar chart renders"],
+            "scope": ["backend", "frontend"],
+            "mode": "plan_first",
+        },
+    )
+    assert feat["id"].startswith("feat_")
+    assert feat["status"] == "queued"
+
+    feats_list = call_tool(15, "list_feature_requests", {"status": "queued"})
+    assert feats_list["total"] == 1
+    assert feats_list["items"][0]["id"] == feat["id"]
+
+    approved = call_tool(
+        16,
+        "manage_feature_request",
+        {"job_id": feat["id"], "action": "approve", "comment": "Ship it"},
+    )
+    assert approved["status"] == "approved"
+
+    detail = call_tool(17, "list_feature_requests", {"job_id": feat["id"]})
+    assert detail["id"] == feat["id"]
+    assert detail["status"] == "approved"

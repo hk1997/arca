@@ -82,6 +82,32 @@ def put_item(item: dict[str, Any]) -> dict[str, Any]:
     return from_ddb(item)
 
 
+def put_item_conditional(
+    item: dict[str, Any],
+    *,
+    condition_expression: str,
+    expression_attribute_names: dict[str, str] | None = None,
+    expression_attribute_values: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Write item only if ConditionExpression succeeds; return None on ConditionalCheckFailed."""
+    table = get_table()
+    kwargs: dict[str, Any] = {
+        "Item": to_ddb(item),
+        "ConditionExpression": condition_expression,
+    }
+    if expression_attribute_names:
+        kwargs["ExpressionAttributeNames"] = expression_attribute_names
+    if expression_attribute_values:
+        kwargs["ExpressionAttributeValues"] = to_ddb(expression_attribute_values)
+    try:
+        table.put_item(**kwargs)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+    return from_ddb(item)
+
+
 def get_item(pk: str, sk: str) -> dict[str, Any] | None:
     table = get_table()
     resp = table.get_item(Key={"pk": pk, "sk": sk})
