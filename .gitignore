@@ -24,7 +24,7 @@ dist/
 build/
 
 # Node / Frontend
-node_modules/
+node_modules
 frontend/dist/
 .vite/
 *.local
