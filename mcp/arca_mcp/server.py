@@ -37,7 +37,9 @@ mcp = FastMCP(
         "Arca is the user's household personal finance, wealth, and Second Brain OS (UK/India/US/EU "
         "multi-currency: GBP, USD, INR, EUR). Prefer `get_daily_snapshot` for a 1-call overview of "
         "net worth, spend, pinned memories, open todos, and workout streaks. Prefer batch writes: "
-        "`log_expenses_bulk`, `brain_upsert(items=[...])`, and `vault_upsert(items=[...])`. "
+        "`log_expenses_bulk` (supports negative amounts or `is_refund=true` / `entry_type='credit'` "
+        "for refunds), `update_expense(items=[...])`, `delete_expense(expense_ids=[...])`, "
+        "`brain_upsert(items=[...])`, and `vault_upsert(items=[...])`. "
         "Vault tools are strictly write-only sealed boxes and can never read back passwords. "
         "Use `request_arca_feature`, `list_feature_requests`, and `manage_feature_request` to "
         "queue, inspect, approve, or iterate on autonomous Arca code changes."
@@ -112,6 +114,7 @@ def get_daily_snapshot(
     nw = get_net_worth(scope=scope, currency=currency)
     exp = list_expenses(month=target_month, scope=scope, limit=100)
     brief = brain_briefing(scope=scope)
+    indiv_gbp = round(exp["total_gbp"] - exp["joint_gbp"], 2)
     return {
         "scope": scope,
         "currency": currency,
@@ -121,8 +124,10 @@ def get_daily_snapshot(
             "month": target_month,
             "count": exp["count"],
             "total_gbp": exp["total_gbp"],
+            "gross_spend_gbp": exp["gross_spend_gbp"],
+            "refunds_gbp": exp["refunds_gbp"],
             "joint_gbp": exp["joint_gbp"],
-            "individual_gbp": round(exp["total_gbp"] - exp["joint_gbp"], 2),
+            "individual_gbp": 0.0 if indiv_gbp == 0.0 else indiv_gbp,
             "by_category_gbp": exp["by_category_gbp"],
         },
         "brain": brief,
@@ -309,7 +314,7 @@ def list_expenses(
     category: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """List expenses (optionally filtered by YYYY-MM month and category) with category totals."""
+    """List expenses and refunds (optionally filtered by YYYY-MM month and category) with net totals."""
     params: dict[str, Any] = {"scope": scope}
     if month:
         params["month"] = month
@@ -318,18 +323,29 @@ def list_expenses(
         rows = [r for r in rows if str(r.get("category", "")).lower() == category.lower()]
     by_cat: dict[str, float] = {}
     total_gbp = 0.0
+    gross_spend_gbp = 0.0
+    refunds_gbp = 0.0
     joint_gbp = 0.0
     for r in rows:
         amt = float(r.get("amount_gbp", r.get("amount", 0.0)))
         total_gbp += amt
+        if amt > 0:
+            gross_spend_gbp += amt
+        elif amt < 0:
+            refunds_gbp += abs(amt)
         if r.get("is_joint"):
             joint_gbp += amt
         c = str(r.get("category", "Uncategorized"))
-        by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+        cat_val = round(by_cat.get(c, 0.0) + amt, 2)
+        by_cat[c] = 0.0 if cat_val == 0.0 else cat_val
+    net_total = round(total_gbp, 2)
+    net_joint = round(joint_gbp, 2)
     return {
         "count": len(rows),
-        "total_gbp": round(total_gbp, 2),
-        "joint_gbp": round(joint_gbp, 2),
+        "total_gbp": 0.0 if net_total == 0.0 else net_total,
+        "gross_spend_gbp": round(gross_spend_gbp, 2),
+        "refunds_gbp": round(refunds_gbp, 2),
+        "joint_gbp": 0.0 if net_joint == 0.0 else net_joint,
         "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
         "items": rows[: max(1, min(limit, 100))],
     }
@@ -343,15 +359,20 @@ def add_expense(
     currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
     is_joint: bool = True,
     date: str | None = None,
+    is_refund: bool = False,
+    entry_type: Literal["expense", "credit", "refund"] | None = None,
 ) -> dict[str, Any]:
-    """Log a new household or personal expense into Arca."""
+    """Log a new household or personal expense — or a refund/credit (negative amount or is_refund=True)."""
     payload: dict[str, Any] = {
         "merchant": merchant,
         "amount": amount,
         "category": category,
         "currency": currency,
         "is_joint": is_joint,
+        "is_refund": is_refund,
     }
+    if entry_type is not None:
+        payload["entry_type"] = entry_type
     if date:
         payload["date"] = date
     return _request("POST", "/expenses", json_body=payload)
@@ -359,35 +380,49 @@ def add_expense(
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def log_expenses_bulk(items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Batch-log multiple expenses in one call with dedup and auto-categorization rules.
+    """Batch-log multiple expenses and refunds/credits in one call with dedup and auto-categorization.
 
-    Each item: {merchant, amount, date?, category?, currency?, is_joint?}.
+    Each item: {merchant, amount, date?, category?, currency?, is_joint?, is_refund?, entry_type?}.
     """
     today = datetime.now(UTC).strftime("%Y-%m-%d")
-    normalized = [
-        {
+    normalized = []
+    for entry in items:
+        row: dict[str, Any] = {
             "date": str(entry.get("date") or today),
             "merchant": str(entry["merchant"]).strip(),
             "amount": float(entry["amount"]),
             "currency": str(entry.get("currency") or "GBP"),
             "category": str(entry.get("category") or "Uncategorized").strip() or "Uncategorized",
             "is_joint": bool(entry.get("is_joint", True)),
+            "is_refund": bool(entry.get("is_refund", False)),
         }
-        for entry in items
-    ]
+        if entry.get("entry_type") is not None:
+            row["entry_type"] = str(entry["entry_type"])
+        normalized.append(row)
     return _request("POST", "/expenses/commit", json_body={"items": normalized})
 
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 def update_expense(
-    expense_id: str,
+    expense_id: str | None = None,
+    items: list[dict[str, Any]] | None = None,
     merchant: str | None = None,
     category: str | None = None,
     amount: float | None = None,
     is_joint: bool | None = None,
+    is_refund: bool | None = None,
+    entry_type: Literal["expense", "credit", "refund"] | None = None,
     save_rule: bool = False,
 ) -> dict[str, Any]:
-    """Edit or recategorize an existing expense (optionally saving a regex rule)."""
+    """Edit/recategorize one expense (`expense_id`) OR 1-50 expenses (`items=[...]`) in one call."""
+    if items is not None:
+        if not items or len(items) > 50:
+            raise ValueError("items must contain 1 to 50 entries")
+        return _request("PATCH", "/expenses/batch", json_body={"items": items})
+
+    clean_id = (expense_id or "").strip()
+    if not clean_id:
+        raise ValueError("Provide expense_id or a non-empty items list (1-50 entries)")
     payload: dict[str, Any] = {"save_rule": save_rule}
     if merchant is not None:
         payload["merchant"] = merchant
@@ -397,13 +432,30 @@ def update_expense(
         payload["amount"] = amount
     if is_joint is not None:
         payload["is_joint"] = is_joint
-    return _request("PATCH", f"/expenses/{expense_id}", json_body=payload)
+    if is_refund is not None:
+        payload["is_refund"] = is_refund
+    if entry_type is not None:
+        payload["entry_type"] = entry_type
+    return _request("PATCH", f"/expenses/{quote(clean_id, safe='')}", json_body=payload)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
-def delete_expense(expense_id: str) -> dict[str, Any]:
-    """Delete an expense by expense_id."""
-    return _request("DELETE", f"/expenses/{expense_id}")
+def delete_expense(
+    expense_id: str | None = None,
+    expense_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Delete one expense (`expense_id`) or 1-50 expenses (`expense_ids`) idempotently."""
+    clean_single = (expense_id or "").strip()
+    if not clean_single and not expense_ids:
+        raise ValueError("Provide expense_id or a non-empty expense_ids list (1-50 IDs)")
+    if expense_ids is not None and (not expense_ids or len(expense_ids) > 50):
+        raise ValueError("expense_ids must contain 1 to 50 IDs")
+    payload: dict[str, Any] = {}
+    if clean_single:
+        payload["expense_id"] = clean_single
+    if expense_ids is not None:
+        payload["expense_ids"] = expense_ids
+    return _request("POST", "/expenses/delete", json_body=payload)
 
 
 @mcp.tool(annotations=RO_ANNOTATIONS)

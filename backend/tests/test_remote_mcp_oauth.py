@@ -277,6 +277,24 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     assert tool_map["log_expenses_bulk"]["annotations"]["readOnlyHint"] is False
     assert tool_map["brain_upsert"]["annotations"]["readOnlyHint"] is False
     assert tool_map["delete_expense"]["annotations"]["destructiveHint"] is True
+    assert tool_map["delete_expense"]["annotations"]["idempotentHint"] is True
+    assert "expense_ids" in tool_map["delete_expense"]["inputSchema"]["properties"]
+    assert "required" not in tool_map["delete_expense"]["inputSchema"]
+    update_props = tool_map["update_expense"]["inputSchema"]["properties"]
+    assert "items" in update_props
+    assert "is_refund" in update_props
+    assert "entry_type" in update_props
+    assert "required" not in tool_map["update_expense"]["inputSchema"]
+    assert "exclusiveMinimum" not in update_props["amount"]
+    assert "is_refund" in tool_map["add_expense"]["inputSchema"]["properties"]
+    assert "entry_type" in tool_map["add_expense"]["inputSchema"]["properties"]
+    assert "exclusiveMinimum" not in tool_map["add_expense"]["inputSchema"]["properties"]["amount"]
+    bulk_item_props = tool_map["log_expenses_bulk"]["inputSchema"]["properties"]["items"]["items"][
+        "properties"
+    ]
+    assert "is_refund" in bulk_item_props
+    assert "entry_type" in bulk_item_props
+    assert "exclusiveMinimum" not in bulk_item_props["amount"]
     assert tool_map["brain_delete"]["annotations"]["destructiveHint"] is True
     assert tool_map["delete_trade"]["annotations"]["destructiveHint"] is True
     assert tool_map["delete_trade"]["annotations"]["idempotentHint"] is True

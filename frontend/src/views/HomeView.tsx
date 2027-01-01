@@ -169,7 +169,9 @@ export function HomeView() {
     'GBP',
     currency,
   )
-  const jointPct = totalSpend > 0 ? Math.round((jointSpend / totalSpend) * 100) : 0
+  const rawJointPct = totalSpend > 0 ? Math.round((jointSpend / totalSpend) * 100) : 0
+  const jointPct = Math.max(0, Math.min(100, rawJointPct))
+  const personalPct = totalSpend > 0 ? Math.max(0, Math.min(100, 100 - jointPct)) : 0
   const uncategorizedCount = expenses.filter((e) => e.uncategorized).length
   const topGoal = goals[0] ?? null
   const topGoalCurrentGbp = topGoal ? (topGoal.effectiveCurrentGbp ?? topGoal.currentGbp) : 0
@@ -474,7 +476,7 @@ export function HomeView() {
           </div>
           <div className="mt-2 flex justify-between text-xs text-[#98a4b5]">
             <span>Joint · {jointPct}%</span>
-            <span>Personal · {100 - jointPct}%</span>
+            <span>Personal · {personalPct}%</span>
           </div>
         </section>
 

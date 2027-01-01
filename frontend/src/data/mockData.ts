@@ -195,6 +195,8 @@ export interface ExpenseItem {
   category: string
   amountGbp: number
   isJoint: boolean
+  isRefund?: boolean
+  entryType?: 'expense' | 'credit'
   owner: 'me' | 'partner'
   ownerName?: string
   uncategorized?: boolean

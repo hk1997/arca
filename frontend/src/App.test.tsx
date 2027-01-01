@@ -51,6 +51,31 @@ describe('Arca Interactive Mock', () => {
     expect(screen.getByText('Blue Bottle Coffee')).toBeInTheDocument()
   })
 
+  it('logs a refund via Quick Add, renders Refund badge, and subtracts from net spend', () => {
+    render(<App />)
+
+    // First log a £100 expense in Travel so current month exists cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Quick add entry' }))
+    fireEvent.change(screen.getByLabelText(/Amount/i), { target: { value: '100' } })
+    fireEvent.change(screen.getByLabelText(/Merchant/i), { target: { value: 'British Airways' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Expense' }))
+
+    // Now log a £35 refund in the same category via the Refund / Credit toggle
+    fireEvent.click(screen.getByRole('button', { name: 'Quick add entry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refund / Credit' }))
+    fireEvent.change(screen.getByLabelText(/Refund Amount/i), { target: { value: '35' } })
+    fireEvent.change(screen.getByLabelText(/Merchant/i), { target: { value: 'BA Seat Refund' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Refund' }))
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Spend' })[0])
+    expect(screen.getByText('BA Seat Refund')).toBeInTheDocument()
+    expect(screen.getByText('Refund')).toBeInTheDocument()
+    expect(screen.getByText('-£35')).toBeInTheDocument()
+    // Net month total & joint total should both be £100 - £35 = £65
+    expect(screen.getAllByText('£65').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('£65 · 100%')).toBeInTheDocument()
+  })
+
   it('opens Quick Add directly in Transfer mode from Wealth and links portfolios in Hub goals', () => {
     window.history.replaceState({}, '', '/?tab=wealth')
     render(<App />)

@@ -81,6 +81,128 @@ def test_remote_and_local_mcp_feature_tool_parity() -> None:
     remote_file = Path(__file__).resolve().parents[2] / "backend/app/modules/mcp_remote.py"
     source = remote_file.read_text(encoding="utf-8")
     remote_names = set(re.findall(r'"name":\s*"([a-z0-9_]+)"', source))
-    for name in ("request_arca_feature", "list_feature_requests", "manage_feature_request"):
+    for name in (
+        "request_arca_feature",
+        "list_feature_requests",
+        "manage_feature_request",
+        "add_expense",
+        "log_expenses_bulk",
+        "update_expense",
+        "delete_expense",
+        "list_expenses",
+        "get_daily_snapshot",
+    ):
         assert name in remote_names, f"{name} missing from remote MCP"
         assert hasattr(server, name), f"{name} missing from local MCP"
+
+
+def test_local_mcp_expense_batch_and_refund_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> Any:
+        calls.append((method, path, json_body if json_body is not None else params))
+        if method == "GET" and path == "/expenses":
+            return [
+                {"id": "e1", "category": "Shopping", "amount_gbp": 100.0, "is_joint": True},
+                {"id": "e2", "category": "Shopping", "amount_gbp": -25.0, "is_joint": True},
+                {"id": "e3", "category": "Health", "amount_gbp": -10.0, "is_joint": False},
+            ]
+        return {"ok": True, "path": path}
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    # 1. add_expense with refund flags
+    server.add_expense(
+        merchant="Zara",
+        amount=40.0,
+        category="Shopping",
+        is_refund=True,
+        entry_type="credit",
+    )
+    assert calls[-1] == (
+        "POST",
+        "/expenses",
+        {
+            "merchant": "Zara",
+            "amount": 40.0,
+            "category": "Shopping",
+            "currency": "GBP",
+            "is_joint": True,
+            "is_refund": True,
+            "entry_type": "credit",
+        },
+    )
+
+    # 2. log_expenses_bulk forwards refund/credit fields
+    server.log_expenses_bulk(
+        [
+            {"merchant": "Shop A", "amount": -15.0, "date": "2026-12-01"},
+            {"merchant": "Shop B", "amount": 20.0, "date": "2026-12-01", "entry_type": "refund"},
+        ]
+    )
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "/expenses/commit"
+    bulk_items = calls[-1][2]["items"]  # type: ignore[index]
+    assert bulk_items[0]["amount"] == -15.0
+    assert bulk_items[1]["entry_type"] == "refund"
+
+    # 3. update_expense single vs batch
+    server.update_expense(expense_id="exp_1", category="Dining", is_refund=True)
+    assert calls[-1] == (
+        "PATCH",
+        "/expenses/exp_1",
+        {"save_rule": False, "category": "Dining", "is_refund": True},
+    )
+
+    server.update_expense(
+        items=[
+            {"expense_id": "exp_1", "category": "Travel"},
+            {"expense_id": "exp_2", "is_joint": False},
+        ]
+    )
+    assert calls[-1] == (
+        "PATCH",
+        "/expenses/batch",
+        {
+            "items": [
+                {"expense_id": "exp_1", "category": "Travel"},
+                {"expense_id": "exp_2", "is_joint": False},
+            ]
+        },
+    )
+
+    with pytest.raises(ValueError, match="1 to 50"):
+        server.update_expense(items=[])
+    with pytest.raises(ValueError, match="Provide expense_id"):
+        server.update_expense()
+
+    # 4. delete_expense single vs batch
+    server.delete_expense(expense_id="exp_1")
+    assert calls[-1] == ("POST", "/expenses/delete", {"expense_id": "exp_1"})
+
+    server.delete_expense(expense_ids=["exp_1", "exp_2"])
+    assert calls[-1] == ("POST", "/expenses/delete", {"expense_ids": ["exp_1", "exp_2"]})
+
+    with pytest.raises(ValueError, match="expense_ids"):
+        server.delete_expense(expense_ids=[])
+    with pytest.raises(ValueError, match="1 to 50"):
+        server.delete_expense(expense_ids=[f"e{i}" for i in range(51)])
+    with pytest.raises(ValueError, match="Provide expense_id"):
+        server.delete_expense()
+
+    # 5. list_expenses net, gross, refunds, and category totals
+    summary = server.list_expenses(month="2026-12")
+    assert summary["count"] == 3
+    assert summary["gross_spend_gbp"] == 100.0
+    assert summary["refunds_gbp"] == 35.0
+    assert summary["total_gbp"] == 65.0
+    assert summary["joint_gbp"] == 75.0
+    assert summary["by_category_gbp"]["Shopping"] == 75.0
+    assert summary["by_category_gbp"]["Health"] == -10.0

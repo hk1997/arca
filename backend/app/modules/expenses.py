@@ -11,8 +11,10 @@ from app.deps import AuthContext, get_auth_context
 from app.models import (
     BudgetUpsert,
     CategoryRuleCreate,
+    ExpenseBatchUpdateRequest,
     ExpenseCommitRequest,
     ExpenseCreate,
+    ExpenseDeleteRequest,
     ExpenseUpdate,
     utc_now_iso,
 )
@@ -20,6 +22,103 @@ from app.services.csv_parser import parse_bank_expenses_csv, parse_expenses_csv_
 from app.services.market import convert_amount, get_fx_rates
 
 router = APIRouter(prefix="/api/v1", tags=["expenses"])
+
+
+def _clean_money(val: float) -> float:
+    r = round(float(val), 2)
+    return 0.0 if r == 0.0 else r
+
+
+def _normalize_expense_ids(
+    expense_id: str | None = None,
+    expense_ids: list[str] | None = None,
+    *,
+    max_items: int = 50,
+) -> list[str]:
+    raw: list[str] = []
+    if expense_id is not None and str(expense_id).strip():
+        raw.append(str(expense_id).strip())
+    if expense_ids is not None:
+        for eid in expense_ids:
+            cleaned = str(eid).strip()
+            if cleaned:
+                raw.append(cleaned)
+    deduped = list(dict.fromkeys(raw))
+    if not deduped:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide expense_id or a non-empty expense_ids array (1-50 IDs)",
+        )
+    if len(deduped) > max_items:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {max_items} expense IDs per request",
+        )
+    return deduped
+
+
+def _apply_expense_patch(
+    target: dict[str, Any],
+    payload: ExpenseUpdate,
+    rates: dict[str, float],
+) -> tuple[dict[str, Any], tuple[str, str] | None]:
+    dedup_dirty = False
+    if payload.merchant is not None:
+        target["merchant"] = payload.merchant.strip()
+        dedup_dirty = True
+    if payload.category is not None:
+        target["category"] = payload.category.strip()
+        target["uncategorized"] = payload.category.strip().lower() == "uncategorized"
+
+    if payload.amount is not None:
+        signed_amt = _clean_money(payload.amount)
+        is_refund = signed_amt < 0
+        target["amount"] = signed_amt
+        target["is_refund"] = is_refund
+        target["entry_type"] = "credit" if is_refund else "expense"
+        target["amount_gbp"] = _clean_money(
+            convert_amount(signed_amt, str(target.get("currency", "GBP")), "GBP", rates)
+        )
+        dedup_dirty = True
+    elif payload.is_refund is not None or payload.entry_type is not None:
+        want_refund = (
+            bool(payload.is_refund)
+            if payload.is_refund is not None
+            else payload.entry_type in ("credit", "refund")
+        )
+        curr_amt = float(target.get("amount", target.get("amount_gbp", 0.0)))
+        signed_amt = _clean_money(-abs(curr_amt) if want_refund else abs(curr_amt))
+        target["amount"] = signed_amt
+        target["is_refund"] = want_refund
+        target["entry_type"] = "credit" if want_refund else "expense"
+        target["amount_gbp"] = _clean_money(
+            convert_amount(signed_amt, str(target.get("currency", "GBP")), "GBP", rates)
+        )
+        dedup_dirty = True
+
+    if payload.is_joint is not None:
+        target["is_joint"] = payload.is_joint
+    if payload.uncategorized is not None:
+        target["uncategorized"] = payload.uncategorized
+
+    if dedup_dirty:
+        target["dedup_key"] = _expense_dedup_key(
+            str(target.get("date", "")),
+            str(target.get("merchant", "")),
+            float(target.get("amount", target.get("amount_gbp", 0.0))),
+            str(target.get("currency", "GBP")),
+        )
+
+    target["updated_at"] = utc_now_iso()
+    saved = put_item(target)
+
+    rule_spec: tuple[str, str] | None = None
+    if payload.save_rule and payload.category:
+        parts = str(target.get("merchant", "")).split()
+        token = re.sub(r"[^A-Z0-9]", "", parts[0].upper()) if parts else ""
+        if token:
+            rule_spec = (token, payload.category.strip())
+    return saved, rule_spec
 
 
 def _match_rule(merchant: str, rules: list[dict[str, Any]]) -> str | None:
@@ -57,9 +156,12 @@ def create_expense(
     exp_date = payload.date or datetime.now(UTC).strftime("%Y-%m-%d")
     month = exp_date[:7]
     rates = get_fx_rates()
-    amount_gbp = convert_amount(payload.amount, payload.currency, "GBP", rates)
+    amount = _clean_money(payload.amount)
+    amount_gbp = _clean_money(convert_amount(amount, payload.currency, "GBP", rates))
+    is_refund = bool(payload.is_refund or amount < 0)
+    entry_type = "credit" if is_refund else "expense"
     merchant = payload.merchant.strip()
-    dk = _expense_dedup_key(exp_date, merchant, payload.amount, payload.currency)
+    dk = _expense_dedup_key(exp_date, merchant, amount, payload.currency)
 
     item = {
         "pk": f"HH#{ctx.household_id}",
@@ -71,14 +173,91 @@ def create_expense(
         "month": month,
         "merchant": merchant,
         "category": payload.category.strip(),
-        "amount": payload.amount,
+        "amount": amount,
         "currency": payload.currency,
-        "amount_gbp": round(amount_gbp, 2),
+        "amount_gbp": amount_gbp,
         "is_joint": payload.is_joint,
+        "is_refund": is_refund,
+        "entry_type": entry_type,
         "uncategorized": payload.category.strip().lower() == "uncategorized",
         "created_at": utc_now_iso(),
     }
     return put_item(item)
+
+
+@router.post("/expenses/delete")
+def delete_expenses(
+    payload: ExpenseDeleteRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Delete 1-50 household expenses idempotently in a single call."""
+    target_ids = _normalize_expense_ids(payload.expense_id, payload.expense_ids, max_items=50)
+    all_expenses = query_prefix(f"HH#{ctx.household_id}", "EXP#")
+    by_id = {str(e.get("id")): e for e in all_expenses if e.get("id")}
+
+    deleted_ids: list[str] = []
+    not_found_ids: list[str] = []
+    for eid in target_ids:
+        target = by_id.get(eid)
+        if not target:
+            not_found_ids.append(eid)
+            continue
+        delete_item(str(target["pk"]), str(target["sk"]))
+        deleted_ids.append(eid)
+
+    resp: dict[str, Any] = {
+        "status": "deleted" if deleted_ids else "not_found",
+        "deleted_ids": deleted_ids,
+        "not_found_ids": not_found_ids,
+        "deleted_count": len(deleted_ids),
+    }
+    if payload.expense_id and not payload.expense_ids:
+        resp["id"] = payload.expense_id.strip()
+    return resp
+
+
+@router.patch("/expenses/batch")
+def batch_update_expenses(
+    payload: ExpenseBatchUpdateRequest,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Update or recategorize 1-50 household expenses in a single call."""
+    all_expenses = query_prefix(f"HH#{ctx.household_id}", "EXP#")
+    by_id = {str(e.get("id")): e for e in all_expenses if e.get("id")}
+    rates = get_fx_rates()
+
+    updated: list[dict[str, Any]] = []
+    not_found_ids: list[str] = []
+    created_rules: set[tuple[str, str]] = set()
+
+    for patch in payload.items:
+        target = by_id.get(patch.expense_id)
+        if not target:
+            not_found_ids.append(patch.expense_id)
+            continue
+        saved, rule_spec = _apply_expense_patch(target, patch, rates)
+        by_id[patch.expense_id] = saved
+        updated.append(saved)
+        if rule_spec and rule_spec not in created_rules:
+            created_rules.add(rule_spec)
+            token, rule_cat = rule_spec
+            rule_id = f"rule_{uuid.uuid4().hex[:8]}"
+            put_item(
+                {
+                    "pk": f"HH#{ctx.household_id}",
+                    "sk": f"RULE#{rule_id}",
+                    "id": rule_id,
+                    "pattern": token,
+                    "category": rule_cat,
+                    "created_at": utc_now_iso(),
+                }
+            )
+
+    return {
+        "updated_count": len(updated),
+        "updated": updated,
+        "not_found_ids": not_found_ids,
+    }
 
 
 @router.patch("/expenses/{expense_id}")
@@ -92,38 +271,21 @@ def update_expense(
     if not target:
         raise HTTPException(status_code=404, detail="Expense not found")
 
-    if payload.merchant is not None:
-        target["merchant"] = payload.merchant.strip()
-    if payload.category is not None:
-        target["category"] = payload.category.strip()
-        target["uncategorized"] = payload.category.strip().lower() == "uncategorized"
-    if payload.amount is not None:
-        target["amount"] = payload.amount
-        target["amount_gbp"] = round(
-            convert_amount(payload.amount, str(target.get("currency", "GBP")), "GBP"), 2
+    rates = get_fx_rates()
+    saved, rule_spec = _apply_expense_patch(target, payload, rates)
+    if rule_spec:
+        token, rule_cat = rule_spec
+        rule_id = f"rule_{uuid.uuid4().hex[:8]}"
+        put_item(
+            {
+                "pk": f"HH#{ctx.household_id}",
+                "sk": f"RULE#{rule_id}",
+                "id": rule_id,
+                "pattern": token,
+                "category": rule_cat,
+                "created_at": utc_now_iso(),
+            }
         )
-    if payload.is_joint is not None:
-        target["is_joint"] = payload.is_joint
-    if payload.uncategorized is not None:
-        target["uncategorized"] = payload.uncategorized
-
-    target["updated_at"] = utc_now_iso()
-    saved = put_item(target)
-
-    if payload.save_rule and payload.category:
-        token = re.sub(r"[^A-Z0-9]", "", str(target["merchant"]).split()[0].upper())
-        if token:
-            rule_id = f"rule_{uuid.uuid4().hex[:8]}"
-            put_item(
-                {
-                    "pk": f"HH#{ctx.household_id}",
-                    "sk": f"RULE#{rule_id}",
-                    "id": rule_id,
-                    "pattern": token,
-                    "category": payload.category.strip(),
-                    "created_at": utc_now_iso(),
-                }
-            )
     return saved
 
 
@@ -141,7 +303,8 @@ def delete_expense(
 
 
 def _expense_dedup_key(date_str: str, merchant: str, amount: float, currency: str) -> str:
-    raw = f"{date_str}|{merchant.strip().lower()}|{round(abs(amount), 2):.2f}|{currency.upper()}"
+    rounded = _clean_money(amount)
+    raw = f"{date_str}|{merchant.strip().lower()}|{rounded:.2f}|{currency.upper()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -187,7 +350,9 @@ async def upload_expenses_csv(
         if is_uncat:
             uncategorized_count += 1
         exp_id = f"exp_{uuid.uuid4().hex[:10]}"
-        amount_gbp = convert_amount(row["amount"], row["currency"], "GBP", rates)
+        row_amt = _clean_money(row["amount"])
+        amount_gbp = _clean_money(convert_amount(row_amt, row["currency"], "GBP", rates))
+        row_is_refund = row_amt < 0
         put_item(
             {
                 "pk": f"HH#{ctx.household_id}",
@@ -199,10 +364,12 @@ async def upload_expenses_csv(
                 "month": row["month"],
                 "merchant": row["merchant"],
                 "category": matched,
-                "amount": row["amount"],
+                "amount": row_amt,
                 "currency": row["currency"],
-                "amount_gbp": round(amount_gbp, 2),
+                "amount_gbp": amount_gbp,
                 "is_joint": is_joint,
+                "is_refund": row_is_refund,
+                "entry_type": "credit" if row_is_refund else "expense",
                 "uncategorized": is_uncat,
                 "created_at": utc_now_iso(),
             }
@@ -330,7 +497,10 @@ def commit_previewed_expenses(
             uncategorized_count += 1
         exp_id = f"exp_{uuid.uuid4().hex[:10]}"
         month = row.date[:7]
-        amount_gbp = round(convert_amount(row.amount, row.currency, "GBP", rates), 2)
+        amount = _clean_money(row.amount)
+        amount_gbp = _clean_money(convert_amount(amount, row.currency, "GBP", rates))
+        is_refund = bool(row.is_refund or amount < 0)
+        entry_type = "credit" if is_refund else "expense"
         put_item(
             {
                 "pk": f"HH#{ctx.household_id}",
@@ -342,10 +512,12 @@ def commit_previewed_expenses(
                 "month": month,
                 "merchant": row.merchant.strip(),
                 "category": cat,
-                "amount": round(row.amount, 2),
+                "amount": amount,
                 "currency": row.currency,
                 "amount_gbp": amount_gbp,
                 "is_joint": row.is_joint,
+                "is_refund": is_refund,
+                "entry_type": entry_type,
                 "uncategorized": is_uncat,
                 "created_at": now,
             }

@@ -310,10 +310,22 @@ interface ArcaContextValue {
   netWorthInCurrency: number
   assetsInCurrency: number
   liabilitiesInCurrency: number
-  addExpense: (input: { merchant: string; category: string; amount: number; isJoint: boolean }) => void
+  addExpense: (input: {
+    merchant: string
+    category: string
+    amount: number
+    isJoint: boolean
+    isRefund?: boolean
+  }) => void
   updateExpense: (
     expenseId: string,
-    patch: { merchant?: string; category?: string; amount?: number; isJoint?: boolean },
+    patch: {
+      merchant?: string
+      category?: string
+      amount?: number
+      isJoint?: boolean
+      isRefund?: boolean
+    },
   ) => Promise<void>
   deleteExpense: (expenseId: string) => Promise<void>
   categorizeExpense: (expenseId: string, category: string, saveRule?: boolean) => void
@@ -686,18 +698,24 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       )
 
       setExpenses(
-        exps.map((e) => ({
-          id: String(e.id),
-          date: String(e.date),
-          month: String(e.month),
-          merchant: String(e.merchant),
-          category: String(e.category),
-          amountGbp: Number(e.amount_gbp || e.amount || 0),
-          isJoint: Boolean(e.is_joint),
-          owner: String(e.owner_id || myId) === myId ? 'me' : 'partner',
-          ownerName: resolveOwnerName(e.owner_id),
-          uncategorized: Boolean(e.uncategorized),
-        })),
+        exps.map((e) => {
+          const amountGbp = Number(e.amount_gbp ?? e.amount ?? 0)
+          const isRefund = Boolean(e.is_refund) || amountGbp < 0
+          return {
+            id: String(e.id),
+            date: String(e.date),
+            month: String(e.month),
+            merchant: String(e.merchant),
+            category: String(e.category),
+            amountGbp,
+            isJoint: Boolean(e.is_joint),
+            isRefund,
+            entryType: e.entry_type === 'credit' || isRefund ? 'credit' : 'expense',
+            owner: String(e.owner_id || myId) === myId ? 'me' : 'partner',
+            ownerName: resolveOwnerName(e.owner_id),
+            uncategorized: Boolean(e.uncategorized),
+          }
+        }),
       )
 
       setRules(
@@ -1052,8 +1070,16 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const closeQuickAdd = () => setQuickAddOpen(false)
 
-  const addExpense: ArcaContextValue['addExpense'] = ({ merchant, category, amount, isJoint }) => {
-    const amountGbp = convertCurrency(amount, currency, 'GBP')
+  const addExpense: ArcaContextValue['addExpense'] = ({
+    merchant,
+    category,
+    amount,
+    isJoint,
+    isRefund = false,
+  }) => {
+    const resolvedRefund = Boolean(isRefund) || amount < 0
+    const signedAmount = resolvedRefund ? -Math.abs(amount) : Math.abs(amount)
+    const amountGbp = convertCurrency(signedAmount, currency, 'GBP')
     const newItem: ExpenseItem = {
       id: `exp-${Date.now()}`,
       date: new Date().toISOString().slice(0, 10),
@@ -1062,65 +1088,98 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       category,
       amountGbp,
       isJoint,
+      isRefund: resolvedRefund,
+      entryType: resolvedRefund ? 'credit' : 'expense',
       owner: 'me',
       ownerName: userName.split(/\s+/)[0] || 'You',
     }
     setExpenses((prev) => [newItem, ...prev])
     if (mode === 'live') {
       void trackAction(
-        'Saving expense...',
+        resolvedRefund ? 'Saving refund...' : 'Saving expense...',
         async () => {
           await apiFetch('/api/v1/expenses', {
             method: 'POST',
             body: JSON.stringify({
               merchant: newItem.merchant,
               category,
-              amount,
+              amount: Number(signedAmount.toFixed(2)),
               currency,
               is_joint: isJoint,
+              is_refund: resolvedRefund,
+              entry_type: resolvedRefund ? 'credit' : 'expense',
             }),
           })
           await syncFromApi()
         },
-        'Expense saved',
+        resolvedRefund ? 'Refund saved' : 'Expense saved',
       )
     } else {
-      showToast('success', 'Expense saved (demo)')
+      showToast('success', resolvedRefund ? 'Refund saved (demo)' : 'Expense saved (demo)')
     }
   }
 
   const updateExpense: ArcaContextValue['updateExpense'] = async (expenseId, patch) => {
-    const amountGbp =
-      patch.amount !== undefined ? convertCurrency(patch.amount, currency, 'GBP') : undefined
+    const resolvedRefundFromAmount =
+      patch.amount !== undefined
+        ? patch.isRefund !== undefined
+          ? patch.isRefund
+          : patch.amount < 0
+        : patch.isRefund
+    const signedPatchAmountGbp =
+      patch.amount !== undefined
+        ? convertCurrency(
+            resolvedRefundFromAmount ? -Math.abs(patch.amount) : Math.abs(patch.amount),
+            currency,
+            'GBP',
+          )
+        : undefined
     setExpenses((prev) =>
-      prev.map((e) =>
-        e.id === expenseId
-          ? {
-              ...e,
-              merchant: patch.merchant !== undefined ? patch.merchant.trim() : e.merchant,
-              category: patch.category !== undefined ? patch.category : e.category,
-              uncategorized:
-                patch.category !== undefined
-                  ? patch.category.toLowerCase() === 'uncategorized'
-                  : e.uncategorized,
-              amountGbp: amountGbp !== undefined ? amountGbp : e.amountGbp,
-              isJoint: patch.isJoint !== undefined ? patch.isJoint : e.isJoint,
-            }
-          : e,
-      ),
+      prev.map((e) => {
+        if (e.id !== expenseId) return e
+        let nextAmountGbp = e.amountGbp
+        let nextIsRefund = Boolean(e.isRefund) || e.amountGbp < 0
+        if (signedPatchAmountGbp !== undefined) {
+          nextAmountGbp = signedPatchAmountGbp
+          nextIsRefund = Boolean(resolvedRefundFromAmount)
+        } else if (patch.isRefund !== undefined) {
+          nextIsRefund = patch.isRefund
+          nextAmountGbp = patch.isRefund ? -Math.abs(e.amountGbp) : Math.abs(e.amountGbp)
+        }
+        return {
+          ...e,
+          merchant: patch.merchant !== undefined ? patch.merchant.trim() : e.merchant,
+          category: patch.category !== undefined ? patch.category : e.category,
+          uncategorized:
+            patch.category !== undefined
+              ? patch.category.toLowerCase() === 'uncategorized'
+              : e.uncategorized,
+          amountGbp: nextAmountGbp,
+          isRefund: nextIsRefund,
+          entryType: nextIsRefund ? 'credit' : 'expense',
+          isJoint: patch.isJoint !== undefined ? patch.isJoint : e.isJoint,
+        }
+      }),
     )
     if (mode === 'live') {
       await trackAction(
         'Updating expense...',
         async () => {
+          const body: Record<string, unknown> = {}
+          if (patch.merchant !== undefined) body.merchant = patch.merchant.trim()
+          if (patch.category !== undefined) body.category = patch.category
+          if (signedPatchAmountGbp !== undefined) {
+            body.amount = Number(signedPatchAmountGbp.toFixed(2))
+            body.is_refund = Boolean(resolvedRefundFromAmount)
+            body.entry_type = resolvedRefundFromAmount ? 'credit' : 'expense'
+          } else if (patch.isRefund !== undefined) {
+            body.is_refund = patch.isRefund
+            body.entry_type = patch.isRefund ? 'credit' : 'expense'
+          }
+          if (patch.isJoint !== undefined) body.is_joint = patch.isJoint
           await apiFetch(`/api/v1/expenses/${expenseId}`, {
             method: 'PATCH',
-            body: JSON.stringify({
-              ...(patch.merchant !== undefined ? { merchant: patch.merchant.trim() } : {}),
-              ...(patch.category !== undefined ? { category: patch.category } : {}),
-              ...(amountGbp !== undefined ? { amount: Number(amountGbp.toFixed(2)) } : {}),
-              ...(patch.isJoint !== undefined ? { is_joint: patch.isJoint } : {}),
-            }),
+            body: JSON.stringify(body),
           })
         },
         'Expense updated',
