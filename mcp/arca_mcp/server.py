@@ -49,7 +49,9 @@ mcp = FastMCP(
         "for HBR strategic audits (Porter 3-pillar cap, unwired lagging milestones, orphan "
         "Second Brain todos) and quarterly double-loop executive reviews. "
         "Use `request_arca_feature`, `list_feature_requests`, and `manage_feature_request` to "
-        "queue, inspect, approve, or iterate on autonomous Arca code changes."
+        "queue, inspect, approve, or iterate on autonomous Arca code changes. "
+        "For the S3-backed, facts-first Document Hub across Hardik, Saumya, Household, and Parents, "
+        "use `docs_search`, `docs_get_brief`, `docs_expiring`, and `docs_upsert_metadata`."
     ),
 )
 
@@ -138,6 +140,8 @@ def get_daily_snapshot(
             "by_category_gbp": exp["by_category_gbp"],
         },
         "brain": brief,
+        "documents_expiring": brief.get("documents_expiring")
+        or {"days": 90, "count": 0, "expired_count": 0, "within_30d_count": 0, "within_90d_count": 0, "highlights": []},
     }
 
 
@@ -1287,6 +1291,133 @@ def generate_executive_review(
     if quarter and quarter.strip():
         payload["quarter"] = quarter.strip().upper()
     return _request("POST", "/goal-map/reviews/generate", json_body=payload)
+
+
+# ── Arca Document Hub (S3 + Facts-First Index) ────────────────────────────────
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def docs_search(
+    query: str = "",
+    owner: str | None = None,
+    category: str | None = None,
+    tax_year: str | None = None,
+    packet: str | None = None,
+    include_expired: bool = False,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """BM25 keyword + facet search over the family Document Hub returning inline facts."""
+    params: dict[str, Any] = {
+        "mcp_mode": "true",
+        "include_expired": str(include_expired).lower(),
+        "limit": max(1, min(limit, 50)),
+    }
+    if query.strip():
+        params["q"] = query.strip()
+    if owner and owner.strip():
+        params["owner"] = owner.strip()
+    if category and category.strip():
+        params["category"] = category.strip()
+    if tax_year and tax_year.strip():
+        params["tax_year"] = tax_year.strip()
+    if packet and packet.strip():
+        params["packet"] = packet.strip()
+    return _request("GET", "/documents", params=params)
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def docs_get_brief(
+    owner: str | None = None,
+    packet: str | None = None,
+    topic: str | None = None,
+    include_expired: bool = False,
+) -> dict[str, Any]:
+    """Single-call aggregated dossier across matching documents with facts & 15-min S3 URLs."""
+    params: dict[str, Any] = {"include_expired": str(include_expired).lower()}
+    if owner and owner.strip():
+        params["owner"] = owner.strip()
+    if packet and packet.strip():
+        params["packet"] = packet.strip()
+    if topic and topic.strip():
+        params["topic"] = topic.strip()
+    return _request("GET", "/documents/brief", params=params)
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def docs_expiring(
+    days: int = 90,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """List active family documents expiring within N days (default 90) or already expired."""
+    params: dict[str, Any] = {"days": max(1, min(days, 730))}
+    if owner and owner.strip():
+        params["owner"] = owner.strip()
+    return _request("GET", "/documents/expiring", params=params)
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+def docs_upsert_metadata(
+    doc_id: str,
+    title: str | None = None,
+    owner: str | None = None,
+    category: str | None = None,
+    tax_year: str | None = None,
+    lifecycle: Literal["active", "expiring_soon", "expired", "archived"] | None = None,
+    issuer: str | None = None,
+    issue_date: str | None = None,
+    expiry_date: str | None = None,
+    packets: list[str] | None = None,
+    facts: dict[str, Any] | list[dict[str, Any]] | None = None,
+    replace_facts: bool = False,
+    summary: str | None = None,
+    search_keywords: list[str] | None = None,
+    sensitivity: Literal["mcp_readable", "mcp_masked", "vault_only"] | None = None,
+    pinned_wallet: bool | None = None,
+    verified: bool | None = None,
+) -> dict[str, Any]:
+    """Patch Document Hub facts, facets, packets, expiry_date, sensitivity, or search_keywords."""
+    clean_id = doc_id.strip()
+    if not clean_id:
+        raise ValueError("doc_id is required")
+    payload: dict[str, Any] = {"replace_facts": replace_facts}
+    if title is not None:
+        payload["title"] = title
+    if owner is not None:
+        payload["owner"] = owner
+    if category is not None:
+        payload["category"] = category
+    if tax_year is not None:
+        payload["tax_year"] = tax_year
+    if lifecycle is not None:
+        payload["lifecycle"] = lifecycle
+    if issuer is not None:
+        payload["issuer"] = issuer
+    if issue_date is not None:
+        payload["issue_date"] = issue_date
+    if expiry_date is not None:
+        payload["expiry_date"] = expiry_date
+    if packets is not None:
+        payload["packets"] = packets
+    if facts is not None:
+        if isinstance(facts, list):
+            payload["facts"] = {
+                str(e["key"]).strip(): e.get("value", "")
+                for e in facts
+                if isinstance(e, dict) and e.get("key")
+            }
+        else:
+            payload["facts"] = dict(facts)
+    if summary is not None:
+        payload["summary"] = summary
+    if search_keywords is not None:
+        payload["search_keywords"] = search_keywords
+    if sensitivity is not None:
+        payload["sensitivity"] = sensitivity
+    if pinned_wallet is not None:
+        payload["pinned_wallet"] = pinned_wallet
+    if verified is not None:
+        payload["verified"] = verified
+    return _request("PATCH", f"/documents/{quote(clean_id, safe='')}", json_body=payload)
 
 
 def main() -> None:

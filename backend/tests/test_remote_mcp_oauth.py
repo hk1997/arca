@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 47 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 51 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,7 +255,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 47
+    assert len(tools) == 51
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_goal_map"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_goal_map"]["annotations"]["destructiveHint"] is False
@@ -299,10 +299,20 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
         "get_goal_alignment_audit",
         "resolve_orphan_todo",
         "generate_executive_review",
+        "docs_search",
+        "docs_get_brief",
+        "docs_expiring",
+        "docs_upsert_metadata",
     ):
         schema_str = json.dumps(tool_map[gm_tool]["inputSchema"])
         for forbidden in ("anyOf", "oneOf", "$defs", "$ref", "additionalProperties"):
             assert forbidden not in schema_str, f"{forbidden} found in {gm_tool} schema"
+    assert tool_map["docs_search"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["docs_get_brief"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["docs_expiring"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["docs_upsert_metadata"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["docs_upsert_metadata"]["annotations"]["idempotentHint"] is True
+    assert tool_map["docs_upsert_metadata"]["annotations"]["destructiveHint"] is False
     assert tool_map["request_arca_feature"]["annotations"]["readOnlyHint"] is False
     assert tool_map["list_feature_requests"]["annotations"]["readOnlyHint"] is True
     assert tool_map["manage_feature_request"]["annotations"]["readOnlyHint"] is False
@@ -513,7 +523,9 @@ def test_oauth_cognito_otp_flow(client: TestClient, monkeypatch: pytest.MonkeyPa
     assert ping.json()["result"] == {}
 
 
-def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
+def test_remote_mcp_transaction_logging_tools(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify account ledger txns, bulk expenses, dedup, auto-rules, edit/delete, and goals."""
     key_resp = client.post("/api/v1/api-keys", json={"name": "MCP Txn Test"})
     assert key_resp.status_code == 200
@@ -876,3 +888,71 @@ def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
 
     gm_del = call_tool(32, "delete_goal_node", {"node_id": core_id, "cascade": True})
     assert gm_del["deleted_count"] == 6
+
+    # 12. Document Hub MCP tools (docs_search, docs_get_brief, docs_expiring, docs_upsert_metadata)
+    from datetime import UTC, datetime, timedelta
+
+    import boto3
+
+    bucket = "arca-mcp-test-docs"
+    monkeypatch.setenv("MEDIA_BUCKET_NAME", bucket)
+    get_settings.cache_clear()
+    boto3.client("s3", region_name="eu-north-1").create_bucket(
+        Bucket=bucket,
+        CreateBucketConfiguration={"LocationConstraint": "eu-north-1"},
+    )
+    exp_soon = (datetime.now(UTC).date() + timedelta(days=25)).isoformat()
+    up_doc = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("papa_sonet_policy.pdf", b"%PDF-1.4 sonet", "application/pdf")},
+        data={
+            "metadata": json.dumps(
+                {
+                    "title": "Kia Sonet Insurance",
+                    "owner": "Ram Khandelwal",
+                    "category": "Vehicles",
+                    "tax_year": "2026-27",
+                    "expiry_date": exp_soon,
+                    "packets": ["Parents Essentials"],
+                    "facts": {"policy_number": "POL-99887766"},
+                    "search_keywords": ["papa", "sonet"],
+                }
+            ),
+            "auto_extract": "false",
+        },
+    )
+    assert up_doc.status_code == 200
+    doc_id = up_doc.json()["id"]
+
+    ds = call_tool(33, "docs_search", {"query": "papa sonet", "owner": "Parents"})
+    assert ds["count"] == 1
+    assert ds["items"][0]["facts"]["policy_number"] == "POL-99887766"
+
+    dbrief = call_tool(34, "docs_get_brief", {"packet": "Parents Essentials"})
+    assert dbrief["count"] == 1
+    assert dbrief["documents"][0]["preview_url"] is not None
+
+    dexp = call_tool(35, "docs_expiring", {"days": 90})
+    assert dexp["count"] == 1
+    assert dexp["within_30d_count"] == 1
+
+    # Patch via docs_upsert_metadata (array facts + switch to mcp_masked)
+    dupd = call_tool(
+        36,
+        "docs_upsert_metadata",
+        {
+            "doc_id": doc_id,
+            "facts": [{"key": "reg_no", "value": "RJ14CX4490"}],
+            "sensitivity": "mcp_masked",
+            "verified": True,
+        },
+    )
+    assert dupd["sensitivity"] == "mcp_masked"
+    assert dupd["verified"] is True
+    assert dupd["facts"]["policy_number"] == "****7766"
+    assert dupd["facts"]["reg_no"] == "****4490"
+
+    # Snapshot & brain_briefing both surface upcoming document expiries
+    snap = call_tool(37, "get_daily_snapshot", {"scope": "household", "currency": "GBP"})
+    assert snap["documents_expiring"]["count"] == 1
+    assert snap["brain"]["documents_expiring"]["count"] == 1

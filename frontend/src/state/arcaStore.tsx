@@ -14,6 +14,10 @@ import {
   type CurrencyCode,
   type DailyUltradianLoad,
   DEFAULT_COMMODITY_PRICES,
+  type DocumentFactValue,
+  type DocumentItem,
+  type DocumentLifecycle,
+  type DocumentSensitivity,
   EMPTY_WORKOUT_STATS,
   type ExecutiveReviewMemo,
   type ExpenseItem,
@@ -41,6 +45,7 @@ import {
   INITIAL_ACCOUNTS,
   INITIAL_AUTOMATIONS,
   INITIAL_BRAIN_ITEMS,
+  INITIAL_DOCUMENTS,
   INITIAL_EXPENSES,
   INITIAL_FOCUS_SPRINTS,
   INITIAL_GOAL_MAP_NODES,
@@ -64,13 +69,14 @@ import {
   type StoredGoalMapNode,
   type TabId,
   type ViewScope,
+  computeDocumentLifecycle,
   convertCurrency,
   formatMoney,
   formatRelativeFreshness,
   getCommodityUnitPrice,
   setLiveFxRates,
 } from '../data/mockData'
-import { ApiError, apiFetch, apiUploadCsv } from '../lib/api'
+import { ApiError, apiFetch, apiUploadCsv, apiUploadDocument } from '../lib/api'
 import {
   type CognitoSession,
   clearSession,
@@ -2098,18 +2104,148 @@ function computeDemoWorkoutStats(items: BrainItem[]): BrainWorkoutStats {
   }
 }
 
-const VALID_TABS: TabId[] = ['home', 'wealth', 'spend', 'invest', 'brain', 'hub']
+const VALID_TABS: TabId[] = ['home', 'wealth', 'spend', 'invest', 'brain', 'documents', 'hub']
 const VALID_SCOPES: ViewScope[] = ['solo', 'household']
 
-function readUrlState(): { tab: TabId; port: string; scope: ViewScope } {
-  if (typeof window === 'undefined') return { tab: 'home', port: 'all', scope: 'solo' }
+function readUrlState(): { tab: TabId; port: string; scope: ViewScope; doc: string | null } {
+  if (typeof window === 'undefined') return { tab: 'home', port: 'all', scope: 'solo', doc: null }
   const params = new URLSearchParams(window.location.search)
   const rawTab = params.get('tab') as TabId | null
   const tab: TabId = rawTab && VALID_TABS.includes(rawTab) ? rawTab : 'home'
   const port = params.get('port') || 'all'
   const rawScope = params.get('scope') as ViewScope | null
   const scope: ViewScope = rawScope && VALID_SCOPES.includes(rawScope) ? rawScope : 'solo'
-  return { tab, port, scope }
+  const doc = params.get('doc') || null
+  return { tab, port, scope, doc }
+}
+
+interface RawDocumentItem {
+  id: string
+  owner_id?: string
+  title?: string
+  owner?: string
+  category?: string
+  tax_year?: string
+  lifecycle?: DocumentLifecycle
+  issuer?: string
+  issue_date?: string | null
+  expiry_date?: string | null
+  days_remaining?: number | null
+  packets?: string[]
+  facts?: Record<string, DocumentFactValue>
+  summary?: string
+  search_keywords?: string[]
+  s3_key?: string
+  filename?: string
+  mime_type?: string
+  size_bytes?: number
+  sensitivity?: DocumentSensitivity
+  pinned_wallet?: boolean
+  verified?: boolean
+  extraction_status?: 'pending' | 'extracted' | 'failed' | 'manual'
+  extraction_provider?: 'gemini' | 'heuristic' | 'manual'
+  extraction_error?: string
+  source_path?: string
+  preview_url?: string | null
+  download_url?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+function mapRawDocument(raw: RawDocumentItem): DocumentItem {
+  const expiryDate = raw.expiry_date ?? null
+  const computed = computeDocumentLifecycle(expiryDate, raw.lifecycle)
+  return {
+    id: raw.id,
+    ownerId: raw.owner_id || '',
+    title: raw.title || raw.filename || 'Untitled Document',
+    owner: raw.owner || 'Household',
+    category: raw.category || 'Other',
+    taxYear: raw.tax_year || 'Evergreen',
+    lifecycle: raw.lifecycle || computed.lifecycle,
+    issuer: raw.issuer || '',
+    issueDate: raw.issue_date ?? null,
+    expiryDate,
+    daysRemaining:
+      typeof raw.days_remaining === 'number' ? raw.days_remaining : computed.daysRemaining,
+    packets: Array.isArray(raw.packets) ? raw.packets.map(String) : [],
+    facts: raw.facts && typeof raw.facts === 'object' ? { ...raw.facts } : {},
+    summary: raw.summary || '',
+    searchKeywords: Array.isArray(raw.search_keywords) ? raw.search_keywords.map(String) : [],
+    s3Key: raw.s3_key || '',
+    filename: raw.filename || '',
+    mimeType: raw.mime_type || 'application/pdf',
+    sizeBytes: Number(raw.size_bytes ?? 0),
+    sensitivity: raw.sensitivity || 'mcp_readable',
+    pinnedWallet: Boolean(raw.pinned_wallet),
+    verified: Boolean(raw.verified),
+    extractionStatus: raw.extraction_status || 'extracted',
+    extractionProvider: raw.extraction_provider || 'heuristic',
+    extractionError: raw.extraction_error || '',
+    sourcePath: raw.source_path || '',
+    previewUrl: raw.preview_url ?? null,
+    downloadUrl: raw.download_url ?? null,
+    createdAt: raw.created_at || new Date().toISOString(),
+    updatedAt: raw.updated_at || new Date().toISOString(),
+  }
+}
+
+function scoreDemoDocument(doc: DocumentItem, query: string): number {
+  const q = query.trim().toLowerCase()
+  if (!q) return 1
+  const tokens = q.split(/\s+/).filter(Boolean)
+  const kwText = doc.searchKeywords.join(' ').toLowerCase()
+  const factsText = Object.entries(doc.facts)
+    .map(([k, v]) => `${k} ${String(v)}`)
+    .join(' ')
+    .toLowerCase()
+  const titleText = doc.title.toLowerCase()
+  const metaText = `${doc.owner} ${doc.category} ${doc.taxYear} ${doc.issuer} ${doc.packets.join(' ')} ${doc.filename}`.toLowerCase()
+  const summaryText = doc.summary.toLowerCase()
+
+  let score = 0
+  if (titleText.includes(q)) score += 6
+  if (kwText.includes(q)) score += 5
+  if (factsText.includes(q)) score += 5
+  if (metaText.includes(q)) score += 3
+  if (summaryText.includes(q)) score += 2
+
+  for (const tok of tokens) {
+    if (kwText.includes(tok)) score += 3.5
+    if (factsText.includes(tok)) score += 3.2
+    if (titleText.includes(tok)) score += 3.0
+    if (metaText.includes(tok)) score += 2.0
+    if (summaryText.includes(tok)) score += 1.0
+  }
+  return score
+}
+
+export interface DocumentUploadOptions {
+  owner?: string
+  category?: string
+  taxYear?: string
+  sensitivity?: DocumentSensitivity
+  packets?: string[]
+  autoExtract?: boolean
+}
+
+export interface DocumentPatchInput {
+  title?: string
+  owner?: string
+  category?: string
+  taxYear?: string
+  lifecycle?: DocumentLifecycle
+  issuer?: string
+  issueDate?: string | null
+  expiryDate?: string | null
+  packets?: string[]
+  facts?: Record<string, DocumentFactValue>
+  replaceFacts?: boolean
+  summary?: string
+  searchKeywords?: string[]
+  sensitivity?: DocumentSensitivity
+  pinnedWallet?: boolean
+  verified?: boolean
 }
 
 export interface ExpensePreviewRow {
@@ -2174,6 +2310,17 @@ interface ArcaContextValue {
   upsertBrainItem: (input: BrainUpsertInput) => Promise<BrainItem | null>
   patchBrainItem: (itemId: string, patch: BrainPatchInput) => Promise<void>
   deleteBrainItem: (itemId: string) => Promise<void>
+  documents: DocumentItem[]
+  documentsLoading: boolean
+  selectedDocumentId: string | null
+  openDocumentInspector: (docId: string) => void
+  closeDocumentInspector: () => void
+  loadDocuments: () => Promise<void>
+  searchDocuments: (query: string) => Promise<DocumentItem[]>
+  uploadDocument: (file: File, opts?: DocumentUploadOptions) => Promise<DocumentItem | null>
+  updateDocument: (docId: string, patch: DocumentPatchInput) => Promise<DocumentItem | null>
+  deleteDocument: (docId: string) => Promise<void>
+  reextractDocument: (docId: string, forceOverwrite?: boolean) => Promise<DocumentItem | null>
   goalMap: GoalMapGraph
   goalMapLoading: boolean
   goalMapLens: GoalMapLens
@@ -2396,6 +2543,11 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   )
   const [brainStatsScope, setBrainStatsScope] = useState<ViewScope | null>(null)
   const [brainLoading, setBrainLoading] = useState(false)
+  const [documents, setDocuments] = useState<DocumentItem[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_DOCUMENTS,
+  )
+  const [documentsLoading, setDocumentsLoading] = useState(false)
+  const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(initialUrl.doc)
   const [demoGoalNodes, setDemoGoalNodes] = useState<StoredGoalMapNode[]>(() =>
     initialMode === 'live' ? [] : INITIAL_GOAL_MAP_NODES,
   )
@@ -4156,6 +4308,311 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, authenticated, activeTab, scope])
 
+  const loadDocuments = useCallback(async () => {
+    if (mode !== 'live') return
+    setDocumentsLoading(true)
+    try {
+      const res = await apiFetch<{ items: RawDocumentItem[] }>(
+        '/api/v1/documents?include_expired=true&limit=200',
+      )
+      setDocuments((res.items || []).map(mapRawDocument))
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load documents')
+    } finally {
+      setDocumentsLoading(false)
+    }
+  }, [mode, showToast])
+
+  useEffect(() => {
+    if (mode === 'live' && authenticated && activeTab === 'documents') {
+      void loadDocuments()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, authenticated, activeTab])
+
+  const openDocumentInspector = useCallback(
+    (docId: string) => {
+      setSelectedDocumentId(docId)
+      if (activeTab !== 'documents') {
+        setActiveTab('documents')
+      }
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        try {
+          const url = new URL(window.location.href)
+          url.searchParams.set('tab', 'documents')
+          url.searchParams.set('doc', docId)
+          window.history.replaceState(window.history.state, '', url.toString())
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [activeTab, setActiveTab],
+  )
+
+  const closeDocumentInspector = useCallback(() => {
+    setSelectedDocumentId(null)
+    if (typeof window !== 'undefined' && window.history?.replaceState) {
+      try {
+        const url = new URL(window.location.href)
+        url.searchParams.delete('doc')
+        window.history.replaceState(window.history.state, '', url.toString())
+      } catch {
+        // ignore
+      }
+    }
+  }, [])
+
+  const searchDocuments = useCallback(
+    async (query: string): Promise<DocumentItem[]> => {
+      const cleaned = query.trim()
+      if (mode === 'live') {
+        try {
+          const params = new URLSearchParams({
+            include_expired: 'true',
+            limit: '30',
+          })
+          if (cleaned) params.set('q', cleaned)
+          const res = await apiFetch<{ items: RawDocumentItem[] }>(
+            `/api/v1/documents?${params.toString()}`,
+          )
+          const mapped = (res.items || []).map(mapRawDocument)
+          if (!cleaned) setDocuments(mapped)
+          return mapped
+        } catch {
+          return documents
+        }
+      }
+      if (!cleaned) return documents.filter((d) => d.lifecycle !== 'archived')
+      return documents
+        .filter((d) => d.lifecycle !== 'archived')
+        .map((d) => ({ doc: d, score: scoreDemoDocument(d, cleaned) }))
+        .filter((row) => row.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map((row) => row.doc)
+    },
+    [mode, documents],
+  )
+
+  const uploadDocument = async (
+    file: File,
+    opts?: DocumentUploadOptions,
+  ): Promise<DocumentItem | null> => {
+    if (mode === 'live') {
+      return trackAction(
+        `Uploading & extracting ${file.name}...`,
+        async () => {
+          const meta: Record<string, unknown> = {}
+          if (opts?.owner) meta.owner = opts.owner
+          if (opts?.category) meta.category = opts.category
+          if (opts?.taxYear) meta.tax_year = opts.taxYear
+          if (opts?.sensitivity) meta.sensitivity = opts.sensitivity
+          if (opts?.packets) meta.packets = opts.packets
+          const raw = await apiUploadDocument<RawDocumentItem>(
+            file,
+            meta,
+            opts?.autoExtract ?? true,
+          )
+          const mapped = mapRawDocument(raw)
+          setDocuments((prev) => [mapped, ...prev.filter((d) => d.id !== mapped.id)])
+          return mapped
+        },
+        `${file.name} uploaded to Verify Queue`,
+      )
+    }
+
+    // Demo mode heuristic extraction + local blob preview URL
+    const id = `doc_demo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    const lower = file.name.toLowerCase()
+    const inferredOwner =
+      opts?.owner ||
+      (lower.includes('papa') || lower.includes('ram')
+        ? 'Ram Khandelwal'
+        : lower.includes('mom') || lower.includes('anuradha')
+          ? 'Anuradha Khandelwal'
+          : lower.includes('saumya')
+            ? 'Saumya'
+            : lower.includes('hardik')
+              ? 'Hardik'
+              : 'Household')
+    const inferredCategory =
+      opts?.category ||
+      (lower.includes('sonet') || lower.includes('car') || lower.includes('vehicle')
+        ? 'Vehicles'
+        : lower.includes('visa') || lower.includes('evisa') || lower.includes('ilr')
+          ? 'Immigration & Visas'
+          : lower.includes('itr') || lower.includes('tax') || lower.includes('p60')
+            ? 'Tax & ITR'
+            : lower.includes('passport') || lower.includes('pan') || lower.includes('aadhaar')
+              ? 'Identity & Cards'
+              : lower.includes('health') || lower.includes('medical')
+                ? 'Health'
+                : 'Other')
+    const stem = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim()
+    const previewUrl =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(file)
+        : null
+    const nowIso = new Date().toISOString()
+    const created: DocumentItem = {
+      id,
+      ownerId: 'demo-user',
+      title: stem ? stem.replace(/\b\w/g, (c) => c.toUpperCase()) : file.name,
+      owner: inferredOwner,
+      category: inferredCategory,
+      taxYear: opts?.taxYear || 'Evergreen',
+      lifecycle: 'active',
+      issuer: '',
+      issueDate: null,
+      expiryDate: null,
+      daysRemaining: null,
+      packets: opts?.packets || [],
+      facts: {
+        source_file: file.name,
+      },
+      summary: `Auto-extracted draft for ${file.name}. Confirm facts and click Verify & Index.`,
+      searchKeywords: stem
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.length >= 2),
+      s3Key: `docs/demo-hh/${id}/${file.name}`,
+      filename: file.name,
+      mimeType: file.type || 'application/pdf',
+      sizeBytes: file.size,
+      sensitivity: opts?.sensitivity || 'mcp_readable',
+      pinnedWallet: false,
+      verified: false,
+      extractionStatus: 'extracted',
+      extractionProvider: 'heuristic',
+      previewUrl,
+      downloadUrl: previewUrl,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    setDocuments((prev) => [created, ...prev])
+    showToast('success', `${file.name} added to Verify Queue`)
+    return created
+  }
+
+  const updateDocument = async (
+    docId: string,
+    patch: DocumentPatchInput,
+  ): Promise<DocumentItem | null> => {
+    if (mode === 'live') {
+      return trackAction(
+        'Saving document...',
+        async () => {
+          const body: Record<string, unknown> = {}
+          if (patch.title !== undefined) body.title = patch.title
+          if (patch.owner !== undefined) body.owner = patch.owner
+          if (patch.category !== undefined) body.category = patch.category
+          if (patch.taxYear !== undefined) body.tax_year = patch.taxYear
+          if (patch.lifecycle !== undefined) body.lifecycle = patch.lifecycle
+          if (patch.issuer !== undefined) body.issuer = patch.issuer
+          if (patch.issueDate !== undefined) body.issue_date = patch.issueDate ?? ''
+          if (patch.expiryDate !== undefined) body.expiry_date = patch.expiryDate ?? ''
+          if (patch.packets !== undefined) body.packets = patch.packets
+          if (patch.facts !== undefined) body.facts = patch.facts
+          if (patch.replaceFacts !== undefined) body.replace_facts = patch.replaceFacts
+          if (patch.summary !== undefined) body.summary = patch.summary
+          if (patch.searchKeywords !== undefined) body.search_keywords = patch.searchKeywords
+          if (patch.sensitivity !== undefined) body.sensitivity = patch.sensitivity
+          if (patch.pinnedWallet !== undefined) body.pinned_wallet = patch.pinnedWallet
+          if (patch.verified !== undefined) body.verified = patch.verified
+          const raw = await apiFetch<RawDocumentItem>(
+            `/api/v1/documents/${encodeURIComponent(docId)}`,
+            { method: 'PATCH', body: JSON.stringify(body) },
+          )
+          const mapped = mapRawDocument(raw)
+          setDocuments((prev) => prev.map((d) => (d.id === docId ? mapped : d)))
+          return mapped
+        },
+        patch.verified ? 'Document verified & indexed' : 'Document saved',
+      )
+    }
+
+    let updatedDoc: DocumentItem | null = null
+    setDocuments((prev) =>
+      prev.map((d) => {
+        if (d.id !== docId) return d
+        const nextExpiry = patch.expiryDate !== undefined ? patch.expiryDate : d.expiryDate
+        const nextStoredLc = patch.lifecycle !== undefined ? patch.lifecycle : d.lifecycle
+        const { lifecycle, daysRemaining } = computeDocumentLifecycle(nextExpiry, nextStoredLc)
+        const nextFacts =
+          patch.facts !== undefined
+            ? patch.replaceFacts
+              ? { ...patch.facts }
+              : { ...d.facts, ...patch.facts }
+            : d.facts
+        updatedDoc = {
+          ...d,
+          title: patch.title ?? d.title,
+          owner: patch.owner ?? d.owner,
+          category: patch.category ?? d.category,
+          taxYear: patch.taxYear ?? d.taxYear,
+          lifecycle,
+          daysRemaining,
+          issuer: patch.issuer !== undefined ? patch.issuer : d.issuer,
+          issueDate: patch.issueDate !== undefined ? patch.issueDate : d.issueDate,
+          expiryDate: nextExpiry,
+          packets: patch.packets ?? d.packets,
+          facts: nextFacts,
+          summary: patch.summary !== undefined ? patch.summary : d.summary,
+          searchKeywords: patch.searchKeywords ?? d.searchKeywords,
+          sensitivity: patch.sensitivity ?? d.sensitivity,
+          pinnedWallet: patch.pinnedWallet ?? d.pinnedWallet,
+          verified: patch.verified ?? d.verified,
+          updatedAt: new Date().toISOString(),
+        }
+        return updatedDoc
+      }),
+    )
+    showToast('success', patch.verified ? 'Document verified & indexed' : 'Document updated')
+    return updatedDoc
+  }
+
+  const deleteDocument = async (docId: string): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Deleting document...',
+        async () => {
+          await apiFetch(`/api/v1/documents/${encodeURIComponent(docId)}`, { method: 'DELETE' })
+          setDocuments((prev) => prev.filter((d) => d.id !== docId))
+        },
+        'Document deleted',
+      )
+    } else {
+      setDocuments((prev) => prev.filter((d) => d.id !== docId))
+      showToast('info', 'Document deleted')
+    }
+    if (selectedDocumentId === docId) {
+      closeDocumentInspector()
+    }
+  }
+
+  const reextractDocument = async (
+    docId: string,
+    forceOverwrite = false,
+  ): Promise<DocumentItem | null> => {
+    if (mode === 'live') {
+      return trackAction(
+        'Re-extracting document facts...',
+        async () => {
+          const raw = await apiFetch<RawDocumentItem>(
+            `/api/v1/documents/${encodeURIComponent(docId)}/extract`,
+            { method: 'POST', body: JSON.stringify({ force_overwrite: forceOverwrite }) },
+          )
+          const mapped = mapRawDocument(raw)
+          setDocuments((prev) => prev.map((d) => (d.id === docId ? mapped : d)))
+          return mapped
+        },
+        'Extraction refreshed',
+      )
+    }
+    showToast('info', 'Re-extraction complete (demo mode)')
+    return documents.find((d) => d.id === docId) ?? null
+  }
+
   const upsertBrainItem = async (input: BrainUpsertInput): Promise<BrainItem | null> => {
     const title = input.title.trim()
     if (!title) return null
@@ -5402,6 +5859,17 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         upsertBrainItem,
         patchBrainItem,
         deleteBrainItem,
+        documents,
+        documentsLoading,
+        selectedDocumentId,
+        openDocumentInspector,
+        closeDocumentInspector,
+        loadDocuments,
+        searchDocuments,
+        uploadDocument,
+        updateDocument,
+        deleteDocument,
+        reextractDocument,
         goalMap,
         goalMapLoading,
         goalMapLens,

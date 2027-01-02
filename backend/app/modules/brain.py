@@ -535,6 +535,10 @@ def get_brain_briefing(
         1 for t in open_todos if t.get("date") and str(t["date"])[:10] == today_iso
     )
 
+    from app.modules import documents as documents_mod
+
+    documents_expiring = documents_mod.get_expiring_briefing_summary(ctx, days=90)
+
     return {
         "scope": scope,
         "today": today_iso,
@@ -545,12 +549,14 @@ def get_brain_briefing(
             "due_today_todos": due_today_todos,
             "pinned": len(pinned_memories),
             "total_active": len(active_items),
+            "expiring_documents": documents_expiring["count"],
         },
         "pinned_memories": attach_presigned_urls(pinned_memories),
         "open_todos": attach_presigned_urls(open_todos[:25]),
         "recent_workouts": attach_presigned_urls(recent_workouts),
         "workout_stats": workout_stats,
         "all_tags": top_tags,
+        "documents_expiring": documents_expiring,
     }
 
 

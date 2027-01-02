@@ -100,6 +100,10 @@ def test_remote_and_local_mcp_feature_tool_parity() -> None:
         "get_goal_alignment_audit",
         "resolve_orphan_todo",
         "generate_executive_review",
+        "docs_search",
+        "docs_get_brief",
+        "docs_expiring",
+        "docs_upsert_metadata",
     ):
         assert name in remote_names, f"{name} missing from remote MCP"
         assert hasattr(server, name), f"{name} missing from local MCP"
@@ -447,4 +451,88 @@ def test_local_mcp_hbr_strategy_tools(monkeypatch: pytest.MonkeyPatch) -> None:
             "quarter": "2026-Q4",
         },
     )
+
+
+def test_local_mcp_document_hub_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> Any:
+        calls.append((method, path, json_body if json_body is not None else params))
+        return {"ok": True, "path": path}
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    # 1. docs_search sends mcp_mode=true for server-side sensitivity enforcement
+    server.docs_search(
+        query="papa sonet",
+        owner="Parents",
+        category="Vehicles",
+        tax_year="2026-27",
+        packet="Parents Essentials",
+        include_expired=True,
+        limit=100,
+    )
+    assert calls[-1] == (
+        "GET",
+        "/documents",
+        {
+            "mcp_mode": "true",
+            "include_expired": "true",
+            "limit": 50,
+            "q": "papa sonet",
+            "owner": "Parents",
+            "category": "Vehicles",
+            "tax_year": "2026-27",
+            "packet": "Parents Essentials",
+        },
+    )
+
+    # 2. docs_get_brief
+    server.docs_get_brief(owner="Hardik", packet="ILR 2028 Pack", topic="visa")
+    assert calls[-1] == (
+        "GET",
+        "/documents/brief",
+        {
+            "include_expired": "false",
+            "owner": "Hardik",
+            "packet": "ILR 2028 Pack",
+            "topic": "visa",
+        },
+    )
+
+    # 3. docs_expiring
+    server.docs_expiring(days=60, owner="Parents")
+    assert calls[-1] == (
+        "GET",
+        "/documents/expiring",
+        {"days": 60, "owner": "Parents"},
+    )
+
+    # 4. docs_upsert_metadata accepts both list[{key, value}] and dict facts + URL-encodes doc_id
+    server.docs_upsert_metadata(
+        doc_id="doc/1",
+        facts=[{"key": "policy_number", "value": "POL-123"}],
+        sensitivity="mcp_masked",
+        verified=True,
+    )
+    assert calls[-1] == (
+        "PATCH",
+        "/documents/doc%2F1",
+        {
+            "replace_facts": False,
+            "facts": {"policy_number": "POL-123"},
+            "sensitivity": "mcp_masked",
+            "verified": True,
+        },
+    )
+
+    with pytest.raises(ValueError, match="doc_id is required"):
+        server.docs_upsert_metadata(doc_id="   ", verified=True)
 

@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 47 remote Arca tools execute directly in-process against DynamoDB.
+all 51 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from app.models import (
     CategoryRuleCreate,
     DevJobActionRequest,
     DevJobCreate,
+    DocumentPatch,
     ExecutiveReviewGenerateRequest,
     ExpenseBatchUpdateRequest,
     ExpenseCommitItem,
@@ -54,6 +55,7 @@ from app.models import (
 from app.modules import (
     brain,
     dev_jobs,
+    documents,
     expenses,
     focus,
     goal_map,
@@ -70,6 +72,7 @@ from app.modules.oauth import (
     public_base_url,
     verify_oauth_access_token,
 )
+from app.services.doc_extractor import project_doc_for_mcp
 from app.services.market import get_commodity_prices_per_gram, get_fx_rates
 
 router = APIRouter(tags=["mcp"])
@@ -112,7 +115,13 @@ SERVER_INSTRUCTIONS = (
     "trade-off gate, leading vs. lagging indicator audits, orphan Second Brain todo detection, "
     "and double-loop quarterly reviews), use `get_goal_alignment_audit`, `resolve_orphan_todo`, "
     "and `generate_executive_review` (and pass `pillar_state`, `indicator_type`, "
-    "`demote_pillar_id`, or `override_rationale` to `upsert_goal_node`)."
+    "`demote_pillar_id`, or `override_rationale` to `upsert_goal_node`). "
+    "For the S3-backed, facts-first Document Hub across Hardik, Saumya, Household, and Parents "
+    "(Ram Khandelwal, Anuradha Khandelwal, Mataji), use `docs_search` for sub-100ms BM25 + facet "
+    "lookups returning structured facts inline, `docs_get_brief` for a 1-call dossier with "
+    "aggregated facts and 15-minute S3 presigned URLs, `docs_expiring` for upcoming/expired "
+    "renewals, and `docs_upsert_metadata` to patch facts, facets, packets, expiry dates, "
+    "sensitivity tiers (`mcp_readable` / `mcp_masked` / `vault_only`), or search keywords."
 )
 
 
@@ -169,7 +178,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (47 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (51 Remote Arca Tools) ─────────────────────────────────────
 
 
 _GOAL_BINDING_SCHEMA: dict[str, Any] = {
@@ -1967,6 +1976,207 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _write_annotations(idempotent=False),
     },
+    # ── Arca Document Hub (S3 + Facts-First Index) ────────────────────────────
+    {
+        "name": "docs_search",
+        "description": (
+            "Search the family Document Hub using ranked BM25 keywords + 4-facet filters "
+            "(owner, category, tax_year, packet). Returns structured `facts`, Markdown `summary`, "
+            "`expiry_date`, and metadata inline without downloading PDFs. Server-enforces "
+            "sensitivity tiers (`mcp_readable`, `mcp_masked` last-4 redaction, `vault_only`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Keywords, synonyms, or IDs "
+                        "(e.g. 'papa insurance', 'sonet', 'e65', 'passport')"
+                    ),
+                },
+                "owner": {
+                    "type": "string",
+                    "description": (
+                        "Filter by owner (e.g. 'Hardik', 'Saumya', 'Household', 'Parents', "
+                        "'Ram Khandelwal', 'Anuradha Khandelwal', 'Mataji')"
+                    ),
+                },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Filter by category (Identity & Cards, Immigration & Visas, Tax & ITR, "
+                        "Employment, Health, Housing & Bills, Vehicles, Education, Other)"
+                    ),
+                },
+                "tax_year": {
+                    "type": "string",
+                    "description": (
+                        "Filter by tax/validity year (e.g. 'FY 2024-25', '2026-27', 'Evergreen')"
+                    ),
+                },
+                "packet": {
+                    "type": "string",
+                    "description": (
+                        "Filter by collection packet (e.g. 'ITR 2024-25', 'ILR 2028 Pack')"
+                    ),
+                },
+                "include_expired": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include expired documents (default false)",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 20,
+                    "description": "Max documents to return (1-50)",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "docs_get_brief",
+        "description": (
+            "1-call aggregated dossier across matching Document Hub entries for an owner, packet, "
+            "or topic. Returns aggregated structured `facts`, upcoming expiry alerts, and fresh "
+            "15-minute S3 presigned preview/download URLs (redacted for `mcp_masked`/`vault_only`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "owner": {
+                    "type": "string",
+                    "description": "Owner name or 'Parents' group (optional)",
+                },
+                "packet": {
+                    "type": "string",
+                    "description": (
+                        "Packet name such as 'ITR 2024-25' or 'ILR 2028 Pack' (optional)"
+                    ),
+                },
+                "topic": {
+                    "type": "string",
+                    "description": (
+                        "Topic or keyword filter (e.g. 'visa', 'car insurance', 'health')"
+                    ),
+                },
+                "include_expired": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include expired documents in the brief (default false)",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "docs_expiring",
+        "description": (
+            "List active family documents expiring within N days (default 90) or already expired, "
+            "sorted soonest-first with `days_remaining` and urgency bands (`expired`, `critical`, "
+            "`soon`). Metadata-only; never leaks `vault_only` or unmasked `mcp_masked` facts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 730,
+                    "default": 90,
+                    "description": "Lookahead window in days (default 90)",
+                },
+                "owner": {
+                    "type": "string",
+                    "description": "Optional owner filter (e.g. 'Hardik', 'Parents')",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "docs_upsert_metadata",
+        "description": (
+            "Update Document Hub metadata directly from chat: patch structured `facts` (merged by "
+            "default, or replaced when `replace_facts=true`), facets (`owner`, `category`, "
+            "`tax_year`, `lifecycle`), `packets`, `expiry_date`, `sensitivity`, `pinned_wallet`, "
+            "`verified`, `summary`, or `search_keywords`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_id": {
+                    "type": "string",
+                    "description": "Document ID (`doc_...`) from docs_search or docs_expiring",
+                },
+                "title": {"type": "string", "description": "Updated document title"},
+                "owner": {"type": "string", "description": "Document owner preset or name"},
+                "category": {"type": "string", "description": "Document category"},
+                "tax_year": {"type": "string", "description": "Tax/validity year or 'Evergreen'"},
+                "lifecycle": {
+                    "type": "string",
+                    "enum": ["active", "expiring_soon", "expired", "archived"],
+                },
+                "issuer": {"type": "string", "description": "Issuing authority/insurer/provider"},
+                "issue_date": {
+                    "type": "string",
+                    "description": "YYYY-MM-DD issue date (or empty string to clear)",
+                },
+                "expiry_date": {
+                    "type": "string",
+                    "description": "YYYY-MM-DD expiry date (or empty string to clear)",
+                },
+                "packets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Collection packets (e.g. ['ITR 2024-25', 'ILR 2028 Pack'])",
+                },
+                "facts": {
+                    "type": "array",
+                    "description": (
+                        "Structured key-value facts to merge (or replace when replace_facts=true)"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string", "description": "Snake_case fact key"},
+                            "value": {"type": "string", "description": "Fact value"},
+                        },
+                        "required": ["key", "value"],
+                    },
+                },
+                "replace_facts": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true to replace all existing facts instead of merging",
+                },
+                "summary": {"type": "string", "description": "Markdown summary"},
+                "search_keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "BM25 synonym keywords (e.g. ['papa', 'sonet', 'e65'])",
+                },
+                "sensitivity": {
+                    "type": "string",
+                    "enum": ["mcp_readable", "mcp_masked", "vault_only"],
+                    "description": "MCP visibility tier",
+                },
+                "pinned_wallet": {
+                    "type": "boolean",
+                    "description": "Pin to Quick-Grab Wallet Cards strip",
+                },
+                "verified": {
+                    "type": "boolean",
+                    "description": "Mark document verified & indexed",
+                },
+            },
+            "required": ["doc_id"],
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
 ]
 
 
@@ -2117,6 +2327,8 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                 "by_category_gbp": dict(sorted(by_cat.items(), key=lambda x: x[1], reverse=True)),
             },
             "brain": brief,
+            "documents_expiring": brief.get("documents_expiring")
+            or documents.get_expiring_briefing_summary(ctx, days=90),
         }
 
     if name == "get_net_worth":
@@ -2969,6 +3181,84 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             payload=ExecutiveReviewGenerateRequest(**rev_kw),
             ctx=ctx,
         )
+
+    if name == "docs_search":
+        return documents.search_documents_for_mcp(
+            ctx,
+            query=str(args.get("query") or ""),
+            owner=str(args["owner"]).strip() if args.get("owner") else None,
+            category=str(args["category"]).strip() if args.get("category") else None,
+            tax_year=str(args["tax_year"]).strip() if args.get("tax_year") else None,
+            packet=str(args["packet"]).strip() if args.get("packet") else None,
+            include_expired=bool(args.get("include_expired", False)),
+            limit=max(1, min(int(args.get("limit") or 20), 50)),
+        )
+
+    if name == "docs_get_brief":
+        return documents.get_brief_for_mcp(
+            ctx,
+            owner=str(args["owner"]).strip() if args.get("owner") else None,
+            packet=str(args["packet"]).strip() if args.get("packet") else None,
+            topic=str(args["topic"]).strip() if args.get("topic") else None,
+            include_expired=bool(args.get("include_expired", False)),
+        )
+
+    if name == "docs_expiring":
+        return documents.get_expiring_documents_summary(
+            ctx,
+            days=max(1, min(int(args.get("days") or 90), 730)),
+            owner=str(args["owner"]).strip() if args.get("owner") else None,
+        )
+
+    if name == "docs_upsert_metadata":
+        doc_id = str(args.get("doc_id") or "").strip()
+        if not doc_id:
+            raise ValueError("doc_id is required")
+        patch_kw: dict[str, Any] = {}
+        for field in (
+            "title",
+            "owner",
+            "category",
+            "tax_year",
+            "lifecycle",
+            "issuer",
+            "summary",
+            "sensitivity",
+        ):
+            if args.get(field) is not None:
+                patch_kw[field] = str(args[field])
+        for date_field in ("issue_date", "expiry_date"):
+            if date_field in args:
+                patch_kw[date_field] = (
+                    str(args[date_field]) if args[date_field] is not None else None
+                )
+        if args.get("packets") is not None:
+            patch_kw["packets"] = [str(p) for p in args["packets"]]
+        if args.get("search_keywords") is not None:
+            patch_kw["search_keywords"] = [str(k) for k in args["search_keywords"]]
+        if args.get("facts") is not None:
+            raw_facts = args["facts"]
+            facts_map: dict[str, Any] = {}
+            if isinstance(raw_facts, dict):
+                facts_map = dict(raw_facts)
+            elif isinstance(raw_facts, list):
+                for entry in raw_facts:
+                    if isinstance(entry, dict) and entry.get("key"):
+                        facts_map[str(entry["key"]).strip()] = entry.get("value", "")
+            patch_kw["facts"] = facts_map
+        if args.get("replace_facts") is not None:
+            patch_kw["replace_facts"] = bool(args["replace_facts"])
+        if args.get("pinned_wallet") is not None:
+            patch_kw["pinned_wallet"] = bool(args["pinned_wallet"])
+        if args.get("verified") is not None:
+            patch_kw["verified"] = bool(args["verified"])
+
+        updated = documents.patch_document(
+            doc_id=doc_id,
+            payload=DocumentPatch(**patch_kw),
+            ctx=ctx,
+        )
+        return project_doc_for_mcp(updated, include_urls=False)
 
     raise KeyError(f"Unknown tool: {name}")
 
