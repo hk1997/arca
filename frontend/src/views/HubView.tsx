@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react'
 import { type FinancialGoal, convertCurrency, formatMoney } from '../data/mockData'
+import { FeatureJobsCard } from '../components/FeatureJobsCard'
 import { WhatsAppIntegrationCard } from '../components/WhatsAppIntegrationCard'
 import { WisdomHatchTrackerCard } from '../components/WisdomHatchTrackerCard'
 import { apiFetch } from '../lib/api'
@@ -567,6 +568,9 @@ export function HubView() {
           ))}
         </ul>
       </section>
+
+      {/* Autonomous Feature Pipeline (Owner-Only, Mac Worker & GitHub Status) */}
+      <FeatureJobsCard mode={mode} />
 
       {/* WhatsApp Selective Capture */}
       <WhatsAppIntegrationCard mode={mode} householdMembers={householdMembers} />
