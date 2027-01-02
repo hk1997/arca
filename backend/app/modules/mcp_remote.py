@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 44 remote Arca tools execute directly in-process against DynamoDB.
+all 47 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from app.models import (
     CategoryRuleCreate,
     DevJobActionRequest,
     DevJobCreate,
+    ExecutiveReviewGenerateRequest,
     ExpenseBatchUpdateRequest,
     ExpenseCommitItem,
     ExpenseCommitRequest,
@@ -43,6 +44,7 @@ from app.models import (
     ManualTradeBulkRequest,
     ManualTradeCreate,
     MilestonePremortemUpdate,
+    OrphanResolveRequest,
     PortfolioCreate,
     TradeDeleteRequest,
     TradeMoveRequest,
@@ -55,6 +57,7 @@ from app.modules import (
     expenses,
     focus,
     goal_map,
+    goal_strategy,
     goals,
     portfolio,
     trackers,
@@ -104,7 +107,12 @@ SERVER_INSTRUCTIONS = (
     "batch creation with temporary parent refs), and `delete_goal_node`. "
     "For the Huberman Focus Execution layer (90-minute ultradian focus sprints, friction-overcome "
     "RPE logs, daily cognitive/workout overload guardrails, and Milestone Pre-Mortem recovery "
-    "rules), use `log_focus_sprint`, `get_focus_telemetry`, and `update_milestone_premortem`."
+    "rules), use `log_focus_sprint`, `get_focus_telemetry`, and `update_milestone_premortem`. "
+    "For HBR Strategy, Alignment Lens & Quarterly Executive Reviews (Porter 3-active-pillar "
+    "trade-off gate, leading vs. lagging indicator audits, orphan Second Brain todo detection, "
+    "and double-loop quarterly reviews), use `get_goal_alignment_audit`, `resolve_orphan_todo`, "
+    "and `generate_executive_review` (and pass `pillar_state`, `indicator_type`, "
+    "`demote_pillar_id`, or `override_rationale` to `upsert_goal_node`)."
 )
 
 
@@ -161,7 +169,7 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (41 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (47 Remote Arca Tools) ─────────────────────────────────────
 
 
 _GOAL_BINDING_SCHEMA: dict[str, Any] = {
@@ -1594,6 +1602,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                 "maximum": 20,
                                 "default": 1,
                             },
+                            "pillar_state": {
+                                "type": "string",
+                                "enum": ["active", "maintenance", "archived"],
+                                "default": "active",
+                                "description": (
+                                    "Porter branch state for pillars (max 3 active soft cap)"
+                                ),
+                            },
+                            "indicator_type": {
+                                "type": "string",
+                                "enum": ["lagging", "leading", "unclassified"],
+                                "description": (
+                                    "Leading vs. lagging classification (milestones default to "
+                                    "lagging; leaves default to leading)"
+                                ),
+                            },
+                            "demote_pillar_id": {
+                                "type": "string",
+                                "description": (
+                                    "Existing active pillar ID to move to maintenance mode when "
+                                    "activating a 4th active pillar"
+                                ),
+                            },
+                            "override_rationale": {
+                                "type": "string",
+                                "description": (
+                                    "Explicit rationale (min 5 chars) to override the 3-active-"
+                                    "pillar Porter soft cap"
+                                ),
+                            },
                         },
                         "required": ["tier", "title"],
                     },
@@ -1647,6 +1685,33 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "minimum": 1,
                     "maximum": 20,
                     "description": "Estimated 90-minute ultradian sprints required",
+                },
+                "pillar_state": {
+                    "type": "string",
+                    "enum": ["active", "maintenance", "archived"],
+                    "description": (
+                        "Porter branch state for pillar nodes (soft cap of 3 active pillars)"
+                    ),
+                },
+                "indicator_type": {
+                    "type": "string",
+                    "enum": ["lagging", "leading", "unclassified"],
+                    "description": (
+                        "Classify milestone/leaf as lagging outcome or controllable leading input"
+                    ),
+                },
+                "demote_pillar_id": {
+                    "type": "string",
+                    "description": (
+                        "Existing active pillar ID to move to maintenance mode to fund a 4th "
+                        "active pillar"
+                    ),
+                },
+                "override_rationale": {
+                    "type": "string",
+                    "description": (
+                        "Explicit rationale (min 5 chars) to override the 3-active-pillar cap"
+                    ),
                 },
                 "clear_binding": {
                     "type": "boolean",
@@ -1791,6 +1856,116 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["node_id", "likely_failure_point", "recovery_rule"],
         },
         "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "get_goal_alignment_audit",
+        "description": (
+            "Run the HBR Strategic Alignment Audit on the Goal Mind Map: Porter active/maintenance/"
+            "archived pillar allocation & over-allocated capacity warnings, unwired lagging "
+            "milestones missing a controllable leading Leaf Node, orphan open Second Brain todos "
+            "not linked to any goal node, trade-off history, latest weekly sweep, and alignment "
+            "score (0-100)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["household", "solo"],
+                    "default": "household",
+                },
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "GBP",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "resolve_orphan_todo",
+        "description": (
+            "Resolve an unlinked orphan Second Brain todo surfaced by `get_goal_alignment_audit`: "
+            "`link` it to a Goal Mind Map pillar/milestone/leaf (`goal_node_id`), `defer` it "
+            "(pushing due date and incrementing deferral_count), or `archive` to prune unaligned "
+            "busywork."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "brain_item_id": {
+                    "type": "string",
+                    "description": "Orphan Second Brain todo ID from get_goal_alignment_audit",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["link", "defer", "archive"],
+                    "description": "Action to resolve the orphan todo",
+                },
+                "goal_node_id": {
+                    "type": "string",
+                    "description": "Target Goal Mind Map node ID (required when action='link')",
+                },
+                "defer_days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 180,
+                    "default": 7,
+                    "description": "Days to push due date when action='defer' (default 7)",
+                },
+                "defer_until": {
+                    "type": "string",
+                    "description": "Optional explicit YYYY-MM-DD due date when action='defer'",
+                },
+            },
+            "required": ["brain_item_id", "action"],
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "generate_executive_review",
+        "description": (
+            "Generate a Quarterly Double-Loop Executive Review memo synthesizing Arca goal "
+            "progress, focus sprint load, over-allocated branches, unwired lagging goals, "
+            "repeatedly deferred or stagnant milestones/todos, and double-loop strategic "
+            "reflection questions ('Is this still the right target?'). Optionally saves the memo "
+            "into Second Brain when `save_to_brain=true`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "quarter": {
+                    "type": "string",
+                    "description": (
+                        "Optional quarter formatted as YYYY-Q1..Q4 (defaults to current)"
+                    ),
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["household", "solo"],
+                    "default": "household",
+                },
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "GBP",
+                },
+                "stagnant_days": {
+                    "type": "integer",
+                    "minimum": 7,
+                    "maximum": 180,
+                    "default": 30,
+                    "description": "Days without progress before flagging low-progress milestones",
+                },
+                "save_to_brain": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true to also save the executive memo to Second Brain notes",
+                },
+            },
+        },
+        "annotations": _write_annotations(idempotent=False),
     },
 ]
 
@@ -2595,13 +2770,30 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                     node_kw["scheduled_date"] = str(entry["scheduled_date"])
                 if entry.get("estimated_sprints") is not None:
                     node_kw["estimated_sprints"] = int(entry["estimated_sprints"])
+                if entry.get("pillar_state"):
+                    node_kw["pillar_state"] = str(entry["pillar_state"])
+                if entry.get("indicator_type"):
+                    node_kw["indicator_type"] = str(entry["indicator_type"])
+                if entry.get("demote_pillar_id"):
+                    node_kw["demote_pillar_id"] = str(entry["demote_pillar_id"])
+                if entry.get("override_rationale"):
+                    node_kw["override_rationale"] = str(entry["override_rationale"])
                 if isinstance(entry.get("binding"), dict):
                     node_kw["binding"] = GoalNodeBinding(**entry["binding"])
                 batch_models.append(GoalNodeUpsert(**node_kw))
-            return goal_map.batch_upsert_goal_nodes(
-                payload=GoalNodeBatchUpsert(nodes=batch_models),
-                ctx=ctx,
-            )
+            try:
+                return goal_map.batch_upsert_goal_nodes(
+                    payload=GoalNodeBatchUpsert(nodes=batch_models),
+                    ctx=ctx,
+                )
+            except HTTPException as exc:
+                if (
+                    exc.status_code == 409
+                    and isinstance(exc.detail, dict)
+                    and exc.detail.get("code") == "TRADE_OFF_GATE_REQUIRED"
+                ):
+                    return {"trade_off_gate_required": True, **exc.detail}
+                raise
 
         existing_id = str(args.get("id") or "").strip()
         if existing_id:
@@ -2621,6 +2813,10 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                 "friction_level",
                 "scheduled_date",
                 "estimated_sprints",
+                "pillar_state",
+                "indicator_type",
+                "demote_pillar_id",
+                "override_rationale",
             ):
                 if key in args and args[key] is not None:
                     patch_kw[key] = args[key]
@@ -2628,11 +2824,20 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                 patch_kw["binding"] = None
             elif isinstance(args.get("binding"), dict):
                 patch_kw["binding"] = GoalNodeBinding(**args["binding"])
-            return goal_map.patch_goal_node(
-                node_id=existing_id,
-                payload=GoalNodePatch(**patch_kw),
-                ctx=ctx,
-            )
+            try:
+                return goal_map.patch_goal_node(
+                    node_id=existing_id,
+                    payload=GoalNodePatch(**patch_kw),
+                    ctx=ctx,
+                )
+            except HTTPException as exc:
+                if (
+                    exc.status_code == 409
+                    and isinstance(exc.detail, dict)
+                    and exc.detail.get("code") == "TRADE_OFF_GATE_REQUIRED"
+                ):
+                    return {"trade_off_gate_required": True, **exc.detail}
+                raise
 
         if not args.get("tier") or not args.get("title"):
             raise ValueError("Provide tier and title when creating a new goal node, or nodes array")
@@ -2660,12 +2865,29 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             create_kw["scheduled_date"] = str(args["scheduled_date"])
         if args.get("estimated_sprints") is not None:
             create_kw["estimated_sprints"] = int(args["estimated_sprints"])
+        if args.get("pillar_state"):
+            create_kw["pillar_state"] = str(args["pillar_state"])
+        if args.get("indicator_type"):
+            create_kw["indicator_type"] = str(args["indicator_type"])
+        if args.get("demote_pillar_id"):
+            create_kw["demote_pillar_id"] = str(args["demote_pillar_id"])
+        if args.get("override_rationale"):
+            create_kw["override_rationale"] = str(args["override_rationale"])
         if isinstance(args.get("binding"), dict):
             create_kw["binding"] = GoalNodeBinding(**args["binding"])
-        return goal_map.upsert_goal_node(
-            payload=GoalNodeUpsert(**create_kw),
-            ctx=ctx,
-        )
+        try:
+            return goal_map.upsert_goal_node(
+                payload=GoalNodeUpsert(**create_kw),
+                ctx=ctx,
+            )
+        except HTTPException as exc:
+            if (
+                exc.status_code == 409
+                and isinstance(exc.detail, dict)
+                and exc.detail.get("code") == "TRADE_OFF_GATE_REQUIRED"
+            ):
+                return {"trade_off_gate_required": True, **exc.detail}
+            raise
 
     if name == "delete_goal_node":
         return goal_map.delete_goal_node(
@@ -2709,6 +2931,42 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                 likely_failure_point=str(args.get("likely_failure_point") or ""),
                 recovery_rule=str(args.get("recovery_rule") or ""),
             ),
+            ctx=ctx,
+        )
+
+    if name == "get_goal_alignment_audit":
+        return goal_strategy.get_alignment_audit(
+            scope=str(args.get("scope") or "household"),  # type: ignore[arg-type]
+            currency=str(args.get("currency") or "GBP"),  # type: ignore[arg-type]
+            ctx=ctx,
+        )
+
+    if name == "resolve_orphan_todo":
+        res_kw: dict[str, Any] = {
+            "action": str(args["action"]).strip(),
+            "defer_days": max(1, min(180, int(args.get("defer_days") or 7))),
+        }
+        if args.get("goal_node_id"):
+            res_kw["goal_node_id"] = str(args["goal_node_id"]).strip()
+        if args.get("defer_until"):
+            res_kw["defer_until"] = str(args["defer_until"]).strip()
+        return goal_strategy.resolve_orphan_todo(
+            brain_item_id=str(args["brain_item_id"]).strip(),
+            payload=OrphanResolveRequest(**res_kw),
+            ctx=ctx,
+        )
+
+    if name == "generate_executive_review":
+        rev_kw: dict[str, Any] = {
+            "scope": str(args.get("scope") or "household"),
+            "currency": str(args.get("currency") or "GBP"),
+            "stagnant_days": max(7, min(180, int(args.get("stagnant_days") or 30))),
+            "save_to_brain": bool(args.get("save_to_brain", False)),
+        }
+        if args.get("quarter"):
+            rev_kw["quarter"] = str(args["quarter"]).strip()
+        return goal_strategy.generate_executive_review(
+            payload=ExecutiveReviewGenerateRequest(**rev_kw),
             ctx=ctx,
         )
 

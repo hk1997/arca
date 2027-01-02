@@ -617,6 +617,20 @@ export const INITIAL_BRAIN_ITEMS: BrainItem[] = [
     metadata: { priority: 'medium' },
   },
   {
+    id: 'br_demo_todo3',
+    type: 'todo',
+    title: 'Sort old desk cables & archive paper receipts',
+    content: 'Unlinked admin chore surfaced by Alignment Lens Orphan Work Detection.',
+    status: 'open',
+    date: '2026-11-15',
+    pinned: false,
+    tags: ['admin'],
+    searchKeywords: ['desk', 'cables', 'receipts', 'clutter'],
+    visibility: 'solo',
+    source: 'web',
+    metadata: { priority: 'low', deferral_count: 2 },
+  },
+  {
     id: 'br_demo_w1',
     type: 'workout',
     title: 'Push Day (Chest & Shoulders)',
@@ -670,6 +684,177 @@ export type GoalHealthStatus = 'green' | 'amber' | 'red' | 'neutral'
 export type GoalFrictionLevel = 'low' | 'medium' | 'high'
 export type FocusSprintStatus = 'completed' | 'aborted'
 export type UltradianLoadStatus = 'optimal' | 'caution' | 'overloaded'
+export type GoalPillarState = 'active' | 'maintenance' | 'archived'
+export type GoalIndicatorType = 'lagging' | 'leading' | 'unclassified'
+export type OrphanResolveAction = 'link' | 'defer' | 'archive'
+
+export interface TradeOffGateActivePillar {
+  id: string
+  title: string
+  visibility: BrainVisibility
+}
+
+export interface TradeOffGatePayload {
+  code: 'TRADE_OFF_GATE_REQUIRED'
+  message: string
+  activePillarCap: number
+  activePillarCount: number
+  activePillars: TradeOffGateActivePillar[]
+}
+
+export interface PillarAllocationSummary {
+  id: string
+  title: string
+  pillarState: GoalPillarState
+  health: GoalHealthStatus
+  progressPct: number | null
+  activeMilestones: number
+  activeLeaves: number
+  openLinkedTodos: number
+  overallocated: boolean
+  warnings: string[]
+  overrideRationale?: string | null
+}
+
+export interface UnwiredLaggingMilestone {
+  id: string
+  title: string
+  parentId: string | null
+  pillarId: string | null
+  pillarTitle: string | null
+  indicatorType: GoalIndicatorType
+  health: GoalHealthStatus
+  progressPct: number | null
+  dueDate: string | null
+  reason: string
+}
+
+export interface OrphanTodoItem {
+  id: string
+  title: string
+  content: string
+  date: string | null
+  isOverdue: boolean
+  priority: 'low' | 'medium' | 'high'
+  tags: string[]
+  visibility: BrainVisibility
+  deferralCount: number
+}
+
+export interface WeeklyOrphanSweep {
+  sweptAt: string
+  openTodosCount: number
+  linkedTodosCount: number
+  orphanCount: number
+  orphanRatioPct: number
+  orphanIds: string[]
+}
+
+export interface TradeOffAuditEntry {
+  id: string
+  actorId?: string
+  action: 'swap_to_maintenance' | 'explicit_override'
+  activatedPillarId: string
+  activatedPillarTitle: string
+  demotedPillarId: string | null
+  demotedPillarTitle: string | null
+  rationale: string
+  activeCountAfter: number
+  createdAt: string
+}
+
+export interface GoalAlignmentAudit {
+  scope: ViewScope
+  currency: CurrencyCode
+  alignmentScore: number
+  branchAllocation: {
+    activePillarCap: number
+    activeCount: number
+    maintenanceCount: number
+    archivedCount: number
+    overCap: boolean
+    activePillars: PillarAllocationSummary[]
+    maintenancePillars: PillarAllocationSummary[]
+    archivedPillars: Array<{
+      id: string
+      title: string
+      pillarState: GoalPillarState
+      health: GoalHealthStatus
+      progressPct: number | null
+    }>
+    overallocatedPillars: PillarAllocationSummary[]
+    capacityWarnings: string[]
+  }
+  indicatorAudit: {
+    wiredLaggingCount: number
+    unwiredLaggingCount: number
+    leadingMilestoneCount: number
+    unwiredLaggingMilestones: UnwiredLaggingMilestone[]
+  }
+  orphanWork: {
+    openTodosCount: number
+    linkedTodosCount: number
+    orphanCount: number
+    orphanRatioPct: number
+    orphanTodos: OrphanTodoItem[]
+    latestWeeklySweep: WeeklyOrphanSweep | null
+  }
+  tradeOffHistory: TradeOffAuditEntry[]
+  computedAt: string
+}
+
+export interface ExecutiveReviewFlaggedMilestone {
+  id: string
+  title: string
+  pillarTitle: string | null
+  status: GoalNodeStatus
+  health: GoalHealthStatus
+  progressPct: number | null
+  dueDate: string | null
+  deferralCount: number
+  reasons: string[]
+}
+
+export interface ExecutiveReviewFlaggedTodo {
+  id: string
+  title: string
+  date: string | null
+  deferralCount: number
+  reasons: string[]
+}
+
+export interface ExecutiveReviewMemo {
+  id: string
+  quarter: string
+  scope: ViewScope
+  currency: CurrencyCode
+  alignmentScore: number
+  metrics: {
+    overallProgressPct: number
+    alignmentScore: number
+    activePillarCount: number
+    activePillarCap: number
+    maintenancePillarCount: number
+    overallocatedPillarCount: number
+    porterOverridesCount: number
+    unwiredLaggingCount: number
+    orphanTodoCount: number
+    orphanRatioPct: number
+    flaggedMilestonesCount: number
+    flaggedTodosCount: number
+    focusSprints90d: number
+    focusHours90d: number
+    workouts30d: number
+  }
+  flaggedMilestones: ExecutiveReviewFlaggedMilestone[]
+  flaggedTodos: ExecutiveReviewFlaggedTodo[]
+  overallocatedPillars: PillarAllocationSummary[]
+  capacityWarnings: string[]
+  doubleLoopQuestions: string[]
+  markdownMemo: string
+  brainItemId: string | null
+  createdAt: string
+}
 
 export interface FocusReinforcement {
   triggered: boolean
@@ -797,6 +982,11 @@ export interface GoalMapNode {
   title: string
   description: string
   status: GoalNodeStatus
+  pillarState?: GoalPillarState
+  indicatorType?: GoalIndicatorType
+  deferralCount?: number
+  lastProgressAt?: string | null
+  overrideRationale?: string | null
   dueDate?: string | null
   sortOrder: number
   color?: string | null
@@ -826,6 +1016,9 @@ export interface GoalMapSummary {
   overallProgressPct: number
   completedLeaves: number
   totalLeaves: number
+  activePillarCount?: number
+  activePillarCap?: number
+  maintenancePillarCount?: number
 }
 
 export interface GoalMapGraph {
@@ -868,6 +1061,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: 'Wealth',
     description: 'Tax-efficient compounding & home deposit readiness.',
     status: 'active',
+    pillarState: 'active',
     sortOrder: 0,
     color: '#22c58b',
     binding: null,
@@ -881,6 +1075,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: 'Health',
     description: 'Consistent strength progression & recovery habits.',
     status: 'active',
+    pillarState: 'active',
     sortOrder: 1,
     color: '#e5a54b',
     binding: null,
@@ -894,6 +1089,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: 'Craft',
     description: 'Deep work, Arca engineering, and high-leverage systems.',
     status: 'active',
+    pillarState: 'active',
     sortOrder: 2,
     color: '#a855f7',
     binding: null,
@@ -907,6 +1103,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: 'London Flat Deposit',
     description: 'Auto-synced from London Flat Deposit financial goal.',
     status: 'active',
+    indicatorType: 'lagging',
     dueDate: '2028-06-01',
     sortOrder: 0,
     likelyFailurePoint: 'Unplanned travel or lifestyle creep dilutes monthly ISA transfers.',
@@ -925,6 +1122,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: 'HSBC £20k Safety Buffer',
     description: 'Live balance of HSBC Savings toward £20k target.',
     status: 'active',
+    indicatorType: 'lagging',
+    deferralCount: 2,
     dueDate: '2027-06-01',
     sortOrder: 1,
     binding: {
@@ -944,6 +1143,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: '80kg Bench Press PR',
     description: 'Tracked live from Second Brain workout logs.',
     status: 'active',
+    indicatorType: 'lagging',
     dueDate: '2027-09-01',
     sortOrder: 0,
     binding: {
@@ -962,6 +1162,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: '4 Workouts / Week',
     description: 'Rolling 7-day training volume.',
     status: 'active',
+    indicatorType: 'leading',
     sortOrder: 1,
     likelyFailurePoint: 'Back-to-back evening meetings cause skipped gym sessions.',
     recoveryRule: 'Drop immediately to a 25-minute morning kettlebell floor before 08:30 so cadence never breaks.',
@@ -980,6 +1181,7 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     title: 'Ship Living Goal Graph',
     description: 'Deliver Phase 1 mind map & daily review ritual.',
     status: 'active',
+    indicatorType: 'lagging',
     sortOrder: 0,
     likelyFailurePoint: 'Fragmented afternoon context-switching into Slack and minor UI polish.',
     recoveryRule: 'Enable Focus Lens, mute notifications for one 90m ultradian bout, and ship one vertical slice.',

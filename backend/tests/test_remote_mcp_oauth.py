@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 44 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 47 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,7 +255,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 44
+    assert len(tools) == 47
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_goal_map"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_goal_map"]["annotations"]["destructiveHint"] is False
@@ -278,7 +278,17 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     assert tool_map["update_milestone_premortem"]["annotations"]["readOnlyHint"] is False
     assert tool_map["update_milestone_premortem"]["annotations"]["destructiveHint"] is False
     assert tool_map["update_milestone_premortem"]["annotations"]["idempotentHint"] is True
-    # Strict Gemini JSON Schema check on Goal Mind Map & Focus tools
+    # Phase 3 HBR Strategy, Alignment Lens & Executive Review MCP tools
+    assert tool_map["get_goal_alignment_audit"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["get_goal_alignment_audit"]["annotations"]["destructiveHint"] is False
+    assert tool_map["get_goal_alignment_audit"]["annotations"]["idempotentHint"] is True
+    assert tool_map["resolve_orphan_todo"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["resolve_orphan_todo"]["annotations"]["destructiveHint"] is False
+    assert tool_map["resolve_orphan_todo"]["annotations"]["idempotentHint"] is True
+    assert tool_map["generate_executive_review"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["generate_executive_review"]["annotations"]["destructiveHint"] is False
+    assert tool_map["generate_executive_review"]["annotations"]["idempotentHint"] is False
+    # Strict Gemini JSON Schema check on Goal Mind Map, Focus & HBR Strategy tools
     for gm_tool in (
         "get_goal_map",
         "upsert_goal_node",
@@ -286,6 +296,9 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
         "log_focus_sprint",
         "get_focus_telemetry",
         "update_milestone_premortem",
+        "get_goal_alignment_audit",
+        "resolve_orphan_todo",
+        "generate_executive_review",
     ):
         schema_str = json.dumps(tool_map[gm_tool]["inputSchema"])
         for forbidden in ("anyOf", "oneOf", "$defs", "$ref", "additionalProperties"):
@@ -809,5 +822,57 @@ def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
     assert tel_res["summary"]["total_focus_minutes"] == 90
     assert len(tel_res["friction_logs"]) == 1
 
-    gm_del = call_tool(25, "delete_goal_node", {"node_id": core_id, "cascade": True})
-    assert gm_del["deleted_count"] == 4
+    # 11. Phase 3 HBR Strategy MCP tools: audit, orphan resolve, review & Porter gate
+    orphan_todo = call_tool(
+        25,
+        "brain_upsert",
+        {
+            "type": "todo",
+            "title": "Sort random receipts",
+            "visibility": "solo",
+        },
+    )
+    audit_res = call_tool(
+        26,
+        "get_goal_alignment_audit",
+        {"scope": "household", "currency": "GBP"},
+    )
+    assert audit_res["branch_allocation"]["active_count"] == 1
+    assert audit_res["orphan_work"]["orphan_count"] == 1
+    assert audit_res["orphan_work"]["orphan_todos"][0]["id"] == orphan_todo["id"]
+
+    resolved_orphan = call_tool(
+        27,
+        "resolve_orphan_todo",
+        {
+            "brain_item_id": orphan_todo["id"],
+            "action": "link",
+            "goal_node_id": ms_id,
+        },
+    )
+    assert resolved_orphan["status"] == "resolved"
+    assert resolved_orphan["goal_node_id"] == ms_id
+
+    review_res = call_tool(
+        28,
+        "generate_executive_review",
+        {"quarter": "2026-Q4", "scope": "household", "save_to_brain": True},
+    )
+    assert review_res["quarter"] == "2026-Q4"
+    assert review_res["brain_item_id"] is not None
+    assert len(review_res["double_loop_questions"]) >= 1
+
+    # Add 2 more active pillars (total 3) then verify 4th returns structured trade_off_gate_required
+    call_tool(29, "upsert_goal_node", {"tier": "pillar", "parent_id": core_id, "title": "Health"})
+    call_tool(30, "upsert_goal_node", {"tier": "pillar", "parent_id": core_id, "title": "Craft"})
+    gate_res = call_tool(
+        31,
+        "upsert_goal_node",
+        {"tier": "pillar", "parent_id": core_id, "title": "4th Pillar"},
+    )
+    assert gate_res["trade_off_gate_required"] is True
+    assert gate_res["code"] == "TRADE_OFF_GATE_REQUIRED"
+    assert len(gate_res["active_pillars"]) == 3
+
+    gm_del = call_tool(32, "delete_goal_node", {"node_id": core_id, "cascade": True})
+    assert gm_del["deleted_count"] == 6

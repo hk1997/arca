@@ -11,6 +11,7 @@ import {
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   Brain,
   Check,
   CheckCircle2,
@@ -28,6 +29,7 @@ import {
   Sparkles,
   Target,
   Trash2,
+  Unlink,
   Users,
   User,
   X,
@@ -41,15 +43,26 @@ import {
   type GoalBindingMetric,
   type GoalFrictionLevel,
   type GoalHealthStatus,
+  type GoalIndicatorType,
   type GoalMapLens,
   type GoalMapNode,
   type GoalNodeBinding,
   type GoalNodeStatus,
   type GoalNodeTier,
+  type GoalPillarState,
+  type TradeOffGatePayload,
 } from '../data/mockData'
 import { computeFitTransform, computeGoalMapLayout, TIER_RADII } from '../lib/goalMapLayout'
-import { useArca } from '../state/arcaStore'
+import {
+  type GoalNodePatchInput,
+  type GoalNodeUpsertInput,
+  TradeOffGateError,
+  useArca,
+} from '../state/arcaStore'
+import { ExecutiveReviewModal } from './ExecutiveReviewModal'
 import { FocusExecutionPanel } from './FocusExecutionPanel'
+import { OrphanWorkDrawer } from './OrphanWorkDrawer'
+import { TradeOffGateModal } from './TradeOffGateModal'
 
 interface LensDefinition {
   id: GoalMapLens
@@ -75,9 +88,8 @@ const GOAL_MAP_LENSES: LensDefinition[] = [
   {
     id: 'alignment',
     label: 'Alignment',
-    description: 'Spend & time allocation vs declared life pillars',
-    available: false,
-    phaseBadge: 'Phase 3',
+    description: 'HBR strategy: Porter 3-pillar cap, unwired lagging goals & orphan work',
+    available: true,
   },
 ]
 
@@ -204,6 +216,13 @@ export function GoalMindMapPanel() {
     focusTelemetry,
     loadFocusTelemetry,
     updateMilestonePremortem,
+    alignmentAudit,
+    alignmentLoading,
+    executiveReviews,
+    loadAlignmentAudit,
+    resolveOrphanTodo,
+    runOrphanSweep,
+    generateExecutiveReview,
     goals,
     allAccounts,
     portfolios,
@@ -236,12 +255,24 @@ export function GoalMindMapPanel() {
   const [inlineFailurePoint, setInlineFailurePoint] = useState('')
   const [inlineRecoveryRule, setInlineRecoveryRule] = useState('')
 
+  // Phase 3 HBR Strategy UI state
+  const [orphanDrawerOpen, setOrphanDrawerOpen] = useState(false)
+  const [reviewModalOpen, setReviewModalOpen] = useState(false)
+  const [tradeOffPending, setTradeOffPending] = useState<{
+    gate: TradeOffGatePayload
+    pendingTitle: string
+    retry: (opts: { demotePillarId?: string; overrideRationale?: string }) => Promise<void>
+  } | null>(null)
+  const [tradeOffSubmitting, setTradeOffSubmitting] = useState(false)
+
   // Node form state
   const [formTier, setFormTier] = useState<GoalNodeTier>('pillar')
   const [formParentId, setFormParentId] = useState<string>('')
   const [formTitle, setFormTitle] = useState('')
   const [formDescription, setFormDescription] = useState('')
   const [formStatus, setFormStatus] = useState<GoalNodeStatus>('active')
+  const [formPillarState, setFormPillarState] = useState<GoalPillarState>('active')
+  const [formIndicatorType, setFormIndicatorType] = useState<GoalIndicatorType>('lagging')
   const [formDueDate, setFormDueDate] = useState('')
   const [formVisibility, setFormVisibility] = useState<BrainVisibility>('solo')
   const [formBindingKind, setFormBindingKind] = useState<GoalBindingKind | ''>('')
@@ -267,6 +298,18 @@ export function GoalMindMapPanel() {
   const selectedNode = useMemo(
     () => (selectedId ? nodesById.get(selectedId) ?? null : null),
     [nodesById, selectedId],
+  )
+
+  const isAlignmentLensActive = goalMapLens === 'alignment'
+
+  const unwiredLaggingIds = useMemo(
+    () => new Set(alignmentAudit.indicatorAudit.unwiredLaggingMilestones.map((m) => m.id)),
+    [alignmentAudit.indicatorAudit.unwiredLaggingMilestones],
+  )
+
+  const overallocatedPillarIds = useMemo(
+    () => new Set(alignmentAudit.branchAllocation.overallocatedPillars.map((p) => p.id)),
+    [alignmentAudit.branchAllocation.overallocatedPillars],
   )
 
   const activeFocusLeaf = useMemo(() => {
@@ -433,6 +476,8 @@ export function GoalMindMapPanel() {
     setFormTitle('')
     setFormDescription('')
     setFormStatus('active')
+    setFormPillarState('active')
+    setFormIndicatorType(tier === 'leaf' ? 'leading' : tier === 'milestone' ? 'lagging' : 'unclassified')
     setFormDueDate('')
     setFormVisibility('solo')
     setFormBindingKind('')
@@ -458,6 +503,11 @@ export function GoalMindMapPanel() {
     setFormTitle(node.title)
     setFormDescription(node.description)
     setFormStatus(node.status)
+    setFormPillarState(node.pillarState ?? 'active')
+    setFormIndicatorType(
+      node.indicatorType ??
+        (node.tier === 'leaf' ? 'leading' : node.tier === 'milestone' ? 'lagging' : 'unclassified'),
+    )
     setFormDueDate(node.dueDate ?? '')
     setFormVisibility(node.visibility)
     const b = node.binding
@@ -547,6 +597,60 @@ export function GoalMindMapPanel() {
     }
   }
 
+  const runPatchWithTradeOffGate = async (
+    nodeId: string,
+    nodeTitle: string,
+    patch: GoalNodePatchInput,
+  ) => {
+    try {
+      await patchGoalNode(nodeId, patch)
+      return true
+    } catch (err: unknown) {
+      if (err instanceof TradeOffGateError) {
+        setTradeOffPending({
+          gate: err.gate,
+          pendingTitle: nodeTitle,
+          retry: async (opts) => {
+            await patchGoalNode(nodeId, {
+              ...patch,
+              ...(opts.demotePillarId ? { demotePillarId: opts.demotePillarId } : {}),
+              ...(opts.overrideRationale ? { overrideRationale: opts.overrideRationale } : {}),
+            })
+            setDrawerMode('inspect')
+          },
+        })
+        return false
+      }
+      throw err
+    }
+  }
+
+  const runCreateWithTradeOffGate = async (input: GoalNodeUpsertInput) => {
+    try {
+      const created = await upsertGoalNode(input)
+      if (created) setSelectedId(created.id)
+      return true
+    } catch (err: unknown) {
+      if (err instanceof TradeOffGateError) {
+        setTradeOffPending({
+          gate: err.gate,
+          pendingTitle: input.title,
+          retry: async (opts) => {
+            const created = await upsertGoalNode({
+              ...input,
+              ...(opts.demotePillarId ? { demotePillarId: opts.demotePillarId } : {}),
+              ...(opts.overrideRationale ? { overrideRationale: opts.overrideRationale } : {}),
+            })
+            if (created) setSelectedId(created.id)
+            setDrawerMode('inspect')
+          },
+        })
+        return false
+      }
+      throw err
+    }
+  }
+
   const handleFormSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!formTitle.trim() || saving) return
@@ -556,12 +660,16 @@ export function GoalMindMapPanel() {
       const parentId = formTier === 'core' ? null : formParentId || null
       const estSprintsNum = Math.max(1, Math.min(20, Number(formEstimatedSprints) || 1))
       if (drawerMode === 'edit' && selectedNode) {
-        await patchGoalNode(selectedNode.id, {
+        const ok = await runPatchWithTradeOffGate(selectedNode.id, formTitle.trim(), {
           tier: formTier,
           parentId,
           title: formTitle.trim(),
           description: formDescription.trim(),
           status: formStatus,
+          ...(formTier === 'pillar' ? { pillarState: formPillarState } : {}),
+          ...(formTier === 'milestone' || formTier === 'leaf'
+            ? { indicatorType: formIndicatorType }
+            : {}),
           visibility: formVisibility,
           dueDate: formDueDate.trim() || null,
           binding,
@@ -571,14 +679,18 @@ export function GoalMindMapPanel() {
           scheduledDate: formTier === 'leaf' ? formScheduledDate.trim() || null : null,
           estimatedSprints: estSprintsNum,
         })
-        setDrawerMode('inspect')
+        if (ok) setDrawerMode('inspect')
       } else {
-        const created = await upsertGoalNode({
+        const ok = await runCreateWithTradeOffGate({
           tier: formTier,
           parentId,
           title: formTitle.trim(),
           description: formDescription.trim(),
           status: formStatus,
+          ...(formTier === 'pillar' ? { pillarState: formPillarState } : {}),
+          ...(formTier === 'milestone' || formTier === 'leaf'
+            ? { indicatorType: formIndicatorType }
+            : {}),
           visibility: formVisibility,
           dueDate: formDueDate.trim() || null,
           binding,
@@ -588,8 +700,7 @@ export function GoalMindMapPanel() {
           scheduledDate: formTier === 'leaf' ? formScheduledDate.trim() || null : null,
           estimatedSprints: estSprintsNum,
         })
-        if (created) setSelectedId(created.id)
-        setDrawerMode('inspect')
+        if (ok) setDrawerMode('inspect')
       }
     } finally {
       setSaving(false)
@@ -715,7 +826,7 @@ export function GoalMindMapPanel() {
         </div>
 
         {/* Action Buttons */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => handleToggleFocusLens()}
@@ -733,14 +844,59 @@ export function GoalMindMapPanel() {
           <button
             type="button"
             onClick={() => {
+              setFovealLeafId(null)
+              setGoalMapLens(isAlignmentLensActive ? 'telemetry' : 'alignment')
+            }}
+            aria-pressed={isAlignmentLensActive}
+            data-testid="alignment-lens-toggle"
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+              isAlignmentLensActive
+                ? 'border-[#e5a54b] bg-[#e5a54b]/18 text-[#e5a54b]'
+                : 'border-[#1f2733] bg-[#090b0e] text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]'
+            }`}
+          >
+            <Compass className="h-3.5 w-3.5" />
+            {isAlignmentLensActive ? 'Alignment Lens On' : 'Alignment Lens'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setOrphanDrawerOpen(true)}
+            data-testid="open-orphan-drawer-btn"
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              alignmentAudit.orphanWork.orphanCount > 0
+                ? 'border-[#e5a54b]/45 bg-[#e5a54b]/10 text-[#e5a54b] hover:bg-[#e5a54b]/20'
+                : 'border-[#1f2733] bg-[#090b0e] text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]'
+            }`}
+          >
+            <Unlink className="h-3.5 w-3.5" />
+            Orphans
+            <span className="rounded-full bg-[#090b0e]/80 px-1.5 py-0.2 text-[10px] font-bold tabular-nums">
+              {alignmentAudit.orphanWork.orphanCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setReviewModalOpen(true)}
+            data-testid="open-executive-review-btn"
+            className="inline-flex items-center gap-1 rounded-lg border border-[#38bdf8]/40 bg-[#38bdf8]/10 px-2.5 py-1.5 text-xs font-medium text-[#38bdf8] transition hover:bg-[#38bdf8]/20"
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            Exec Review
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               void loadGoalMap()
               void loadFocusTelemetry()
+              void loadAlignmentAudit()
             }}
-            disabled={goalMapLoading}
+            disabled={goalMapLoading || alignmentLoading}
             aria-label="Refresh Goal Mind Map"
             className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#1f2733] bg-[#090b0e] text-[#98a4b5] transition hover:border-[#2d3848] hover:text-[#f3f5f7]"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${goalMapLoading ? 'animate-spin text-[#22c58b]' : ''}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${goalMapLoading || alignmentLoading ? 'animate-spin text-[#22c58b]' : ''}`}
+            />
           </button>
           <button
             type="button"
@@ -752,6 +908,62 @@ export function GoalMindMapPanel() {
           </button>
         </div>
       </div>
+
+      {/* Phase 3 HBR Alignment Lens Strategy Banner */}
+      {isAlignmentLensActive && (
+        <div
+          data-testid="alignment-lens-banner"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#e5a54b]/45 bg-[#e5a54b]/10 px-3 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#e5a54b]/20 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#e5a54b]">
+              <Compass className="h-3 w-3" />
+              HBR Alignment Score: {alignmentAudit.alignmentScore}/100
+            </span>
+            <span className="text-[11px] tabular-nums text-[#f3f5f7]">
+              Branches:{' '}
+              <strong>
+                {alignmentAudit.branchAllocation.activeCount}/
+                {alignmentAudit.branchAllocation.activePillarCap}
+              </strong>{' '}
+              active · {alignmentAudit.branchAllocation.maintenanceCount} maintenance
+            </span>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                alignmentAudit.indicatorAudit.unwiredLaggingCount > 0
+                  ? 'bg-[#e5a54b]/20 text-[#e5a54b]'
+                  : 'bg-[#22c58b]/15 text-[#22c58b]'
+              }`}
+            >
+              {alignmentAudit.indicatorAudit.unwiredLaggingCount} unwired lagging goal
+              {alignmentAudit.indicatorAudit.unwiredLaggingCount === 1 ? '' : 's'}
+            </span>
+            {alignmentAudit.branchAllocation.overallocatedPillars.length > 0 && (
+              <span className="rounded-full bg-[#f06464]/20 px-2 py-0.5 text-[10px] font-semibold text-[#f06464]">
+                {alignmentAudit.branchAllocation.overallocatedPillars.length} over-allocated branch
+                {alignmentAudit.branchAllocation.overallocatedPillars.length === 1 ? '' : 'es'}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOrphanDrawerOpen(true)}
+              className="rounded-lg border border-[#e5a54b]/45 bg-[#090b0e] px-2.5 py-1 text-[11px] font-semibold text-[#e5a54b] hover:bg-[#11151b]"
+            >
+              Review {alignmentAudit.orphanWork.orphanCount} Orphan Todo
+              {alignmentAudit.orphanWork.orphanCount === 1 ? '' : 's'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewModalOpen(true)}
+              className="rounded-lg bg-[#38bdf8] px-2.5 py-1 text-[11px] font-semibold text-[#06130e] hover:opacity-90"
+            >
+              Quarterly Review
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Huberman Ultradian Guardrail Banner */}
       <div
@@ -1044,6 +1256,12 @@ export function GoalMindMapPanel() {
                   }
 
                   if (node.tier === 'pillar') {
+                    const isMaintenance = node.pillarState === 'maintenance'
+                    const isOverallocated =
+                      overallocatedPillarIds.has(node.id) ||
+                      (isAlignmentLensActive &&
+                        !isMaintenance &&
+                        alignmentAudit.branchAllocation.overCap)
                     return (
                       <button
                         key={node.id}
@@ -1051,6 +1269,8 @@ export function GoalMindMapPanel() {
                         data-testid={`goal-node-${node.id}`}
                         data-tier="pillar"
                         data-health={node.health}
+                        data-pillar-state={node.pillarState ?? 'active'}
+                        data-overallocated={isOverallocated ? 'true' : 'false'}
                         data-foveal-state={fovealState}
                         style={commonStyle}
                         onClick={() => {
@@ -1063,20 +1283,26 @@ export function GoalMindMapPanel() {
                         }}
                         aria-label={`Pillar: ${node.title} (${hStyle.label})`}
                         className={`absolute flex items-center gap-2.5 rounded-2xl border-2 bg-[#11151b]/95 px-3 py-2.5 text-left transition focus:outline-none focus:ring-2 focus:ring-[#22c58b] ${
-                          isSelected
-                            ? `${hStyle.border} ring-2 ring-white/20`
-                            : `${hStyle.border} hover:bg-[#151b24]`
+                          isAlignmentLensActive && isOverallocated
+                            ? 'border-[#f06464] ring-2 ring-[#f06464]/45 shadow-[0_0_24px_rgba(240,100,100,0.28)]'
+                            : isMaintenance
+                              ? 'border-dashed border-[#687588]/70 opacity-75 hover:opacity-95'
+                              : isSelected
+                                ? `${hStyle.border} ring-2 ring-white/20`
+                                : `${hStyle.border} hover:bg-[#151b24]`
                         } ${peripheralClasses}`}
                       >
                         <div className="relative flex items-center justify-center">
                           <ProgressRing
                             pct={node.telemetry.progressPct}
-                            stroke={hStyle.stroke}
+                            stroke={isMaintenance ? '#687588' : hStyle.stroke}
                             size={40}
                             strokeWidth={4}
                           />
                           <span
-                            className={`absolute text-[10px] font-bold tabular-nums ${hStyle.text}`}
+                            className={`absolute text-[10px] font-bold tabular-nums ${
+                              isMaintenance ? 'text-[#98a4b5]' : hStyle.text
+                            }`}
                           >
                             {node.telemetry.progressPct !== null
                               ? `${Math.round(node.telemetry.progressPct)}%`
@@ -1089,21 +1315,37 @@ export function GoalMindMapPanel() {
                               {node.title}
                             </span>
                           </div>
-                          <span
-                            className={`mt-1 inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${hStyle.bg} ${hStyle.text}`}
-                          >
-                            <span
-                              className="h-1.5 w-1.5 rounded-full"
-                              style={{ backgroundColor: hStyle.stroke }}
-                            />
-                            {hStyle.label}
-                          </span>
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            {isMaintenance ? (
+                              <span className="inline-flex items-center rounded-full bg-[#171d26] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#98a4b5]">
+                                Maintenance
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${hStyle.bg} ${hStyle.text}`}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-full"
+                                  style={{ backgroundColor: hStyle.stroke }}
+                                />
+                                {hStyle.label}
+                              </span>
+                            )}
+                            {isAlignmentLensActive && isOverallocated && (
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-[#f06464]/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-[#f06464]">
+                                <AlertTriangle className="h-2.5 w-2.5" />
+                                Cap Risk
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </button>
                     )
                   }
 
                   if (node.tier === 'milestone') {
+                    const isUnwiredLagging = unwiredLaggingIds.has(node.id)
+                    const highlightAmber = isAlignmentLensActive && isUnwiredLagging
                     return (
                       <button
                         key={node.id}
@@ -1111,6 +1353,8 @@ export function GoalMindMapPanel() {
                         data-testid={`goal-node-${node.id}`}
                         data-tier="milestone"
                         data-health={node.health}
+                        data-indicator-type={node.indicatorType ?? 'lagging'}
+                        data-unwired-lagging={isUnwiredLagging ? 'true' : 'false'}
                         data-foveal-state={fovealState}
                         style={commonStyle}
                         onClick={() => {
@@ -1127,15 +1371,17 @@ export function GoalMindMapPanel() {
                             : ''
                         }`}
                         className={`absolute flex items-center gap-2 rounded-xl border bg-[#11151b]/95 px-2.5 py-2 text-left transition focus:outline-none focus:ring-2 focus:ring-[#22c58b] ${
-                          isSelected
-                            ? 'border-[#22c58b] ring-2 ring-[#22c58b]/30'
-                            : 'border-[#263142] hover:border-[#3b4b63]'
+                          highlightAmber
+                            ? 'border-[#e5a54b] ring-2 ring-[#e5a54b]/50 shadow-[0_0_24px_rgba(229,165,75,0.32)]'
+                            : isSelected
+                              ? 'border-[#22c58b] ring-2 ring-[#22c58b]/30'
+                              : 'border-[#263142] hover:border-[#3b4b63]'
                         } ${peripheralClasses}`}
                       >
                         <div className="relative flex items-center justify-center">
                           <ProgressRing
                             pct={node.telemetry.progressPct}
-                            stroke={hStyle.stroke}
+                            stroke={highlightAmber ? '#e5a54b' : hStyle.stroke}
                             size={34}
                             strokeWidth={3.2}
                           />
@@ -1161,10 +1407,16 @@ export function GoalMindMapPanel() {
                                 />
                               )}
                           </div>
-                          {node.telemetry.displayValue && (
-                            <p className="mt-0.5 truncate text-[10px] tabular-nums text-[#98a4b5]">
-                              {node.telemetry.displayValue}
+                          {highlightAmber ? (
+                            <p className="mt-0.5 truncate text-[10px] font-semibold text-[#e5a54b]">
+                              Amber · Unwired Lagging
                             </p>
+                          ) : (
+                            node.telemetry.displayValue && (
+                              <p className="mt-0.5 truncate text-[10px] tabular-nums text-[#98a4b5]">
+                                {node.telemetry.displayValue}
+                              </p>
+                            )
                           )}
                         </div>
                       </button>
@@ -1378,6 +1630,50 @@ export function GoalMindMapPanel() {
                   </select>
                 </div>
               </div>
+
+              {/* Phase 3: Porter Pillar State Selector */}
+              {formTier === 'pillar' && (
+                <div>
+                  <label
+                    htmlFor="gm-pillar-state"
+                    className="block text-[11px] font-medium text-[#98a4b5]"
+                  >
+                    Branch State (Porter Cap: 3 Active)
+                  </label>
+                  <select
+                    id="gm-pillar-state"
+                    value={formPillarState}
+                    onChange={(e) => setFormPillarState(e.target.value as GoalPillarState)}
+                    className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs text-[#f3f5f7]"
+                  >
+                    <option value="active">Active (Primary Focus)</option>
+                    <option value="maintenance">Maintenance Mode</option>
+                    <option value="archived">Archived</option>
+                  </select>
+                </div>
+              )}
+
+              {/* Phase 3: Leading vs Lagging Indicator Type for Milestones */}
+              {formTier === 'milestone' && (
+                <div>
+                  <label
+                    htmlFor="gm-indicator-type"
+                    className="block text-[11px] font-medium text-[#98a4b5]"
+                  >
+                    Indicator Classification (HBR Audit)
+                  </label>
+                  <select
+                    id="gm-indicator-type"
+                    value={formIndicatorType}
+                    onChange={(e) => setFormIndicatorType(e.target.value as GoalIndicatorType)}
+                    className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#090b0e] px-2.5 py-1.5 text-xs text-[#f3f5f7]"
+                  >
+                    <option value="lagging">Lagging Outcome (requires leading Leaf Node)</option>
+                    <option value="leading">Leading Indicator (controllable input)</option>
+                    <option value="unclassified">Unclassified</option>
+                  </select>
+                </div>
+              )}
 
               {/* Foreshadowing Failure Protocol (Pre-Mortem) for Milestone Nodes */}
               {formTier === 'milestone' && (
@@ -1903,6 +2199,69 @@ export function GoalMindMapPanel() {
                 )}
               </div>
 
+              {/* Phase 3: Pillar Porter State Quick Switch */}
+              {selectedNode.tier === 'pillar' && (
+                <div
+                  data-testid="pillar-state-controls"
+                  className="rounded-xl border border-[#1f2733] bg-[#090b0e] p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[#98a4b5]">
+                      Branch State (Porter)
+                    </span>
+                    <span className="rounded-full bg-[#171d26] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#f3f5f7]">
+                      {selectedNode.pillarState ?? 'active'}
+                    </span>
+                  </div>
+                  <div className="mt-2 flex gap-1.5">
+                    {(['active', 'maintenance', 'archived'] as GoalPillarState[]).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        disabled={(selectedNode.pillarState ?? 'active') === st}
+                        onClick={() =>
+                          void runPatchWithTradeOffGate(selectedNode.id, selectedNode.title, {
+                            pillarState: st,
+                          })
+                        }
+                        className={`flex-1 rounded-lg border py-1 text-[11px] font-medium capitalize transition ${
+                          (selectedNode.pillarState ?? 'active') === st
+                            ? 'border-[#22c58b]/50 bg-[#22c58b]/15 text-[#22c58b]'
+                            : 'border-[#1f2733] bg-[#11151b] text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Phase 3: Unwired Lagging Milestone Amber Alert */}
+              {selectedNode.tier === 'milestone' && unwiredLaggingIds.has(selectedNode.id) && (
+                <div
+                  data-testid="unwired-lagging-alert"
+                  className="rounded-xl border border-[#e5a54b]/55 bg-[#e5a54b]/12 p-3 text-xs"
+                >
+                  <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#e5a54b]">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    Unwired Lagging Goal (Amber)
+                  </p>
+                  <p className="mt-1 leading-relaxed text-[#f3f5f7]">
+                    This lagging outcome has no connected controllable leading Leaf Node yet (e.g.
+                    automated SIP, weekly workout adherence).
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => openCreateForm('leaf', selectedNode.id)}
+                    className="mt-2 inline-flex items-center gap-1 rounded-lg bg-[#e5a54b] px-2.5 py-1 text-[11px] font-semibold text-[#06130e] hover:opacity-90"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add Leading Leaf
+                  </button>
+                </div>
+              )}
+
               {/* Triggered Recovery Rule Alert when Milestone slips to Amber/Red */}
               {selectedNode.tier === 'milestone' &&
                 (selectedNode.health === 'amber' || selectedNode.health === 'red') &&
@@ -2179,6 +2538,54 @@ export function GoalMindMapPanel() {
           )}
         </aside>
       </div>
+
+      {/* Phase 3 Modals & Drawers */}
+      <TradeOffGateModal
+        open={Boolean(tradeOffPending)}
+        pendingTitle={tradeOffPending?.pendingTitle ?? ''}
+        gate={tradeOffPending?.gate ?? null}
+        submitting={tradeOffSubmitting}
+        onCancel={() => setTradeOffPending(null)}
+        onConfirmSwap={async (demotePillarId) => {
+          if (!tradeOffPending) return
+          setTradeOffSubmitting(true)
+          try {
+            await tradeOffPending.retry({ demotePillarId })
+            setTradeOffPending(null)
+          } finally {
+            setTradeOffSubmitting(false)
+          }
+        }}
+        onConfirmOverride={async (rationale) => {
+          if (!tradeOffPending) return
+          setTradeOffSubmitting(true)
+          try {
+            await tradeOffPending.retry({ overrideRationale: rationale })
+            setTradeOffPending(null)
+          } finally {
+            setTradeOffSubmitting(false)
+          }
+        }}
+      />
+
+      <OrphanWorkDrawer
+        open={orphanDrawerOpen}
+        orphans={alignmentAudit.orphanWork.orphanTodos}
+        openTodosCount={alignmentAudit.orphanWork.openTodosCount}
+        orphanRatioPct={alignmentAudit.orphanWork.orphanRatioPct}
+        latestSweep={alignmentAudit.orphanWork.latestWeeklySweep}
+        linkableNodes={goalMap.nodes}
+        onClose={() => setOrphanDrawerOpen(false)}
+        onResolve={resolveOrphanTodo}
+        onRunSweep={runOrphanSweep}
+      />
+
+      <ExecutiveReviewModal
+        open={reviewModalOpen}
+        reviews={executiveReviews}
+        onClose={() => setReviewModalOpen(false)}
+        onGenerate={generateExecutiveReview}
+      />
     </div>
   )
 }

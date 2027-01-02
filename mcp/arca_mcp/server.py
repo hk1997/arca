@@ -45,6 +45,9 @@ mcp = FastMCP(
         "the living Goal Mind Map wired to live Arca telemetry. "
         "Use `log_focus_sprint`, `get_focus_telemetry`, and `update_milestone_premortem` for "
         "Huberman ultradian focus sprints, daily load guardrails, and milestone pre-mortems. "
+        "Use `get_goal_alignment_audit`, `resolve_orphan_todo`, and `generate_executive_review` "
+        "for HBR strategic audits (Porter 3-pillar cap, unwired lagging milestones, orphan "
+        "Second Brain todos) and quarterly double-loop executive reviews. "
         "Use `request_arca_feature`, `list_feature_requests`, and `manage_feature_request` to "
         "queue, inspect, approve, or iterate on autonomous Arca code changes."
     ),
@@ -1042,9 +1045,13 @@ def upsert_goal_node(
     friction_level: Literal["low", "medium", "high"] | None = None,
     scheduled_date: str | None = None,
     estimated_sprints: int | None = None,
+    pillar_state: Literal["active", "maintenance", "archived"] | None = None,
+    indicator_type: Literal["lagging", "leading", "unclassified"] | None = None,
+    demote_pillar_id: str | None = None,
+    override_rationale: str | None = None,
     clear_binding: bool = False,
 ) -> dict[str, Any]:
-    """Create or update one Goal Mind Map node OR a batch (`nodes=[...]`, 1-25 nodes) with live bindings."""
+    """Create or update one Goal Mind Map node OR a batch (`nodes=[...]`, 1-25 nodes) with live bindings & Porter gate controls."""
     if nodes is not None:
         if not nodes or len(nodes) > 25:
             raise ValueError("nodes must contain 1 to 25 entries")
@@ -1081,6 +1088,14 @@ def upsert_goal_node(
             patch["scheduled_date"] = scheduled_date
         if estimated_sprints is not None:
             patch["estimated_sprints"] = estimated_sprints
+        if pillar_state is not None:
+            patch["pillar_state"] = pillar_state
+        if indicator_type is not None:
+            patch["indicator_type"] = indicator_type
+        if demote_pillar_id is not None:
+            patch["demote_pillar_id"] = demote_pillar_id
+        if override_rationale is not None:
+            patch["override_rationale"] = override_rationale
         if clear_binding:
             patch["binding"] = None
         elif binding is not None:
@@ -1114,6 +1129,14 @@ def upsert_goal_node(
         payload["scheduled_date"] = scheduled_date
     if estimated_sprints is not None:
         payload["estimated_sprints"] = estimated_sprints
+    if pillar_state is not None:
+        payload["pillar_state"] = pillar_state
+    if indicator_type is not None:
+        payload["indicator_type"] = indicator_type
+    if demote_pillar_id is not None:
+        payload["demote_pillar_id"] = demote_pillar_id
+    if override_rationale is not None:
+        payload["override_rationale"] = override_rationale
     if binding is not None:
         payload["binding"] = binding
     return _request("POST", "/goal-map/nodes", json_body=payload)
@@ -1199,6 +1222,71 @@ def update_milestone_premortem(
             "recovery_rule": recovery_rule,
         },
     )
+
+
+# ── HBR Strategy, Alignment Lens & Quarterly Executive Reviews ──────────────────
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def get_goal_alignment_audit(
+    scope: Literal["household", "solo"] = "household",
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
+) -> dict[str, Any]:
+    """Run HBR strategic alignment audit: Porter pillar allocation, unwired lagging milestones & orphan todos."""
+    return _request(
+        "GET",
+        "/goal-map/alignment-audit",
+        params={"scope": scope, "currency": currency},
+    )
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+def resolve_orphan_todo(
+    brain_item_id: str,
+    action: Literal["link", "defer", "archive"],
+    goal_node_id: str | None = None,
+    defer_days: int = 7,
+    defer_until: str | None = None,
+) -> dict[str, Any]:
+    """Link an orphan Second Brain todo to a Goal Mind Map node, defer it, or archive/prune it."""
+    clean_id = brain_item_id.strip()
+    if not clean_id:
+        raise ValueError("brain_item_id is required")
+    if action == "link" and not (goal_node_id and goal_node_id.strip()):
+        raise ValueError("goal_node_id is required when action='link'")
+    payload: dict[str, Any] = {
+        "action": action,
+        "defer_days": max(1, min(180, defer_days)),
+    }
+    if goal_node_id and goal_node_id.strip():
+        payload["goal_node_id"] = goal_node_id.strip()
+    if defer_until and defer_until.strip():
+        payload["defer_until"] = defer_until.strip()
+    return _request(
+        "POST",
+        f"/goal-map/orphans/{quote(clean_id, safe='')}/resolve",
+        json_body=payload,
+    )
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+def generate_executive_review(
+    quarter: str | None = None,
+    scope: Literal["household", "solo"] = "household",
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
+    stagnant_days: int = 30,
+    save_to_brain: bool = False,
+) -> dict[str, Any]:
+    """Generate a Quarterly Double-Loop Executive Review memo and optionally save it to Second Brain."""
+    payload: dict[str, Any] = {
+        "scope": scope,
+        "currency": currency,
+        "stagnant_days": max(7, min(180, stagnant_days)),
+        "save_to_brain": save_to_brain,
+    }
+    if quarter and quarter.strip():
+        payload["quarter"] = quarter.strip().upper()
+    return _request("POST", "/goal-map/reviews/generate", json_body=payload)
 
 
 def main() -> None:

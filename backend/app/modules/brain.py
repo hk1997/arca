@@ -106,6 +106,27 @@ def _normalize_metadata(item_type: str, metadata: dict[str, Any] | None) -> dict
             meta["recurrence"] = rec
         else:
             meta.pop("recurrence", None)
+        goal_node_id = str(meta.get("goal_node_id") or "").strip()
+        if goal_node_id:
+            meta["goal_node_id"] = goal_node_id[:64]
+            goal_node_title = str(meta.get("goal_node_title") or "").strip()
+            if goal_node_title:
+                meta["goal_node_title"] = goal_node_title[:160]
+            else:
+                meta.pop("goal_node_title", None)
+        else:
+            meta.pop("goal_node_id", None)
+            meta.pop("goal_node_title", None)
+        def_cnt = _safe_int(meta.get("deferral_count"))
+        if def_cnt is not None and def_cnt > 0:
+            meta["deferral_count"] = def_cnt
+        else:
+            meta.pop("deferral_count", None)
+        last_def = str(meta.get("last_deferred_at") or "").strip()
+        if last_def:
+            meta["last_deferred_at"] = last_def[:64]
+        else:
+            meta.pop("last_deferred_at", None)
         return meta
 
     if item_type == "workout":

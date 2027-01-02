@@ -2,9 +2,11 @@ import { getValidToken } from './cognito'
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  body: unknown
+  constructor(status: number, message: string, body?: unknown) {
     super(message)
     this.status = status
+    this.body = body
   }
 }
 
@@ -27,7 +29,13 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       return (await res.json()) as T
     }
     const text = await res.text()
-    lastError = new ApiError(res.status, text || `Request failed (${res.status})`)
+    let parsedBody: unknown = undefined
+    try {
+      parsedBody = text ? JSON.parse(text) : undefined
+    } catch {
+      parsedBody = undefined
+    }
+    lastError = new ApiError(res.status, text || `Request failed (${res.status})`, parsedBody)
     if ((res.status === 429 || res.status === 503) && attempt + 1 < maxAttempts) {
       await new Promise((r) => window.setTimeout(r, 450 * (attempt + 1)))
       continue

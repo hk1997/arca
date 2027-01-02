@@ -20,12 +20,14 @@ from app.db import delete_item, get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import (
     CurrencyCode,
+    GoalIndicatorType,
     GoalMapLens,
     GoalNodeBatchUpsert,
     GoalNodeBinding,
     GoalNodePatch,
     GoalNodeTier,
     GoalNodeUpsert,
+    GoalPillarState,
     utc_now_iso,
 )
 from app.modules import brain, wealth
@@ -34,6 +36,10 @@ from app.services import market
 router = APIRouter(prefix="/api/v1", tags=["goal-map"])
 
 AVAILABLE_LENSES: list[GoalMapLens] = ["telemetry", "focus", "alignment"]
+ACTIVE_PILLAR_CAP = 3
+PORTER_GATE_PROMPT = (
+    "Capacity is fixed. Which existing branch moves to maintenance mode to fund this one?"
+)
 _TIER_ORDER: dict[str, int] = {"core": 0, "pillar": 1, "milestone": 2, "leaf": 3}
 _ALLOWED_PARENT_TIERS: dict[str, set[str | None]] = {
     "core": {None},
@@ -48,6 +54,170 @@ _WORKOUT_METRIC_LABELS: dict[str, tuple[str, str]] = {
     "current_streak_days": ("Workout Streak", "days"),
     "total_workouts": ("Total Workouts", "workouts"),
 }
+
+
+def _effective_pillar_state(node: dict[str, Any]) -> GoalPillarState:
+    if str(node.get("status") or "active") == "archived":
+        return "archived"
+    raw = str(node.get("pillar_state") or "").strip().lower()
+    if raw == "active":
+        return "active"
+    if raw == "maintenance":
+        return "maintenance"
+    if raw == "archived":
+        return "archived"
+    if str(node.get("status") or "active") == "paused":
+        return "maintenance"
+    return "active"
+
+
+def _effective_indicator_type(node: dict[str, Any]) -> GoalIndicatorType:
+    raw = str(node.get("indicator_type") or "").strip().lower()
+    if raw == "lagging":
+        return "lagging"
+    if raw == "leading":
+        return "leading"
+    if raw == "unclassified":
+        return "unclassified"
+    tier = str(node.get("tier") or "")
+    if tier == "leaf":
+        return "leading"
+    if tier == "milestone":
+        binding = node.get("binding")
+        kind = str(binding.get("kind") or "") if isinstance(binding, dict) else ""
+        if kind in {"workout_metric", "brain_todo"}:
+            return "leading"
+        return "lagging"
+    return "unclassified"
+
+
+def _enforce_porter_tradeoff_gate(
+    *,
+    node_id: str,
+    title: str,
+    tier: GoalNodeTier,
+    next_pillar_state: GoalPillarState,
+    next_status: str,
+    visibility: str,
+    existing: dict[str, Any] | None,
+    nodes_by_id: dict[str, dict[str, Any]],
+    demote_pillar_id: str | None,
+    override_rationale: str | None,
+    ctx: AuthContext,
+    now: str,
+) -> dict[str, Any] | None:
+    """Enforce Porter's soft cap of 3 active Primary Branches.
+
+    Returns a trade-off audit log entry if a swap or explicit override occurred, or raises
+    HTTP 409 with `TRADE_OFF_GATE_REQUIRED` when attempting to activate a 4th active pillar
+    without demoting an existing active pillar or recording an explicit override rationale.
+    """
+    if tier != "pillar" or next_pillar_state != "active" or next_status == "archived":
+        return None
+
+    # Editing an already-active pillar does not increase active pillar count
+    if (
+        existing is not None
+        and str(existing.get("tier") or "") == "pillar"
+        and str(existing.get("status") or "active") != "archived"
+        and _effective_pillar_state(existing) == "active"
+    ):
+        return None
+
+    other_active_pillars = [
+        n
+        for n in nodes_by_id.values()
+        if str(n.get("id") or "") != node_id
+        and _can_access_node(n, ctx)
+        and str(n.get("tier") or "") == "pillar"
+        and str(n.get("status") or "active") != "archived"
+        and _effective_pillar_state(n) == "active"
+    ]
+    if len(other_active_pillars) < ACTIVE_PILLAR_CAP:
+        return None
+
+    pk = f"HH#{ctx.household_id}"
+    trade_id = f"trd_{uuid.uuid4().hex[:8]}"
+
+    if demote_pillar_id:
+        target = nodes_by_id.get(demote_pillar_id)
+        if (
+            not target
+            or not _can_access_node(target, ctx)
+            or str(target.get("tier") or "") != "pillar"
+            or str(target.get("status") or "active") == "archived"
+            or _effective_pillar_state(target) != "active"
+            or str(target.get("id") or "") == node_id
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="demote_pillar_id must reference another currently active pillar",
+            )
+        demoted = dict(target)
+        demoted["pillar_state"] = "maintenance"
+        demoted["updated_at"] = now
+        saved_demoted = put_item(demoted)
+        nodes_by_id[demote_pillar_id] = saved_demoted
+        trade_entry = {
+            "pk": pk,
+            "sk": f"GOALMAP#TRADEOFF#{now}#{trade_id}",
+            "id": trade_id,
+            "actor_id": ctx.user_id,
+            "visibility": visibility,
+            "action": "swap_to_maintenance",
+            "activated_pillar_id": node_id,
+            "activated_pillar_title": title,
+            "demoted_pillar_id": demote_pillar_id,
+            "demoted_pillar_title": str(saved_demoted.get("title") or ""),
+            "rationale": (
+                override_rationale.strip()
+                if override_rationale and override_rationale.strip()
+                else (
+                    f"Moved '{saved_demoted.get('title')}' to maintenance mode "
+                    f"to fund '{title}'."
+                )
+            ),
+            "active_count_after": len(other_active_pillars),
+            "created_at": now,
+        }
+        return put_item(trade_entry)
+
+    clean_override = (override_rationale or "").strip()
+    if len(clean_override) >= 5:
+        trade_entry = {
+            "pk": pk,
+            "sk": f"GOALMAP#TRADEOFF#{now}#{trade_id}",
+            "id": trade_id,
+            "actor_id": ctx.user_id,
+            "visibility": visibility,
+            "action": "explicit_override",
+            "activated_pillar_id": node_id,
+            "activated_pillar_title": title,
+            "demoted_pillar_id": None,
+            "demoted_pillar_title": None,
+            "rationale": clean_override,
+            "active_count_after": len(other_active_pillars) + 1,
+            "created_at": now,
+        }
+        return put_item(trade_entry)
+
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "TRADE_OFF_GATE_REQUIRED",
+            "message": PORTER_GATE_PROMPT,
+            "active_pillar_cap": ACTIVE_PILLAR_CAP,
+            "active_pillar_count": len(other_active_pillars),
+            "active_pillars": [
+                {
+                    "id": str(p["id"]),
+                    "title": str(p.get("title") or ""),
+                    "visibility": str(p.get("visibility") or "solo"),
+                }
+                for p in other_active_pillars
+            ],
+        },
+    )
 
 
 def _can_access_node(node: dict[str, Any], ctx: AuthContext) -> bool:
@@ -1034,11 +1204,15 @@ def _resolve_graph(
     milestone_pcts: list[float] = []
     completed_leaves = 0
     total_leaves = 0
+    active_pillar_count = 0
+    maintenance_pillar_count = 0
 
     for n in visible:
         nid = str(n["id"])
         tier = str(n.get("tier") or "leaf")
         status = str(n.get("status") or "active")
+        pillar_state = _effective_pillar_state(n)
+        indicator_type = _effective_indicator_type(n)
         due_date = str(n.get("due_date")) if n.get("due_date") else None
         binding = _normalize_binding(n.get("binding"))
         tel = direct_telemetry[nid]
@@ -1055,6 +1229,11 @@ def _resolve_graph(
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
         if tier == "pillar":
             pillar_health_counts[health] = pillar_health_counts.get(health, 0) + 1
+            if status != "archived":
+                if pillar_state == "active":
+                    active_pillar_count += 1
+                elif pillar_state == "maintenance":
+                    maintenance_pillar_count += 1
             if tel["progress_pct"] is not None:
                 pillar_pcts.append(float(tel["progress_pct"]))
         elif tier == "milestone" and tel["progress_pct"] is not None:
@@ -1074,6 +1253,11 @@ def _resolve_graph(
                 "title": str(n.get("title") or ""),
                 "description": str(n.get("description") or ""),
                 "status": status,
+                "pillar_state": pillar_state,
+                "indicator_type": indicator_type,
+                "deferral_count": int(n.get("deferral_count") or 0),
+                "last_progress_at": n.get("last_progress_at"),
+                "override_rationale": n.get("override_rationale"),
                 "due_date": due_date,
                 "sort_order": int(n.get("sort_order") or 0),
                 "color": n.get("color"),
@@ -1119,6 +1303,9 @@ def _resolve_graph(
             "overall_progress_pct": overall_pct,
             "completed_leaves": completed_leaves,
             "total_leaves": total_leaves,
+            "active_pillar_count": active_pillar_count,
+            "active_pillar_cap": ACTIVE_PILLAR_CAP,
+            "maintenance_pillar_count": maintenance_pillar_count,
         },
         "computed_at": utc_now_iso(),
     }
@@ -1167,6 +1354,33 @@ def _save_single_node(
     )
 
     binding_dict = _normalize_binding(payload.binding)
+    next_status = payload.status
+    next_pillar_state: GoalPillarState = payload.pillar_state
+    if payload.tier == "pillar":
+        if next_pillar_state == "archived" or next_status == "archived":
+            next_pillar_state = "archived"
+            next_status = "archived"
+        elif next_status == "paused" and "pillar_state" not in payload.model_fields_set:
+            next_pillar_state = "maintenance"
+
+    _enforce_porter_tradeoff_gate(
+        node_id=node_id,
+        title=payload.title,
+        tier=payload.tier,
+        next_pillar_state=next_pillar_state,
+        next_status=next_status,
+        visibility=payload.visibility,
+        existing=existing,
+        nodes_by_id=nodes_by_id,
+        demote_pillar_id=payload.demote_pillar_id,
+        override_rationale=payload.override_rationale,
+        ctx=ctx,
+        now=now,
+    )
+
+    inferred_indicator = payload.indicator_type or _effective_indicator_type(
+        {"tier": payload.tier, "binding": binding_dict}
+    )
     item: dict[str, Any] = {
         "pk": pk,
         "sk": f"GOALMAP#NODE#{node_id}",
@@ -1177,7 +1391,20 @@ def _save_single_node(
         "parent_id": resolved_parent_id,
         "title": payload.title,
         "description": payload.description,
-        "status": payload.status,
+        "status": next_status,
+        "pillar_state": next_pillar_state,
+        "indicator_type": inferred_indicator,
+        "deferral_count": int(existing.get("deferral_count") or 0) if existing else 0,
+        "last_progress_at": (
+            now
+            if next_status == "completed"
+            else (existing.get("last_progress_at") if existing else now)
+        ),
+        "override_rationale": (
+            payload.override_rationale
+            if payload.override_rationale
+            else (existing.get("override_rationale") if existing else None)
+        ),
         "due_date": payload.due_date,
         "sort_order": payload.sort_order,
         "color": payload.color,
@@ -1306,6 +1533,7 @@ def patch_goal_node(
         ctx=ctx,
     )
 
+    now = utc_now_iso()
     updated = dict(existing)
     updated["tier"] = next_tier
     if "parent_id" in fields:
@@ -1314,12 +1542,64 @@ def patch_goal_node(
         updated["title"] = payload.title
     if "description" in fields and payload.description is not None:
         updated["description"] = payload.description
-    if "status" in fields and payload.status is not None:
-        updated["status"] = payload.status
     if "visibility" in fields and payload.visibility is not None:
         updated["visibility"] = payload.visibility
+
+    # Sync status & pillar_state cleanly before Porter Trade-Off Gate check
+    prev_status = str(existing.get("status") or "active")
+    next_status = (
+        payload.status if ("status" in fields and payload.status is not None) else prev_status
+    )
+    next_pillar_state = _effective_pillar_state(existing)
+    if "pillar_state" in fields and payload.pillar_state is not None:
+        next_pillar_state = payload.pillar_state
+        if next_pillar_state == "archived":
+            next_status = "archived"
+        elif prev_status == "archived" and "status" not in fields:
+            next_status = "active"
+    elif "status" in fields and payload.status is not None:
+        if payload.status == "archived":
+            next_pillar_state = "archived"
+        elif payload.status == "paused" and next_tier == "pillar":
+            next_pillar_state = "maintenance"
+        elif prev_status == "archived" and payload.status == "active" and next_tier == "pillar":
+            next_pillar_state = "active"
+
+    _enforce_porter_tradeoff_gate(
+        node_id=node_id,
+        title=str(updated.get("title") or ""),
+        tier=next_tier,
+        next_pillar_state=next_pillar_state,
+        next_status=next_status,
+        visibility=str(updated.get("visibility") or "solo"),
+        existing=existing,
+        nodes_by_id=nodes_by_id,
+        demote_pillar_id=payload.demote_pillar_id,
+        override_rationale=payload.override_rationale,
+        ctx=ctx,
+        now=now,
+    )
+
+    updated["status"] = next_status
+    updated["pillar_state"] = next_pillar_state
+    if payload.override_rationale:
+        updated["override_rationale"] = payload.override_rationale
+
+    # Track deferrals (pushed due_date or paused active node) and progress timestamp
+    deferral_count = int(existing.get("deferral_count") or 0)
+    prev_due = str(existing.get("due_date") or "")
     if "due_date" in fields:
         updated["due_date"] = payload.due_date
+        if payload.due_date and prev_due and payload.due_date > prev_due:
+            deferral_count += 1
+    if "status" in fields and payload.status == "paused" and prev_status == "active":
+        deferral_count += 1
+    updated["deferral_count"] = deferral_count
+    if next_status == "completed" and prev_status != "completed":
+        updated["last_progress_at"] = now
+
+    if "indicator_type" in fields and payload.indicator_type is not None:
+        updated["indicator_type"] = payload.indicator_type
     if "sort_order" in fields and payload.sort_order is not None:
         updated["sort_order"] = payload.sort_order
     if "color" in fields:
@@ -1336,7 +1616,7 @@ def patch_goal_node(
         updated["scheduled_date"] = payload.scheduled_date
     if "estimated_sprints" in fields and payload.estimated_sprints is not None:
         updated["estimated_sprints"] = payload.estimated_sprints
-    updated["updated_at"] = utc_now_iso()
+    updated["updated_at"] = now
 
     saved = put_item(updated)
     nodes_by_id[node_id] = saved

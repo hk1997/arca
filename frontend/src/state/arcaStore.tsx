@@ -15,16 +15,19 @@ import {
   type DailyUltradianLoad,
   DEFAULT_COMMODITY_PRICES,
   EMPTY_WORKOUT_STATS,
+  type ExecutiveReviewMemo,
   type ExpenseItem,
   type FinancialGoal,
   type FocusReinforcement,
   type FocusSprint,
   type FocusSprintStatus,
   type FocusTelemetry,
+  type GoalAlignmentAudit,
   type GoalBindingKind,
   type GoalBindingMetric,
   type GoalFrictionLevel,
   type GoalHealthStatus,
+  type GoalIndicatorType,
   type GoalLinkedSource,
   type GoalMapGraph,
   type GoalMapLens,
@@ -33,6 +36,7 @@ import {
   type GoalNodeStatus,
   type GoalNodeTelemetry,
   type GoalNodeTier,
+  type GoalPillarState,
   INITIAL_ACCOUNT_TXNS,
   INITIAL_ACCOUNTS,
   INITIAL_AUTOMATIONS,
@@ -43,7 +47,14 @@ import {
   INITIAL_GOALS,
   INITIAL_HOLDINGS,
   INITIAL_RULES,
+  type OrphanResolveAction,
+  type OrphanTodoItem,
+  type PillarAllocationSummary,
+  type TradeOffAuditEntry,
+  type TradeOffGatePayload,
   type UltradianLoadStatus,
+  type UnwiredLaggingMilestone,
+  type WeeklyOrphanSweep,
   type MonthlyBudget,
   type MonthlyDigest,
   type NetWorthPoint,
@@ -103,6 +114,43 @@ export type BrainSubTab =
   | 'trackers'
   | 'vault'
 
+export class TradeOffGateError extends Error {
+  gate: TradeOffGatePayload
+  constructor(gate: TradeOffGatePayload) {
+    super(gate.message)
+    this.name = 'TradeOffGateError'
+    this.gate = gate
+  }
+}
+
+function parseTradeOffGateError(err: unknown): TradeOffGateError | null {
+  if (err instanceof TradeOffGateError) return err
+  if (!(err instanceof ApiError) || err.status !== 409) return null
+  const body = err.body as Record<string, unknown> | undefined
+  const detail =
+    body && typeof body.detail === 'object' && body.detail !== null
+      ? (body.detail as Record<string, unknown>)
+      : body
+  if (!detail || detail.code !== 'TRADE_OFF_GATE_REQUIRED') return null
+  const rawPillars = Array.isArray(detail.active_pillars)
+    ? (detail.active_pillars as Array<Record<string, unknown>>)
+    : []
+  return new TradeOffGateError({
+    code: 'TRADE_OFF_GATE_REQUIRED',
+    message:
+      typeof detail.message === 'string'
+        ? detail.message
+        : 'Capacity is fixed. Which existing branch moves to maintenance mode to fund this one?',
+    activePillarCap: Number(detail.active_pillar_cap ?? 3),
+    activePillarCount: Number(detail.active_pillar_count ?? rawPillars.length),
+    activePillars: rawPillars.map((p) => ({
+      id: String(p.id ?? ''),
+      title: String(p.title ?? ''),
+      visibility: p.visibility === 'household' ? 'household' : 'solo',
+    })),
+  })
+}
+
 export interface GoalNodeUpsertInput {
   id?: string
   tier: GoalNodeTier
@@ -120,6 +168,10 @@ export interface GoalNodeUpsertInput {
   frictionLevel?: GoalFrictionLevel
   scheduledDate?: string | null
   estimatedSprints?: number
+  pillarState?: GoalPillarState
+  indicatorType?: GoalIndicatorType
+  demotePillarId?: string | null
+  overrideRationale?: string | null
 }
 
 export interface GoalNodePatchInput {
@@ -138,6 +190,10 @@ export interface GoalNodePatchInput {
   frictionLevel?: GoalFrictionLevel
   scheduledDate?: string | null
   estimatedSprints?: number
+  pillarState?: GoalPillarState
+  indicatorType?: GoalIndicatorType
+  demotePillarId?: string | null
+  overrideRationale?: string | null
 }
 
 export interface FocusSprintInput {
@@ -195,6 +251,11 @@ interface RawGoalMapNode {
   title: string
   description?: string
   status?: GoalNodeStatus
+  pillar_state?: GoalPillarState
+  indicator_type?: GoalIndicatorType
+  deferral_count?: number
+  last_progress_at?: string | null
+  override_rationale?: string | null
   due_date?: string | null
   sort_order?: number
   color?: string | null
@@ -727,6 +788,17 @@ function mapRawGoalNode(raw: RawGoalMapNode): GoalMapNode {
     title: raw.title || '',
     description: raw.description || '',
     status: raw.status || 'active',
+    pillarState: raw.pillar_state || (raw.status === 'archived' ? 'archived' : 'active'),
+    indicatorType:
+      raw.indicator_type ||
+      (raw.tier === 'leaf'
+        ? 'leading'
+        : raw.tier === 'milestone'
+          ? 'lagging'
+          : 'unclassified'),
+    deferralCount: Number(raw.deferral_count ?? 0),
+    lastProgressAt: raw.last_progress_at ?? null,
+    overrideRationale: raw.override_rationale ?? null,
     dueDate: raw.due_date ?? null,
     sortOrder: Number(raw.sort_order ?? 0),
     color: raw.color ?? null,
@@ -785,8 +857,555 @@ function mapRawGoalMapGraph(
       overallProgressPct: Number(s.overall_progress_pct ?? 0),
       completedLeaves: Number(s.completed_leaves ?? 0),
       totalLeaves: Number(s.total_leaves ?? 0),
+      activePillarCount: Number(
+        (s as Record<string, unknown>).active_pillar_count ??
+          nodes.filter(
+            (n) =>
+              n.tier === 'pillar' &&
+              n.status !== 'archived' &&
+              (n.pillarState ?? 'active') === 'active',
+          ).length,
+      ),
+      activePillarCap: Number((s as Record<string, unknown>).active_pillar_cap ?? 3),
+      maintenancePillarCount: Number(
+        (s as Record<string, unknown>).maintenance_pillar_count ??
+          nodes.filter(
+            (n) =>
+              n.tier === 'pillar' &&
+              n.status !== 'archived' &&
+              n.pillarState === 'maintenance',
+          ).length,
+      ),
     },
     computedAt: raw.computed_at || new Date().toISOString(),
+  }
+}
+
+const ACTIVE_PILLAR_CAP = 3
+const PORTER_GATE_PROMPT =
+  'Capacity is fixed. Which existing branch moves to maintenance mode to fund this one?'
+
+function effectivePillarState(node: {
+  status?: GoalNodeStatus
+  pillarState?: GoalPillarState
+}): GoalPillarState {
+  if (node.status === 'archived') return 'archived'
+  if (node.pillarState === 'active' || node.pillarState === 'maintenance' || node.pillarState === 'archived') {
+    return node.pillarState
+  }
+  if (node.status === 'paused') return 'maintenance'
+  return 'active'
+}
+
+function effectiveIndicatorType(node: {
+  tier: GoalNodeTier
+  indicatorType?: GoalIndicatorType
+  binding?: GoalNodeBinding | null
+}): GoalIndicatorType {
+  if (node.indicatorType === 'lagging' || node.indicatorType === 'leading' || node.indicatorType === 'unclassified') {
+    return node.indicatorType
+  }
+  if (node.tier === 'leaf') return 'leading'
+  if (node.tier === 'milestone') {
+    const k = node.binding?.kind
+    if (k === 'workout_metric' || k === 'brain_todo') return 'leading'
+    return 'lagging'
+  }
+  return 'unclassified'
+}
+
+function emptyAlignmentAudit(scope: ViewScope, currency: CurrencyCode): GoalAlignmentAudit {
+  return {
+    scope,
+    currency,
+    alignmentScore: 100,
+    branchAllocation: {
+      activePillarCap: ACTIVE_PILLAR_CAP,
+      activeCount: 0,
+      maintenanceCount: 0,
+      archivedCount: 0,
+      overCap: false,
+      activePillars: [],
+      maintenancePillars: [],
+      archivedPillars: [],
+      overallocatedPillars: [],
+      capacityWarnings: [],
+    },
+    indicatorAudit: {
+      wiredLaggingCount: 0,
+      unwiredLaggingCount: 0,
+      leadingMilestoneCount: 0,
+      unwiredLaggingMilestones: [],
+    },
+    orphanWork: {
+      openTodosCount: 0,
+      linkedTodosCount: 0,
+      orphanCount: 0,
+      orphanRatioPct: 0,
+      orphanTodos: [],
+      latestWeeklySweep: null,
+    },
+    tradeOffHistory: [],
+    computedAt: new Date().toISOString(),
+  }
+}
+
+function mapRawPillarSummary(raw: Record<string, unknown>): PillarAllocationSummary {
+  return {
+    id: String(raw.id ?? ''),
+    title: String(raw.title ?? ''),
+    pillarState: (raw.pillar_state as GoalPillarState) || 'active',
+    health: (raw.health as GoalHealthStatus) || 'neutral',
+    progressPct: typeof raw.progress_pct === 'number' ? raw.progress_pct : null,
+    activeMilestones: Number(raw.active_milestones ?? 0),
+    activeLeaves: Number(raw.active_leaves ?? 0),
+    openLinkedTodos: Number(raw.open_linked_todos ?? 0),
+    overallocated: Boolean(raw.overallocated),
+    warnings: Array.isArray(raw.warnings) ? raw.warnings.map(String) : [],
+    overrideRationale: typeof raw.override_rationale === 'string' ? raw.override_rationale : null,
+  }
+}
+
+function mapRawAlignmentAudit(
+  raw: Record<string, unknown>,
+  fallbackScope: ViewScope,
+  fallbackCurrency: CurrencyCode,
+): GoalAlignmentAudit {
+  const ba = (raw.branch_allocation as Record<string, unknown>) ?? {}
+  const ia = (raw.indicator_audit as Record<string, unknown>) ?? {}
+  const ow = (raw.orphan_work as Record<string, unknown>) ?? {}
+  const rawSweep = ow.latest_weekly_sweep as Record<string, unknown> | null | undefined
+
+  return {
+    scope: (raw.scope as ViewScope) || fallbackScope,
+    currency: (raw.currency as CurrencyCode) || fallbackCurrency,
+    alignmentScore: Number(raw.alignment_score ?? 100),
+    branchAllocation: {
+      activePillarCap: Number(ba.active_pillar_cap ?? ACTIVE_PILLAR_CAP),
+      activeCount: Number(ba.active_count ?? 0),
+      maintenanceCount: Number(ba.maintenance_count ?? 0),
+      archivedCount: Number(ba.archived_count ?? 0),
+      overCap: Boolean(ba.over_cap),
+      activePillars: Array.isArray(ba.active_pillars)
+        ? ba.active_pillars.map((p) => mapRawPillarSummary(p as Record<string, unknown>))
+        : [],
+      maintenancePillars: Array.isArray(ba.maintenance_pillars)
+        ? ba.maintenance_pillars.map((p) => mapRawPillarSummary(p as Record<string, unknown>))
+        : [],
+      archivedPillars: Array.isArray(ba.archived_pillars)
+        ? ba.archived_pillars.map((p) => {
+            const r = p as Record<string, unknown>
+            return {
+              id: String(r.id ?? ''),
+              title: String(r.title ?? ''),
+              pillarState: 'archived' as const,
+              health: (r.health as GoalHealthStatus) || 'neutral',
+              progressPct: typeof r.progress_pct === 'number' ? r.progress_pct : null,
+            }
+          })
+        : [],
+      overallocatedPillars: Array.isArray(ba.overallocated_pillars)
+        ? ba.overallocated_pillars.map((p) => mapRawPillarSummary(p as Record<string, unknown>))
+        : [],
+      capacityWarnings: Array.isArray(ba.capacity_warnings)
+        ? ba.capacity_warnings.map(String)
+        : [],
+    },
+    indicatorAudit: {
+      wiredLaggingCount: Number(ia.wired_lagging_count ?? 0),
+      unwiredLaggingCount: Number(ia.unwired_lagging_count ?? 0),
+      leadingMilestoneCount: Number(ia.leading_milestone_count ?? 0),
+      unwiredLaggingMilestones: Array.isArray(ia.unwired_lagging_milestones)
+        ? ia.unwired_lagging_milestones.map((m) => {
+            const r = m as Record<string, unknown>
+            return {
+              id: String(r.id ?? ''),
+              title: String(r.title ?? ''),
+              parentId: r.parent_id ? String(r.parent_id) : null,
+              pillarId: r.pillar_id ? String(r.pillar_id) : null,
+              pillarTitle: r.pillar_title ? String(r.pillar_title) : null,
+              indicatorType: (r.indicator_type as GoalIndicatorType) || 'lagging',
+              health: (r.health as GoalHealthStatus) || 'neutral',
+              progressPct: typeof r.progress_pct === 'number' ? r.progress_pct : null,
+              dueDate: r.due_date ? String(r.due_date) : null,
+              reason: String(r.reason ?? ''),
+            }
+          })
+        : [],
+    },
+    orphanWork: {
+      openTodosCount: Number(ow.open_todos_count ?? 0),
+      linkedTodosCount: Number(ow.linked_todos_count ?? 0),
+      orphanCount: Number(ow.orphan_count ?? 0),
+      orphanRatioPct: Number(ow.orphan_ratio_pct ?? 0),
+      orphanTodos: Array.isArray(ow.orphan_todos)
+        ? ow.orphan_todos.map((t) => {
+            const r = t as Record<string, unknown>
+            return {
+              id: String(r.id ?? ''),
+              title: String(r.title ?? ''),
+              content: String(r.content ?? ''),
+              date: r.date ? String(r.date) : null,
+              isOverdue: Boolean(r.is_overdue),
+              priority: (r.priority as 'low' | 'medium' | 'high') || 'medium',
+              tags: Array.isArray(r.tags) ? r.tags.map(String) : [],
+              visibility: r.visibility === 'household' ? 'household' : 'solo',
+              deferralCount: Number(r.deferral_count ?? 0),
+            }
+          })
+        : [],
+      latestWeeklySweep: rawSweep
+        ? {
+            sweptAt: String(rawSweep.swept_at ?? ''),
+            openTodosCount: Number(rawSweep.open_todos_count ?? 0),
+            linkedTodosCount: Number(rawSweep.linked_todos_count ?? 0),
+            orphanCount: Number(rawSweep.orphan_count ?? 0),
+            orphanRatioPct: Number(rawSweep.orphan_ratio_pct ?? 0),
+            orphanIds: Array.isArray(rawSweep.orphan_ids) ? rawSweep.orphan_ids.map(String) : [],
+          }
+        : null,
+    },
+    tradeOffHistory: Array.isArray(raw.trade_off_history)
+      ? raw.trade_off_history.map((t) => {
+          const r = t as Record<string, unknown>
+          return {
+            id: String(r.id ?? ''),
+            actorId: r.actor_id ? String(r.actor_id) : undefined,
+            action:
+              r.action === 'explicit_override' ? 'explicit_override' : 'swap_to_maintenance',
+            activatedPillarId: String(r.activated_pillar_id ?? ''),
+            activatedPillarTitle: String(r.activated_pillar_title ?? ''),
+            demotedPillarId: r.demoted_pillar_id ? String(r.demoted_pillar_id) : null,
+            demotedPillarTitle: r.demoted_pillar_title ? String(r.demoted_pillar_title) : null,
+            rationale: String(r.rationale ?? ''),
+            activeCountAfter: Number(r.active_count_after ?? 0),
+            createdAt: String(r.created_at ?? ''),
+          }
+        })
+      : [],
+    computedAt: String(raw.computed_at ?? new Date().toISOString()),
+  }
+}
+
+function mapRawExecutiveReview(raw: Record<string, unknown>): ExecutiveReviewMemo {
+  const m = (raw.metrics as Record<string, unknown>) ?? {}
+  return {
+    id: String(raw.id ?? ''),
+    quarter: String(raw.quarter ?? ''),
+    scope: (raw.scope as ViewScope) || 'household',
+    currency: (raw.currency as CurrencyCode) || 'GBP',
+    alignmentScore: Number(raw.alignment_score ?? 0),
+    metrics: {
+      overallProgressPct: Number(m.overall_progress_pct ?? 0),
+      alignmentScore: Number(m.alignment_score ?? raw.alignment_score ?? 0),
+      activePillarCount: Number(m.active_pillar_count ?? 0),
+      activePillarCap: Number(m.active_pillar_cap ?? ACTIVE_PILLAR_CAP),
+      maintenancePillarCount: Number(m.maintenance_pillar_count ?? 0),
+      overallocatedPillarCount: Number(m.overallocated_pillar_count ?? 0),
+      porterOverridesCount: Number(m.porter_overrides_count ?? 0),
+      unwiredLaggingCount: Number(m.unwired_lagging_count ?? 0),
+      orphanTodoCount: Number(m.orphan_todo_count ?? 0),
+      orphanRatioPct: Number(m.orphan_ratio_pct ?? 0),
+      flaggedMilestonesCount: Number(m.flagged_milestones_count ?? 0),
+      flaggedTodosCount: Number(m.flagged_todos_count ?? 0),
+      focusSprints90d: Number(m.focus_sprints_90d ?? 0),
+      focusHours90d: Number(m.focus_hours_90d ?? 0),
+      workouts30d: Number(m.workouts_30d ?? 0),
+    },
+    flaggedMilestones: Array.isArray(raw.flagged_milestones)
+      ? raw.flagged_milestones.map((item) => {
+          const r = item as Record<string, unknown>
+          return {
+            id: String(r.id ?? ''),
+            title: String(r.title ?? ''),
+            pillarTitle: r.pillar_title ? String(r.pillar_title) : null,
+            status: (r.status as GoalNodeStatus) || 'active',
+            health: (r.health as GoalHealthStatus) || 'neutral',
+            progressPct: typeof r.progress_pct === 'number' ? r.progress_pct : null,
+            dueDate: r.due_date ? String(r.due_date) : null,
+            deferralCount: Number(r.deferral_count ?? 0),
+            reasons: Array.isArray(r.reasons) ? r.reasons.map(String) : [],
+          }
+        })
+      : [],
+    flaggedTodos: Array.isArray(raw.flagged_todos)
+      ? raw.flagged_todos.map((item) => {
+          const r = item as Record<string, unknown>
+          return {
+            id: String(r.id ?? ''),
+            title: String(r.title ?? ''),
+            date: r.date ? String(r.date) : null,
+            deferralCount: Number(r.deferral_count ?? 0),
+            reasons: Array.isArray(r.reasons) ? r.reasons.map(String) : [],
+          }
+        })
+      : [],
+    overallocatedPillars: Array.isArray(raw.overallocated_pillars)
+      ? raw.overallocated_pillars.map((p) => mapRawPillarSummary(p as Record<string, unknown>))
+      : [],
+    capacityWarnings: Array.isArray(raw.capacity_warnings)
+      ? raw.capacity_warnings.map(String)
+      : [],
+    doubleLoopQuestions: Array.isArray(raw.double_loop_questions)
+      ? raw.double_loop_questions.map(String)
+      : [],
+    markdownMemo: String(raw.markdown_memo ?? ''),
+    brainItemId: raw.brain_item_id ? String(raw.brain_item_id) : null,
+    createdAt: String(raw.created_at ?? new Date().toISOString()),
+  }
+}
+
+function computeDemoAlignmentAudit(params: {
+  graph: GoalMapGraph
+  allRawNodes: StoredGoalMapNode[]
+  brainItems: BrainItem[]
+  tradeOffHistory: TradeOffAuditEntry[]
+  latestSweep: WeeklyOrphanSweep | null
+  scope: ViewScope
+  currency: CurrencyCode
+}): GoalAlignmentAudit {
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const nodes = params.graph.nodes
+  const nodesById = new Map(nodes.map((n) => [n.id, n]))
+  const childrenByParent = new Map<string, GoalMapNode[]>()
+  for (const n of nodes) {
+    if (n.parentId) {
+      const list = childrenByParent.get(n.parentId) ?? []
+      list.push(n)
+      childrenByParent.set(n.parentId, list)
+    }
+  }
+
+  const openTodos = params.brainItems.filter((i) => i.type === 'todo' && i.status === 'open')
+  const todoToNodes = new Map<string, Set<string>>(openTodos.map((t) => [t.id, new Set()]))
+  const nodeToTodos = new Map<string, Set<string>>(nodes.map((n) => [n.id, new Set()]))
+
+  for (const todo of openTodos) {
+    const linkedNid =
+      typeof todo.metadata?.goal_node_id === 'string' ? todo.metadata.goal_node_id.trim() : ''
+    if (linkedNid && nodesById.has(linkedNid)) {
+      todoToNodes.get(todo.id)?.add(linkedNid)
+      nodeToTodos.get(linkedNid)?.add(todo.id)
+    }
+  }
+  for (const node of nodes) {
+    if (node.binding?.kind !== 'brain_todo') continue
+    if (node.binding.entityId && todoToNodes.has(node.binding.entityId)) {
+      todoToNodes.get(node.binding.entityId)?.add(node.id)
+      nodeToTodos.get(node.id)?.add(node.binding.entityId)
+    }
+    if (node.binding.todoTag) {
+      const tag = node.binding.todoTag.toLowerCase().replace(/^#/, '')
+      for (const todo of openTodos) {
+        if (todo.tags.includes(tag)) {
+          todoToNodes.get(todo.id)?.add(node.id)
+          nodeToTodos.get(node.id)?.add(todo.id)
+        }
+      }
+    }
+  }
+
+  const subtreeIds = (rootId: string): Set<string> => {
+    const out = new Set<string>([rootId])
+    const q = [rootId]
+    while (q.length > 0) {
+      const curr = q.shift()!
+      for (const child of childrenByParent.get(curr) ?? []) {
+        if (!out.has(child.id)) {
+          out.add(child.id)
+          q.push(child.id)
+        }
+      }
+    }
+    return out
+  }
+
+  const ancestorPillar = (node: GoalMapNode): GoalMapNode | null => {
+    let cursor: GoalMapNode | undefined = node
+    const seen = new Set<string>()
+    while (cursor && !seen.has(cursor.id)) {
+      seen.add(cursor.id)
+      if (cursor.tier === 'pillar') return cursor
+      cursor = cursor.parentId ? nodesById.get(cursor.parentId) : undefined
+    }
+    return null
+  }
+
+  const activePillars: PillarAllocationSummary[] = []
+  const maintenancePillars: PillarAllocationSummary[] = []
+  const overallocatedPillars: PillarAllocationSummary[] = []
+  const archivedPillars = params.allRawNodes
+    .filter(
+      (n) =>
+        n.tier === 'pillar' &&
+        (n.status === 'archived' || effectivePillarState(n) === 'archived'),
+    )
+    .map((n) => ({
+      id: n.id,
+      title: n.title,
+      pillarState: 'archived' as const,
+      health: 'neutral' as const,
+      progressPct: null,
+    }))
+
+  for (const node of nodes) {
+    if (node.tier !== 'pillar') continue
+    const pstate = effectivePillarState(node)
+    if (pstate === 'archived') continue
+    const sub = subtreeIds(node.id)
+    let activeMilestones = 0
+    let activeLeaves = 0
+    const linkedTodoIds = new Set<string>()
+    for (const nid of sub) {
+      const subNode = nodesById.get(nid)
+      if (nid !== node.id && subNode) {
+        if (subNode.tier === 'milestone' && subNode.status === 'active') activeMilestones += 1
+        if (subNode.tier === 'leaf' && subNode.status === 'active') activeLeaves += 1
+      }
+      for (const tid of nodeToTodos.get(nid) ?? []) linkedTodoIds.add(tid)
+    }
+    const warnings: string[] = []
+    if (activeMilestones > 4) warnings.push(`${activeMilestones} active milestones (recommended max 4)`)
+    if (activeLeaves > 8) warnings.push(`${activeLeaves} active actions (recommended max 8)`)
+    if (linkedTodoIds.size > 8) {
+      warnings.push(`${linkedTodoIds.size} open linked todos (recommended max 8)`)
+    }
+    const summary: PillarAllocationSummary = {
+      id: node.id,
+      title: node.title,
+      pillarState: pstate,
+      health: node.health,
+      progressPct: node.telemetry.progressPct,
+      activeMilestones,
+      activeLeaves,
+      openLinkedTodos: linkedTodoIds.size,
+      overallocated: warnings.length > 0,
+      warnings,
+      overrideRationale: node.overrideRationale ?? null,
+    }
+    if (pstate === 'maintenance') {
+      maintenancePillars.push(summary)
+    } else {
+      activePillars.push(summary)
+      if (summary.overallocated) overallocatedPillars.push(summary)
+    }
+  }
+
+  const overCap = activePillars.length > ACTIVE_PILLAR_CAP
+  const capacityWarnings: string[] = []
+  if (overCap) {
+    capacityWarnings.push(
+      `${activePillars.length} active primary branches exceed Porter's ${ACTIVE_PILLAR_CAP}-branch focus cap. Move a branch to maintenance mode.`,
+    )
+  }
+  for (const op of overallocatedPillars) {
+    capacityWarnings.push(`'${op.title}' is over-allocated: ${op.warnings.join('; ')}.`)
+  }
+
+  const unwiredLaggingMilestones: UnwiredLaggingMilestone[] = []
+  let wiredLaggingCount = 0
+  let leadingMilestoneCount = 0
+  for (const node of nodes) {
+    if (node.tier !== 'milestone' || node.status === 'completed') continue
+    const ind = effectiveIndicatorType(node)
+    if (ind === 'leading') {
+      leadingMilestoneCount += 1
+      continue
+    }
+    if (ind !== 'lagging') continue
+    const childLeaves = (childrenByParent.get(node.id) ?? []).filter(
+      (c) =>
+        c.tier === 'leaf' &&
+        (c.status === 'active' || c.status === 'completed') &&
+        effectiveIndicatorType(c) === 'leading',
+    )
+    if (childLeaves.length > 0) {
+      wiredLaggingCount += 1
+    } else {
+      const pillar = ancestorPillar(node)
+      unwiredLaggingMilestones.push({
+        id: node.id,
+        title: node.title,
+        parentId: node.parentId,
+        pillarId: pillar?.id ?? null,
+        pillarTitle: pillar?.title ?? null,
+        indicatorType: 'lagging',
+        health: node.health,
+        progressPct: node.telemetry.progressPct,
+        dueDate: node.dueDate ?? null,
+        reason: 'Lagging milestone has no connected controllable leading Leaf Node.',
+      })
+    }
+  }
+
+  const orphanTodos: OrphanTodoItem[] = []
+  let linkedTodosCount = 0
+  for (const todo of openTodos) {
+    if ((todoToNodes.get(todo.id)?.size ?? 0) > 0) {
+      linkedTodosCount += 1
+      continue
+    }
+    const due = todo.date ? todo.date.slice(0, 10) : null
+    const prioRaw = String(todo.metadata?.priority ?? 'medium')
+    const priority: 'low' | 'medium' | 'high' =
+      prioRaw === 'high' || prioRaw === 'low' ? prioRaw : 'medium'
+    orphanTodos.push({
+      id: todo.id,
+      title: todo.title,
+      content: todo.content,
+      date: due,
+      isOverdue: Boolean(due && due < todayIso),
+      priority,
+      tags: todo.tags,
+      visibility: todo.visibility,
+      deferralCount: Number(todo.metadata?.deferral_count ?? 0),
+    })
+  }
+
+  const openTodosCount = openTodos.length
+  const orphanCount = orphanTodos.length
+  const orphanRatioPct =
+    openTodosCount > 0 ? Math.round((orphanCount / openTodosCount) * 1000) / 10 : 0
+
+  let score = 100
+  if (overCap) score -= Math.min(30, (activePillars.length - ACTIVE_PILLAR_CAP) * 15)
+  score -= Math.min(20, overallocatedPillars.length * 10)
+  score -= Math.min(36, unwiredLaggingMilestones.length * 12)
+  score -= Math.min(25, Math.round(orphanRatioPct * 0.25))
+  const alignmentScore = Math.max(0, Math.min(100, score))
+
+  return {
+    scope: params.scope,
+    currency: params.currency,
+    alignmentScore,
+    branchAllocation: {
+      activePillarCap: ACTIVE_PILLAR_CAP,
+      activeCount: activePillars.length,
+      maintenanceCount: maintenancePillars.length,
+      archivedCount: archivedPillars.length,
+      overCap,
+      activePillars,
+      maintenancePillars,
+      archivedPillars,
+      overallocatedPillars,
+      capacityWarnings,
+    },
+    indicatorAudit: {
+      wiredLaggingCount,
+      unwiredLaggingCount: unwiredLaggingMilestones.length,
+      leadingMilestoneCount,
+      unwiredLaggingMilestones,
+    },
+    orphanWork: {
+      openTodosCount,
+      linkedTodosCount,
+      orphanCount,
+      orphanRatioPct,
+      orphanTodos,
+      latestWeeklySweep: params.latestSweep,
+    },
+    tradeOffHistory: params.tradeOffHistory,
+    computedAt: new Date().toISOString(),
   }
 }
 
@@ -1279,6 +1898,9 @@ function resolveDemoGoalMap(params: {
     }
     return {
       ...n,
+      pillarState: effectivePillarState(n),
+      indicatorType: effectiveIndicatorType(n),
+      deferralCount: n.deferralCount ?? 0,
       telemetry: tel,
       health,
       childCount: (childrenMap.get(n.id) ?? []).length,
@@ -1300,6 +1922,13 @@ function resolveDemoGoalMap(params: {
       ? Math.round((basis.reduce((s, v) => s + v, 0) / basis.length) * 10) / 10
       : 0
 
+  const activePillarCount = resolvedNodes.filter(
+    (n) => n.tier === 'pillar' && n.status !== 'archived' && n.pillarState === 'active',
+  ).length
+  const maintenancePillarCount = resolvedNodes.filter(
+    (n) => n.tier === 'pillar' && n.status !== 'archived' && n.pillarState === 'maintenance',
+  ).length
+
   return {
     scope,
     currency,
@@ -1314,6 +1943,9 @@ function resolveDemoGoalMap(params: {
       overallProgressPct,
       completedLeaves,
       totalLeaves,
+      activePillarCount,
+      activePillarCap: ACTIVE_PILLAR_CAP,
+      maintenancePillarCount,
     },
     computedAt: new Date().toISOString(),
   }
@@ -1560,6 +2192,22 @@ interface ArcaContextValue {
     likelyFailurePoint: string,
     recoveryRule: string,
   ) => Promise<void>
+  alignmentAudit: GoalAlignmentAudit
+  alignmentLoading: boolean
+  executiveReviews: ExecutiveReviewMemo[]
+  loadAlignmentAudit: () => Promise<void>
+  resolveOrphanTodo: (
+    todoId: string,
+    action: OrphanResolveAction,
+    opts?: { goalNodeId?: string; deferDays?: number; deferUntil?: string },
+  ) => Promise<void>
+  runOrphanSweep: () => Promise<void>
+  generateExecutiveReview: (opts?: {
+    quarter?: string
+    stagnantDays?: number
+    saveToBrain?: boolean
+  }) => Promise<ExecutiveReviewMemo | null>
+  loadExecutiveReviews: () => Promise<void>
   accounts: AccountItem[]
   allAccounts: AccountItem[]
   syncedEquityPortfolios: SyncedPortfolioAccount[]
@@ -1764,6 +2412,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     emptyFocusTelemetry(initialUrl.scope),
   )
   const [focusLoading, setFocusLoading] = useState(false)
+  const [liveAlignmentAudit, setLiveAlignmentAudit] = useState<GoalAlignmentAudit>(() =>
+    emptyAlignmentAudit(initialUrl.scope, 'GBP'),
+  )
+  const [alignmentLoading, setAlignmentLoading] = useState(false)
+  const [demoTradeOffHistory, setDemoTradeOffHistory] = useState<TradeOffAuditEntry[]>([])
+  const [demoLatestSweep, setDemoLatestSweep] = useState<WeeklyOrphanSweep | null>(null)
+  const [demoExecutiveReviews, setDemoExecutiveReviews] = useState<ExecutiveReviewMemo[]>([])
+  const [liveExecutiveReviews, setLiveExecutiveReviews] = useState<ExecutiveReviewMemo[]>([])
 
   // Never seed live signed-in sessions with dummy/demo data
   const [accounts, setAccounts] = useState<AccountItem[]>(() =>
@@ -1888,6 +2544,10 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         if (successMessage) showToast('success', successMessage)
         return result
       } catch (err: unknown) {
+        const gateErr = parseTradeOffGateError(err)
+        if (gateErr) {
+          throw gateErr
+        }
         showToast('error', err instanceof Error ? err.message : `${label} failed`)
         throw err
       } finally {
@@ -3761,10 +4421,41 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }, [mode, scope, showToast])
 
+  const loadAlignmentAudit = useCallback(async (): Promise<void> => {
+    if (mode !== 'live') return
+    setAlignmentLoading(true)
+    try {
+      const res = await apiFetch<Record<string, unknown>>(
+        `/api/v1/goal-map/alignment-audit?scope=${encodeURIComponent(scope)}&currency=${encodeURIComponent(currency)}`,
+      )
+      setLiveAlignmentAudit(mapRawAlignmentAudit(res, scope, currency))
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load alignment audit')
+    } finally {
+      setAlignmentLoading(false)
+    }
+  }, [mode, scope, currency, showToast])
+
+  const loadExecutiveReviews = useCallback(async (): Promise<void> => {
+    if (mode !== 'live') return
+    try {
+      const res = await apiFetch<{ items?: Array<Record<string, unknown>> }>(
+        `/api/v1/goal-map/reviews?scope=${encodeURIComponent(scope)}&limit=12`,
+      )
+      setLiveExecutiveReviews(
+        Array.isArray(res.items) ? res.items.map(mapRawExecutiveReview) : [],
+      )
+    } catch {
+      // Non-blocking background load
+    }
+  }, [mode, scope])
+
   useEffect(() => {
     if (mode === 'live' && authenticated && activeTab === 'brain' && brainSubTab === 'goal_map') {
       void loadGoalMap()
       void loadFocusTelemetry()
+      void loadAlignmentAudit()
+      void loadExecutiveReviews()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, authenticated, activeTab, brainSubTab, scope, currency, goalMapLens])
@@ -3815,6 +4506,34 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     scopedBrainWorkoutStats,
   ])
 
+  const alignmentAudit = useMemo<GoalAlignmentAudit>(() => {
+    if (mode === 'live') return liveAlignmentAudit
+    return computeDemoAlignmentAudit({
+      graph: goalMap,
+      allRawNodes: demoGoalNodes,
+      brainItems: scopedBrainItems,
+      tradeOffHistory: demoTradeOffHistory,
+      latestSweep: demoLatestSweep,
+      scope,
+      currency,
+    })
+  }, [
+    mode,
+    liveAlignmentAudit,
+    goalMap,
+    demoGoalNodes,
+    scopedBrainItems,
+    demoTradeOffHistory,
+    demoLatestSweep,
+    scope,
+    currency,
+  ])
+
+  const executiveReviews = useMemo<ExecutiveReviewMemo[]>(
+    () => (mode === 'live' ? liveExecutiveReviews : demoExecutiveReviews),
+    [mode, liveExecutiveReviews, demoExecutiveReviews],
+  )
+
   const upsertGoalNode = async (input: GoalNodeUpsertInput): Promise<GoalMapNode | null> => {
     const title = input.title.trim()
     if (!title) return null
@@ -3843,10 +4562,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
                 friction_level: input.frictionLevel ?? 'medium',
                 scheduled_date: input.scheduledDate || null,
                 estimated_sprints: input.estimatedSprints ?? 1,
+                pillar_state: input.pillarState ?? 'active',
+                ...(input.indicatorType ? { indicator_type: input.indicatorType } : {}),
+                ...(input.demotePillarId ? { demote_pillar_id: input.demotePillarId } : {}),
+                ...(input.overrideRationale ? { override_rationale: input.overrideRationale } : {}),
               }),
             },
           )
-          await Promise.all([loadGoalMap(), loadFocusTelemetry()])
+          await Promise.all([loadGoalMap(), loadFocusTelemetry(), loadAlignmentAudit()])
           return mapRawGoalNode(saved)
         },
         input.id ? 'Goal node updated' : 'Goal node added',
@@ -3855,6 +4578,80 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
     const nowIso = new Date().toISOString()
     const nodeId = input.id || `gmn_local_${Date.now().toString(36)}`
+    const nextStatus = input.status ?? 'active'
+    const nextPillarState: GoalPillarState =
+      input.pillarState ?? (nextStatus === 'archived' ? 'archived' : 'active')
+
+    // Demo-mode Porter Trade-Off Gate enforcement for 4th active pillar
+    if (input.tier === 'pillar' && nextPillarState === 'active' && nextStatus !== 'archived') {
+      const existing = demoGoalNodes.find((n) => n.id === nodeId)
+      const alreadyActive =
+        existing &&
+        existing.tier === 'pillar' &&
+        existing.status !== 'archived' &&
+        effectivePillarState(existing) === 'active'
+      if (!alreadyActive) {
+        const otherActive = demoGoalNodes.filter(
+          (n) =>
+            n.id !== nodeId &&
+            n.tier === 'pillar' &&
+            n.status !== 'archived' &&
+            effectivePillarState(n) === 'active',
+        )
+        if (otherActive.length >= ACTIVE_PILLAR_CAP) {
+          const cleanOverride = (input.overrideRationale ?? '').trim()
+          if (input.demotePillarId) {
+            const target = otherActive.find((p) => p.id === input.demotePillarId)
+            if (!target) {
+              throw new Error('demotePillarId must reference an active pillar')
+            }
+            setDemoTradeOffHistory((prev) => [
+              {
+                id: `trd_local_${Date.now().toString(36)}`,
+                action: 'swap_to_maintenance',
+                activatedPillarId: nodeId,
+                activatedPillarTitle: title,
+                demotedPillarId: target.id,
+                demotedPillarTitle: target.title,
+                rationale:
+                  cleanOverride || `Moved '${target.title}' to maintenance mode to fund '${title}'.`,
+                activeCountAfter: otherActive.length,
+                createdAt: nowIso,
+              },
+              ...prev,
+            ])
+          } else if (cleanOverride.length >= 5) {
+            setDemoTradeOffHistory((prev) => [
+              {
+                id: `trd_local_${Date.now().toString(36)}`,
+                action: 'explicit_override',
+                activatedPillarId: nodeId,
+                activatedPillarTitle: title,
+                demotedPillarId: null,
+                demotedPillarTitle: null,
+                rationale: cleanOverride,
+                activeCountAfter: otherActive.length + 1,
+                createdAt: nowIso,
+              },
+              ...prev,
+            ])
+          } else {
+            throw new TradeOffGateError({
+              code: 'TRADE_OFF_GATE_REQUIRED',
+              message: PORTER_GATE_PROMPT,
+              activePillarCap: ACTIVE_PILLAR_CAP,
+              activePillarCount: otherActive.length,
+              activePillars: otherActive.map((p) => ({
+                id: p.id,
+                title: p.title,
+                visibility: p.visibility,
+              })),
+            })
+          }
+        }
+      }
+    }
+
     const stored: StoredGoalMapNode = {
       id: nodeId,
       ownerId: 'demo-user',
@@ -3863,7 +4660,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       parentId: input.parentId ?? null,
       title,
       description: input.description ?? '',
-      status: input.status ?? 'active',
+      status: nextPillarState === 'archived' ? 'archived' : nextStatus,
+      pillarState: nextPillarState,
+      indicatorType:
+        input.indicatorType ??
+        effectiveIndicatorType({ tier: input.tier, binding: input.binding ?? null }),
+      deferralCount: 0,
+      lastProgressAt: nowIso,
+      overrideRationale: input.overrideRationale ?? null,
       dueDate: input.dueDate || null,
       sortOrder: input.sortOrder ?? 0,
       color: input.color || null,
@@ -3877,8 +4681,17 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       updatedAt: nowIso,
     }
     setDemoGoalNodes((prev) => {
-      const exists = prev.some((n) => n.id === nodeId)
-      return exists ? prev.map((n) => (n.id === nodeId ? { ...n, ...stored } : n)) : [...prev, stored]
+      const updatedPrev = input.demotePillarId
+        ? prev.map((n) =>
+            n.id === input.demotePillarId
+              ? { ...n, pillarState: 'maintenance' as const, updatedAt: nowIso }
+              : n,
+          )
+        : prev
+      const exists = updatedPrev.some((n) => n.id === nodeId)
+      return exists
+        ? updatedPrev.map((n) => (n.id === nodeId ? { ...n, ...stored } : n))
+        : [...updatedPrev, stored]
     })
     showToast('success', input.id ? 'Goal node updated' : 'Goal node added')
     return {
@@ -3912,6 +4725,10 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           if (patch.frictionLevel !== undefined) body.friction_level = patch.frictionLevel
           if ('scheduledDate' in patch) body.scheduled_date = patch.scheduledDate || null
           if (patch.estimatedSprints !== undefined) body.estimated_sprints = patch.estimatedSprints
+          if (patch.pillarState !== undefined) body.pillar_state = patch.pillarState
+          if (patch.indicatorType !== undefined) body.indicator_type = patch.indicatorType
+          if (patch.demotePillarId) body.demote_pillar_id = patch.demotePillarId
+          if (patch.overrideRationale) body.override_rationale = patch.overrideRationale
 
           await apiFetch(
             `/api/v1/goal-map/nodes/${encodeURIComponent(nodeId)}?currency=${encodeURIComponent(currency)}`,
@@ -3920,23 +4737,122 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
               body: JSON.stringify(body),
             },
           )
-          await Promise.all([loadGoalMap(), loadFocusTelemetry()])
+          await Promise.all([loadGoalMap(), loadFocusTelemetry(), loadAlignmentAudit()])
         },
         'Goal node updated',
       )
       return
     }
 
+    const existing = demoGoalNodes.find((n) => n.id === nodeId)
+    if (!existing) return
+    const nowIso = new Date().toISOString()
+    const nextTier = patch.tier ?? existing.tier
+    const nextPillarState: GoalPillarState =
+      patch.pillarState ??
+      (patch.status === 'archived'
+        ? 'archived'
+        : patch.status === 'paused' && nextTier === 'pillar'
+          ? 'maintenance'
+          : effectivePillarState(existing))
+    const nextStatus: GoalNodeStatus =
+      nextPillarState === 'archived'
+        ? 'archived'
+        : patch.status ?? (existing.status === 'archived' ? 'active' : existing.status)
+
+    if (nextTier === 'pillar' && nextPillarState === 'active' && nextStatus !== 'archived') {
+      const wasActive =
+        existing.tier === 'pillar' &&
+        existing.status !== 'archived' &&
+        effectivePillarState(existing) === 'active'
+      if (!wasActive) {
+        const otherActive = demoGoalNodes.filter(
+          (n) =>
+            n.id !== nodeId &&
+            n.tier === 'pillar' &&
+            n.status !== 'archived' &&
+            effectivePillarState(n) === 'active',
+        )
+        if (otherActive.length >= ACTIVE_PILLAR_CAP) {
+          const cleanOverride = (patch.overrideRationale ?? '').trim()
+          const nextTitle = patch.title?.trim() || existing.title
+          if (patch.demotePillarId) {
+            const target = otherActive.find((p) => p.id === patch.demotePillarId)
+            if (!target) {
+              throw new Error('demotePillarId must reference an active pillar')
+            }
+            setDemoTradeOffHistory((prev) => [
+              {
+                id: `trd_local_${Date.now().toString(36)}`,
+                action: 'swap_to_maintenance',
+                activatedPillarId: nodeId,
+                activatedPillarTitle: nextTitle,
+                demotedPillarId: target.id,
+                demotedPillarTitle: target.title,
+                rationale:
+                  cleanOverride ||
+                  `Moved '${target.title}' to maintenance mode to fund '${nextTitle}'.`,
+                activeCountAfter: otherActive.length,
+                createdAt: nowIso,
+              },
+              ...prev,
+            ])
+          } else if (cleanOverride.length >= 5) {
+            setDemoTradeOffHistory((prev) => [
+              {
+                id: `trd_local_${Date.now().toString(36)}`,
+                action: 'explicit_override',
+                activatedPillarId: nodeId,
+                activatedPillarTitle: nextTitle,
+                demotedPillarId: null,
+                demotedPillarTitle: null,
+                rationale: cleanOverride,
+                activeCountAfter: otherActive.length + 1,
+                createdAt: nowIso,
+              },
+              ...prev,
+            ])
+          } else {
+            throw new TradeOffGateError({
+              code: 'TRADE_OFF_GATE_REQUIRED',
+              message: PORTER_GATE_PROMPT,
+              activePillarCap: ACTIVE_PILLAR_CAP,
+              activePillarCount: otherActive.length,
+              activePillars: otherActive.map((p) => ({
+                id: p.id,
+                title: p.title,
+                visibility: p.visibility,
+              })),
+            })
+          }
+        }
+      }
+    }
+
     setDemoGoalNodes((prev) =>
       prev.map((n) => {
+        if (patch.demotePillarId && n.id === patch.demotePillarId) {
+          return { ...n, pillarState: 'maintenance' as const, updatedAt: nowIso }
+        }
         if (n.id !== nodeId) return n
+        let defCount = n.deferralCount ?? 0
+        if ('dueDate' in patch && patch.dueDate && n.dueDate && patch.dueDate > n.dueDate) {
+          defCount += 1
+        }
+        if (patch.status === 'paused' && n.status === 'active') {
+          defCount += 1
+        }
         return {
           ...n,
           ...(patch.tier !== undefined ? { tier: patch.tier } : {}),
           ...('parentId' in patch ? { parentId: patch.parentId ?? null } : {}),
           ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
           ...(patch.description !== undefined ? { description: patch.description } : {}),
-          ...(patch.status !== undefined ? { status: patch.status } : {}),
+          status: nextStatus,
+          pillarState: nextPillarState,
+          ...(patch.indicatorType !== undefined ? { indicatorType: patch.indicatorType } : {}),
+          ...(patch.overrideRationale ? { overrideRationale: patch.overrideRationale } : {}),
+          deferralCount: defCount,
           ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
           ...('dueDate' in patch ? { dueDate: patch.dueDate || null } : {}),
           ...(patch.sortOrder !== undefined ? { sortOrder: patch.sortOrder } : {}),
@@ -3951,11 +4867,308 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           ...(patch.estimatedSprints !== undefined
             ? { estimatedSprints: patch.estimatedSprints }
             : {}),
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         }
       }),
     )
     showToast('success', 'Goal node updated')
+  }
+
+  const resolveOrphanTodo = async (
+    todoId: string,
+    action: OrphanResolveAction,
+    opts?: { goalNodeId?: string; deferDays?: number; deferUntil?: string },
+  ): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        action === 'link'
+          ? 'Linking todo to goal node...'
+          : action === 'defer'
+            ? 'Deferring todo...'
+            : 'Archiving todo...',
+        async () => {
+          await apiFetch(`/api/v1/goal-map/orphans/${encodeURIComponent(todoId)}/resolve`, {
+            method: 'POST',
+            body: JSON.stringify({
+              action,
+              ...(opts?.goalNodeId ? { goal_node_id: opts.goalNodeId } : {}),
+              ...(opts?.deferDays ? { defer_days: opts.deferDays } : {}),
+              ...(opts?.deferUntil ? { defer_until: opts.deferUntil } : {}),
+            }),
+          })
+          await Promise.all([loadBrain(), loadAlignmentAudit()])
+        },
+        action === 'link'
+          ? 'Todo linked to goal graph'
+          : action === 'defer'
+            ? 'Todo deferred'
+            : 'Todo archived',
+      )
+      return
+    }
+
+    const nowIso = new Date().toISOString()
+    const targetNode = opts?.goalNodeId
+      ? goalMap.nodes.find((n) => n.id === opts.goalNodeId)
+      : undefined
+    setBrainItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== todoId) return item
+        if (action === 'link' && opts?.goalNodeId) {
+          return {
+            ...item,
+            metadata: {
+              ...item.metadata,
+              goal_node_id: opts.goalNodeId,
+              ...(targetNode ? { goal_node_title: targetNode.title } : {}),
+            },
+            updatedAt: nowIso,
+          }
+        }
+        if (action === 'defer') {
+          const todayMs = Date.parse(nowIso.slice(0, 10))
+          const prevMs = item.date ? Date.parse(item.date.slice(0, 10)) : todayMs
+          const anchor = Number.isFinite(prevMs) ? Math.max(todayMs, prevMs) : todayMs
+          const nextDue =
+            opts?.deferUntil ||
+            new Date(anchor + (opts?.deferDays ?? 7) * 86_400_000).toISOString().slice(0, 10)
+          return {
+            ...item,
+            date: nextDue,
+            metadata: {
+              ...item.metadata,
+              deferral_count: Number(item.metadata?.deferral_count ?? 0) + 1,
+              last_deferred_at: nowIso,
+            },
+            updatedAt: nowIso,
+          }
+        }
+        return { ...item, status: 'archived', updatedAt: nowIso }
+      }),
+    )
+    showToast(
+      'success',
+      action === 'link'
+        ? 'Todo linked to goal graph'
+        : action === 'defer'
+          ? 'Todo deferred (+7d)'
+          : 'Orphan todo archived',
+    )
+  }
+
+  const runOrphanSweep = async (): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Running orphan work sweep...',
+        async () => {
+          await apiFetch(`/api/v1/goal-map/orphans/sweep?scope=${encodeURIComponent(scope)}`, {
+            method: 'POST',
+          })
+          await loadAlignmentAudit()
+        },
+        'Orphan work sweep completed',
+      )
+      return
+    }
+
+    setDemoLatestSweep({
+      sweptAt: new Date().toISOString(),
+      openTodosCount: alignmentAudit.orphanWork.openTodosCount,
+      linkedTodosCount: alignmentAudit.orphanWork.linkedTodosCount,
+      orphanCount: alignmentAudit.orphanWork.orphanCount,
+      orphanRatioPct: alignmentAudit.orphanWork.orphanRatioPct,
+      orphanIds: alignmentAudit.orphanWork.orphanTodos.map((t) => t.id),
+    })
+    showToast('success', 'Orphan work sweep completed')
+  }
+
+  const generateExecutiveReview = async (opts?: {
+    quarter?: string
+    stagnantDays?: number
+    saveToBrain?: boolean
+  }): Promise<ExecutiveReviewMemo | null> => {
+    if (mode === 'live') {
+      return trackAction(
+        opts?.saveToBrain ? 'Generating & saving executive review...' : 'Synthesizing executive review...',
+        async () => {
+          const res = await apiFetch<Record<string, unknown>>('/api/v1/goal-map/reviews/generate', {
+            method: 'POST',
+            body: JSON.stringify({
+              ...(opts?.quarter ? { quarter: opts.quarter } : {}),
+              scope,
+              currency,
+              stagnant_days: opts?.stagnantDays ?? 30,
+              save_to_brain: Boolean(opts?.saveToBrain),
+            }),
+          })
+          const mapped = mapRawExecutiveReview(res)
+          setLiveExecutiveReviews((prev) => [mapped, ...prev.filter((r) => r.id !== mapped.id)])
+          if (opts?.saveToBrain) {
+            await loadBrain()
+          }
+          return mapped
+        },
+        opts?.saveToBrain
+          ? 'Executive review saved to Second Brain'
+          : 'Quarterly executive review generated',
+      )
+    }
+
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const todayIso = nowIso.slice(0, 10)
+    const quarter =
+      opts?.quarter || `${now.getUTCFullYear()}-Q${Math.floor(now.getUTCMonth() / 3) + 1}`
+    const audit = alignmentAudit
+    const unwiredIds = new Set(audit.indicatorAudit.unwiredLaggingMilestones.map((m) => m.id))
+
+    const flaggedMilestones = goalMap.nodes
+      .filter((n) => n.tier === 'milestone' && n.status !== 'completed')
+      .map((n) => {
+        const reasons: string[] = []
+        const defCnt = n.deferralCount ?? 0
+        if (defCnt >= 2) reasons.push(`deferred ${defCnt} times`)
+        if (n.status === 'paused') reasons.push('currently paused')
+        if (n.dueDate && n.dueDate < todayIso) reasons.push(`past target date (${n.dueDate})`)
+        if (unwiredIds.has(n.id)) reasons.push('unwired lagging outcome (no leading leaf)')
+        if (reasons.length === 0) return null
+        const parent = n.parentId ? goalMap.nodes.find((p) => p.id === n.parentId) : undefined
+        return {
+          id: n.id,
+          title: n.title,
+          pillarTitle: parent?.tier === 'pillar' ? parent.title : null,
+          status: n.status,
+          health: n.health,
+          progressPct: n.telemetry.progressPct,
+          dueDate: n.dueDate ?? null,
+          deferralCount: defCnt,
+          reasons,
+        }
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+
+    const flaggedTodos = scopedBrainItems
+      .filter((t) => t.type === 'todo' && t.status === 'open')
+      .map((t) => {
+        const defCnt = Number(t.metadata?.deferral_count ?? 0)
+        const reasons: string[] = []
+        if (defCnt >= 2) reasons.push(`deferred ${defCnt} times`)
+        if (t.date && t.date.slice(0, 10) < todayIso) reasons.push(`overdue since ${t.date.slice(0, 10)}`)
+        if (reasons.length === 0) return null
+        return {
+          id: t.id,
+          title: t.title,
+          date: t.date ?? null,
+          deferralCount: defCnt,
+          reasons,
+        }
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+
+    const questions: string[] = []
+    if (flaggedMilestones.length > 0) {
+      questions.push(
+        `Is ${flaggedMilestones
+          .slice(0, 3)
+          .map((m) => `'${m.title}'`)
+          .join(', ')} still the right target? Repeated deferrals or unwired goals often signal shifted priorities.`,
+      )
+    }
+    if (audit.branchAllocation.overCap || audit.branchAllocation.overallocatedPillars.length > 0) {
+      questions.push(
+        `Capacity is fixed (${audit.branchAllocation.activeCount}/${audit.branchAllocation.activePillarCap} active pillars). Which branch should move to maintenance mode next quarter?`,
+      )
+    }
+    if (audit.indicatorAudit.unwiredLaggingCount > 0) {
+      questions.push(
+        `Lagging outcomes (${audit.indicatorAudit.unwiredLaggingMilestones
+          .slice(0, 3)
+          .map((m) => `'${m.title}'`)
+          .join(', ')}) lack controllable leading Leaf Nodes. What weekly input will you commit to—or should the target be pruned?`,
+      )
+    }
+    if (audit.orphanWork.orphanCount > 0) {
+      questions.push(
+        `${audit.orphanWork.orphanCount} open todos (${audit.orphanWork.orphanRatioPct}% of open work) are unlinked to any Goal Mind Map branch. Which represent busywork to archive?`,
+      )
+    }
+    if (questions.length === 0) {
+      questions.push(
+        `Your system is aligned (${audit.alignmentScore}/100). Are your current active pillars ambitious enough for your 3-year North Star?`,
+      )
+    }
+
+    const markdownMemo = [
+      `# ${quarter} Quarterly Double-Loop Executive Review`,
+      '',
+      `**Scope:** ${scope} | **Alignment Score:** ${audit.alignmentScore}/100 | **Overall Progress:** ${goalMap.summary.overallProgressPct}%`,
+      '',
+      '## Focus Load & Allocation',
+      `- Primary Branches: ${audit.branchAllocation.activeCount}/${audit.branchAllocation.activePillarCap} active, ${audit.branchAllocation.maintenanceCount} maintenance`,
+      `- Unwired Lagging Milestones: ${audit.indicatorAudit.unwiredLaggingCount}`,
+      `- Orphan Open Todos: ${audit.orphanWork.orphanCount}/${audit.orphanWork.openTodosCount} (${audit.orphanWork.orphanRatioPct}%)`,
+      '',
+      '## Double-Loop Reflection Questions',
+      ...questions.map((q, i) => `${i + 1}. ${q}`),
+    ].join('\n')
+
+    const reviewId = `rev_local_${Date.now().toString(36)}`
+    let brainItemId: string | null = null
+    if (opts?.saveToBrain) {
+      const saved = await upsertBrainItem({
+        type: 'note',
+        title: `${quarter} Quarterly Double-Loop Executive Review`,
+        content: markdownMemo,
+        date: todayIso,
+        tags: ['executive-review', 'hbr-strategy', quarter.toLowerCase()],
+        searchKeywords: ['executive', 'review', 'quarterly', 'double-loop', 'strategy'],
+        visibility: scope,
+        metadata: { knowledge_layer: 'distilled', review_id: reviewId, quarter },
+      })
+      brainItemId = saved?.id ?? null
+    }
+
+    const review: ExecutiveReviewMemo = {
+      id: reviewId,
+      quarter,
+      scope,
+      currency,
+      alignmentScore: audit.alignmentScore,
+      metrics: {
+        overallProgressPct: goalMap.summary.overallProgressPct,
+        alignmentScore: audit.alignmentScore,
+        activePillarCount: audit.branchAllocation.activeCount,
+        activePillarCap: audit.branchAllocation.activePillarCap,
+        maintenancePillarCount: audit.branchAllocation.maintenanceCount,
+        overallocatedPillarCount: audit.branchAllocation.overallocatedPillars.length,
+        porterOverridesCount: audit.tradeOffHistory.filter((t) => t.action === 'explicit_override')
+          .length,
+        unwiredLaggingCount: audit.indicatorAudit.unwiredLaggingCount,
+        orphanTodoCount: audit.orphanWork.orphanCount,
+        orphanRatioPct: audit.orphanWork.orphanRatioPct,
+        flaggedMilestonesCount: flaggedMilestones.length,
+        flaggedTodosCount: flaggedTodos.length,
+        focusSprints90d: focusTelemetry.summary.completedSprints,
+        focusHours90d: Math.round((focusTelemetry.summary.totalFocusMinutes / 60) * 10) / 10,
+        workouts30d: scopedBrainWorkoutStats.workouts_30d,
+      },
+      flaggedMilestones,
+      flaggedTodos,
+      overallocatedPillars: audit.branchAllocation.overallocatedPillars,
+      capacityWarnings: audit.branchAllocation.capacityWarnings,
+      doubleLoopQuestions: questions,
+      markdownMemo,
+      brainItemId,
+      createdAt: nowIso,
+    }
+    setDemoExecutiveReviews((prev) => [review, ...prev])
+    showToast(
+      'success',
+      opts?.saveToBrain
+        ? 'Executive review saved to Second Brain'
+        : 'Quarterly executive review generated',
+    )
+    return review
   }
 
   const updateMilestonePremortem = async (
@@ -4203,6 +5416,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         loadFocusTelemetry,
         logFocusSprint,
         updateMilestonePremortem,
+        alignmentAudit,
+        alignmentLoading,
+        executiveReviews,
+        loadAlignmentAudit,
+        resolveOrphanTodo,
+        runOrphanSweep,
+        generateExecutiveReview,
+        loadExecutiveReviews,
         accounts: scopedAccounts,
         allAccounts: nonBrokerageAccounts,
         syncedEquityPortfolios,
