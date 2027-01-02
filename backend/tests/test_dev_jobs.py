@@ -348,6 +348,11 @@ def test_priority_ordering_pagination_and_api_key_route(client: TestClient) -> N
     assert page1.status_code == 200
     assert page1.json()["total"] == 3
     assert page1.json()["count"] == 2
+    worker_info = page1.json()["worker"]
+    assert worker_info is not None
+    assert worker_info["runner_id"] == "mac-key-runner"
+    assert worker_info["executor_kind"] == "agy_local"
+    assert worker_info["online"] is True
     high_row = next(i for i in page1.json()["items"] if i["id"] == high["id"])
     assert "plan_markdown" not in high_row
     assert high_row["has_plan"] is True

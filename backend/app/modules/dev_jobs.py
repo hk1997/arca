@@ -39,6 +39,8 @@ _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _ACTIVE_LEASE_STATUSES = {"planning", "building"}
 _CLAIMABLE_STATUSES = {"queued", "approved", "needs_revision"}
 _GSI_INDEXED_STATUSES = _CLAIMABLE_STATUSES | _ACTIVE_LEASE_STATUSES
+_WORKER_ONLINE_WINDOW_SECONDS = 180
+_WORKER_HEARTBEAT_SK = "DEVWORKER#LAST_SEEN"
 
 _RUNNER_ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "planning": {"planning", "awaiting_approval", "failed"},
@@ -240,6 +242,28 @@ def create_dev_job(
     return _sanitize_job(saved)
 
 
+def _get_worker_status(household_id: str) -> dict[str, Any] | None:
+    hb = get_item(f"HH#{household_id}", _WORKER_HEARTBEAT_SK)
+    if not hb:
+        return None
+    last_seen_str = str(hb.get("last_seen_at") or "")
+    last_dt = _parse_iso(last_seen_str)
+    online = False
+    age_seconds: int | None = None
+    if last_dt is not None:
+        age = max(0, int((datetime.now(UTC) - last_dt).total_seconds()))
+        age_seconds = age
+        online = age <= _WORKER_ONLINE_WINDOW_SECONDS
+    return {
+        "runner_id": str(hb.get("runner_id") or ""),
+        "executor_kind": str(hb.get("executor_kind") or ""),
+        "target_repo": str(hb.get("target_repo") or ""),
+        "last_seen_at": last_seen_str,
+        "age_seconds": age_seconds,
+        "online": online,
+    }
+
+
 @router.get("/jobs")
 def list_dev_jobs(
     status: str | None = Query(default=None),
@@ -264,6 +288,7 @@ def list_dev_jobs(
         "count": len(sliced),
         "limit": limit,
         "offset": offset,
+        "worker": _get_worker_status(ctx.household_id),
         "items": [_sanitize_job(r, include_plan=include_plan) for r in sliced],
     }
 
@@ -440,6 +465,16 @@ def claim_next_dev_job(
     _require_dev_owner(ctx)
     now = datetime.now(UTC)
     target_repo = payload.target_repo.strip()
+    put_item(
+        {
+            "pk": f"HH#{ctx.household_id}",
+            "sk": _WORKER_HEARTBEAT_SK,
+            "runner_id": payload.runner_id,
+            "executor_kind": payload.executor_kind,
+            "target_repo": target_repo,
+            "last_seen_at": now.isoformat(),
+        }
+    )
     rows = query_gsi1(_active_gsi_pk(ctx.household_id))
 
     candidates: list[dict[str, Any]] = []
