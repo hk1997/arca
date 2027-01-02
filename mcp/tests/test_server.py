@@ -94,6 +94,9 @@ def test_remote_and_local_mcp_feature_tool_parity() -> None:
         "get_goal_map",
         "upsert_goal_node",
         "delete_goal_node",
+        "log_focus_sprint",
+        "get_focus_telemetry",
+        "update_milestone_premortem",
     ):
         assert name in remote_names, f"{name} missing from remote MCP"
         assert hasattr(server, name), f"{name} missing from local MCP"
@@ -279,4 +282,81 @@ def test_local_mcp_goal_map_tools(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValueError, match="node_id is required"):
         server.delete_goal_node(node_id="   ")
+
+
+def test_local_mcp_focus_execution_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> Any:
+        calls.append((method, path, json_body if json_body is not None else params))
+        return {"ok": True, "path": path}
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    # 1. log_focus_sprint
+    server.log_focus_sprint(
+        node_id="gmn_leaf1",
+        duration_minutes=90,
+        planned_minutes=90,
+        date="2026-12-15",
+        effort_rpe=8,
+        friction_note="Pushed through low energy",
+        mark_leaf_done=True,
+    )
+    assert calls[-1] == (
+        "POST",
+        "/focus/sprints",
+        {
+            "node_id": "gmn_leaf1",
+            "duration_minutes": 90,
+            "planned_minutes": 90,
+            "status": "completed",
+            "friction_note": "Pushed through low energy",
+            "mark_leaf_done": True,
+            "date": "2026-12-15",
+            "effort_rpe": 8,
+        },
+    )
+
+    with pytest.raises(ValueError, match="node_id is required"):
+        server.log_focus_sprint(node_id="  ", duration_minutes=45)
+    with pytest.raises(ValueError, match="duration_minutes"):
+        server.log_focus_sprint(node_id="gmn_leaf1", duration_minutes=0)
+
+    # 2. get_focus_telemetry clamps days to 90
+    server.get_focus_telemetry(days=200, target_date="2026-12-15", scope="household")
+    assert calls[-1] == (
+        "GET",
+        "/focus/telemetry",
+        {"days": 90, "scope": "household", "target_date": "2026-12-15"},
+    )
+
+    # 3. update_milestone_premortem URL-encodes node_id
+    server.update_milestone_premortem(
+        node_id="gmn/ms/1",
+        likely_failure_point="Skipped Sunday review",
+        recovery_rule="Block 20m Monday morning before email",
+    )
+    assert calls[-1] == (
+        "PATCH",
+        "/goal-map/nodes/gmn%2Fms%2F1/premortem",
+        {
+            "likely_failure_point": "Skipped Sunday review",
+            "recovery_rule": "Block 20m Monday morning before email",
+        },
+    )
+
+    with pytest.raises(ValueError, match="node_id is required"):
+        server.update_milestone_premortem(
+            node_id="   ",
+            likely_failure_point="x",
+            recovery_rule="y",
+        )
 

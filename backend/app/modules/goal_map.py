@@ -1078,6 +1078,11 @@ def _resolve_graph(
                 "sort_order": int(n.get("sort_order") or 0),
                 "color": n.get("color"),
                 "binding": binding,
+                "likely_failure_point": str(n.get("likely_failure_point") or ""),
+                "recovery_rule": str(n.get("recovery_rule") or ""),
+                "friction_level": str(n.get("friction_level") or "medium"),
+                "scheduled_date": str(n.get("scheduled_date")) if n.get("scheduled_date") else None,
+                "estimated_sprints": int(n.get("estimated_sprints") or 1),
                 "telemetry": tel,
                 "health": health,
                 "child_count": len(children_by_parent.get(nid, [])),
@@ -1177,6 +1182,11 @@ def _save_single_node(
         "sort_order": payload.sort_order,
         "color": payload.color,
         "binding": binding_dict,
+        "likely_failure_point": payload.likely_failure_point,
+        "recovery_rule": payload.recovery_rule,
+        "friction_level": payload.friction_level,
+        "scheduled_date": payload.scheduled_date,
+        "estimated_sprints": payload.estimated_sprints,
         "created_at": str(existing.get("created_at") or now) if existing else now,
         "updated_at": now,
     }
@@ -1316,6 +1326,16 @@ def patch_goal_node(
         updated["color"] = payload.color
     if "binding" in fields:
         updated["binding"] = _normalize_binding(payload.binding)
+    if "likely_failure_point" in fields and payload.likely_failure_point is not None:
+        updated["likely_failure_point"] = payload.likely_failure_point
+    if "recovery_rule" in fields and payload.recovery_rule is not None:
+        updated["recovery_rule"] = payload.recovery_rule
+    if "friction_level" in fields and payload.friction_level is not None:
+        updated["friction_level"] = payload.friction_level
+    if "scheduled_date" in fields:
+        updated["scheduled_date"] = payload.scheduled_date
+    if "estimated_sprints" in fields and payload.estimated_sprints is not None:
+        updated["estimated_sprints"] = payload.estimated_sprints
     updated["updated_at"] = utc_now_iso()
 
     saved = put_item(updated)

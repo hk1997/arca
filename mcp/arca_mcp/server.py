@@ -43,6 +43,8 @@ mcp = FastMCP(
         "Vault tools are strictly write-only sealed boxes and can never read back passwords. "
         "Use `get_goal_map`, `upsert_goal_node`, and `delete_goal_node` to inspect and update "
         "the living Goal Mind Map wired to live Arca telemetry. "
+        "Use `log_focus_sprint`, `get_focus_telemetry`, and `update_milestone_premortem` for "
+        "Huberman ultradian focus sprints, daily load guardrails, and milestone pre-mortems. "
         "Use `request_arca_feature`, `list_feature_requests`, and `manage_feature_request` to "
         "queue, inspect, approve, or iterate on autonomous Arca code changes."
     ),
@@ -1035,6 +1037,11 @@ def upsert_goal_node(
     sort_order: int | None = None,
     color: str | None = None,
     binding: dict[str, Any] | None = None,
+    likely_failure_point: str | None = None,
+    recovery_rule: str | None = None,
+    friction_level: Literal["low", "medium", "high"] | None = None,
+    scheduled_date: str | None = None,
+    estimated_sprints: int | None = None,
     clear_binding: bool = False,
 ) -> dict[str, Any]:
     """Create or update one Goal Mind Map node OR a batch (`nodes=[...]`, 1-25 nodes) with live bindings."""
@@ -1064,6 +1071,16 @@ def upsert_goal_node(
             patch["sort_order"] = sort_order
         if color is not None:
             patch["color"] = color
+        if likely_failure_point is not None:
+            patch["likely_failure_point"] = likely_failure_point
+        if recovery_rule is not None:
+            patch["recovery_rule"] = recovery_rule
+        if friction_level is not None:
+            patch["friction_level"] = friction_level
+        if scheduled_date is not None:
+            patch["scheduled_date"] = scheduled_date
+        if estimated_sprints is not None:
+            patch["estimated_sprints"] = estimated_sprints
         if clear_binding:
             patch["binding"] = None
         elif binding is not None:
@@ -1087,6 +1104,16 @@ def upsert_goal_node(
         payload["due_date"] = due_date
     if color is not None:
         payload["color"] = color
+    if likely_failure_point is not None:
+        payload["likely_failure_point"] = likely_failure_point
+    if recovery_rule is not None:
+        payload["recovery_rule"] = recovery_rule
+    if friction_level is not None:
+        payload["friction_level"] = friction_level
+    if scheduled_date is not None:
+        payload["scheduled_date"] = scheduled_date
+    if estimated_sprints is not None:
+        payload["estimated_sprints"] = estimated_sprints
     if binding is not None:
         payload["binding"] = binding
     return _request("POST", "/goal-map/nodes", json_body=payload)
@@ -1102,6 +1129,75 @@ def delete_goal_node(node_id: str, cascade: bool = False) -> dict[str, Any]:
         "DELETE",
         f"/goal-map/nodes/{quote(clean_id, safe='')}",
         params={"cascade": str(cascade).lower()},
+    )
+
+
+# ── Huberman Neuroscience & Focus Execution Layer ─────────────────────────────
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+def log_focus_sprint(
+    node_id: str,
+    duration_minutes: int,
+    planned_minutes: int = 90,
+    date: str | None = None,
+    status: Literal["completed", "aborted"] = "completed",
+    effort_rpe: int | None = None,
+    friction_note: str = "",
+    mark_leaf_done: bool = False,
+) -> dict[str, Any]:
+    """Log an ultradian focus sprint linked to a Leaf Node with optional RPE/friction reflection."""
+    clean_id = node_id.strip()
+    if not clean_id:
+        raise ValueError("node_id is required")
+    if duration_minutes < 1 or duration_minutes > 240:
+        raise ValueError("duration_minutes must be between 1 and 240")
+    payload: dict[str, Any] = {
+        "node_id": clean_id,
+        "duration_minutes": duration_minutes,
+        "planned_minutes": planned_minutes,
+        "status": status,
+        "friction_note": friction_note,
+        "mark_leaf_done": mark_leaf_done,
+    }
+    if date is not None and date.strip():
+        payload["date"] = date.strip()
+    if effort_rpe is not None:
+        payload["effort_rpe"] = effort_rpe
+    return _request("POST", "/focus/sprints", json_body=payload)
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def get_focus_telemetry(
+    days: int = 14,
+    target_date: str | None = None,
+    scope: Literal["solo", "household"] = "solo",
+) -> dict[str, Any]:
+    """Read Huberman focus telemetry, friction logs, peak focus hours, and ultradian overload nudges."""
+    clamped_days = max(1, min(90, days))
+    params: dict[str, Any] = {"days": clamped_days, "scope": scope}
+    if target_date is not None and target_date.strip():
+        params["target_date"] = target_date.strip()
+    return _request("GET", "/focus/telemetry", params=params)
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+def update_milestone_premortem(
+    node_id: str,
+    likely_failure_point: str,
+    recovery_rule: str,
+) -> dict[str, Any]:
+    """Update the Foreshadowing Failure Protocol (Pre-Mortem) on a Milestone Node."""
+    clean_id = node_id.strip()
+    if not clean_id:
+        raise ValueError("node_id is required")
+    return _request(
+        "PATCH",
+        f"/goal-map/nodes/{quote(clean_id, safe='')}/premortem",
+        json_body={
+            "likely_failure_point": likely_failure_point,
+            "recovery_rule": recovery_rule,
+        },
     )
 
 

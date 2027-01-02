@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 41 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 44 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,7 +255,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 41
+    assert len(tools) == 44
     tool_map = {t["name"]: t for t in tools}
     assert tool_map["get_goal_map"]["annotations"]["readOnlyHint"] is True
     assert tool_map["get_goal_map"]["annotations"]["destructiveHint"] is False
@@ -268,10 +268,27 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     assert tool_map["delete_goal_node"]["annotations"]["readOnlyHint"] is False
     assert tool_map["delete_goal_node"]["annotations"]["destructiveHint"] is True
     assert tool_map["delete_goal_node"]["annotations"]["idempotentHint"] is True
-    # Strict Gemini JSON Schema check on new Goal Mind Map tools
-    for gm_tool in ("get_goal_map", "upsert_goal_node", "delete_goal_node"):
+    # Phase 2 Huberman Focus Execution MCP tools
+    assert tool_map["log_focus_sprint"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["log_focus_sprint"]["annotations"]["destructiveHint"] is False
+    assert tool_map["log_focus_sprint"]["annotations"]["idempotentHint"] is False
+    assert tool_map["get_focus_telemetry"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["get_focus_telemetry"]["annotations"]["destructiveHint"] is False
+    assert tool_map["get_focus_telemetry"]["annotations"]["idempotentHint"] is True
+    assert tool_map["update_milestone_premortem"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["update_milestone_premortem"]["annotations"]["destructiveHint"] is False
+    assert tool_map["update_milestone_premortem"]["annotations"]["idempotentHint"] is True
+    # Strict Gemini JSON Schema check on Goal Mind Map & Focus tools
+    for gm_tool in (
+        "get_goal_map",
+        "upsert_goal_node",
+        "delete_goal_node",
+        "log_focus_sprint",
+        "get_focus_telemetry",
+        "update_milestone_premortem",
+    ):
         schema_str = json.dumps(tool_map[gm_tool]["inputSchema"])
-        for forbidden in ("anyOf", "oneOf", "$defs", "additionalProperties"):
+        for forbidden in ("anyOf", "oneOf", "$defs", "$ref", "additionalProperties"):
             assert forbidden not in schema_str, f"{forbidden} found in {gm_tool} schema"
     assert tool_map["request_arca_feature"]["annotations"]["readOnlyHint"] is False
     assert tool_map["list_feature_requests"]["annotations"]["readOnlyHint"] is True
@@ -742,5 +759,55 @@ def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
     assert gm_patch["title"] == "Winter Trip Fund Updated"
     assert gm_patch["binding"] is None
 
-    gm_del = call_tool(21, "delete_goal_node", {"node_id": core_id, "cascade": True})
-    assert gm_del["deleted_count"] == 3
+    # 10. Phase 2 Focus Execution MCP tools: premortem -> focus sprint -> telemetry
+    premortem = call_tool(
+        21,
+        "update_milestone_premortem",
+        {
+            "node_id": ms_id,
+            "likely_failure_point": "Impulse holiday spend derails monthly savings",
+            "recovery_rule": "Freeze discretionary card for 7 days and automate top-up",
+        },
+    )
+    assert premortem["likely_failure_point"] == "Impulse holiday spend derails monthly savings"
+    assert "Freeze discretionary card" in premortem["recovery_rule"]
+
+    leaf_node = call_tool(
+        22,
+        "upsert_goal_node",
+        {
+            "tier": "leaf",
+            "parent_id": ms_id,
+            "title": "Audit recurring subscriptions",
+            "friction_level": "high",
+            "scheduled_date": "2026-12-15",
+        },
+    )
+    sprint_res = call_tool(
+        23,
+        "log_focus_sprint",
+        {
+            "node_id": leaf_node["id"],
+            "duration_minutes": 90,
+            "planned_minutes": 90,
+            "date": "2026-12-15",
+            "effort_rpe": 8,
+            "friction_note": "Completed audit despite evening fatigue",
+            "mark_leaf_done": True,
+        },
+    )
+    assert sprint_res["sprint"]["duration_minutes"] == 90
+    assert sprint_res["leaf_node"]["status"] == "completed"
+    assert "triggered" in sprint_res["reinforcement"]
+
+    tel_res = call_tool(
+        24,
+        "get_focus_telemetry",
+        {"days": 14, "target_date": "2026-12-15", "scope": "solo"},
+    )
+    assert tel_res["summary"]["completed_sprints"] == 1
+    assert tel_res["summary"]["total_focus_minutes"] == 90
+    assert len(tel_res["friction_logs"]) == 1
+
+    gm_del = call_tool(25, "delete_goal_node", {"node_id": core_id, "cascade": True})
+    assert gm_del["deleted_count"] == 4

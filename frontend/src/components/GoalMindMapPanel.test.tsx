@@ -76,12 +76,12 @@ describe('GoalMindMapPanel & Telemetry Lens', () => {
       </ArcaProvider>,
     )
 
-    // Lens switcher bar: Telemetry active, Focus (Phase 2) & Alignment (Phase 3) disabled
+    // Lens switcher bar: Telemetry active, Focus (Phase 2) enabled, Alignment (Phase 3) disabled
     const telemetryTab = screen.getByRole('tab', { name: /Telemetry/i })
     const focusTab = screen.getByRole('tab', { name: /Focus/i })
     const alignmentTab = screen.getByRole('tab', { name: /Alignment/i })
     expect(telemetryTab).toHaveAttribute('aria-selected', 'true')
-    expect(focusTab).toBeDisabled()
+    expect(focusTab).not.toBeDisabled()
     expect(alignmentTab).toBeDisabled()
 
     // Core, Pillars, Milestones, and Leaves render on canvas
