@@ -91,6 +91,9 @@ def test_remote_and_local_mcp_feature_tool_parity() -> None:
         "delete_expense",
         "list_expenses",
         "get_daily_snapshot",
+        "get_goal_map",
+        "upsert_goal_node",
+        "delete_goal_node",
     ):
         assert name in remote_names, f"{name} missing from remote MCP"
         assert hasattr(server, name), f"{name} missing from local MCP"
@@ -206,3 +209,74 @@ def test_local_mcp_expense_batch_and_refund_tools(monkeypatch: pytest.MonkeyPatc
     assert summary["joint_gbp"] == 75.0
     assert summary["by_category_gbp"]["Shopping"] == 75.0
     assert summary["by_category_gbp"]["Health"] == -10.0
+
+
+def test_local_mcp_goal_map_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> Any:
+        calls.append((method, path, json_body if json_body is not None else params))
+        return {"ok": True, "path": path}
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    # 1. get_goal_map
+    server.get_goal_map(scope="solo", currency="USD", lens="telemetry")
+    assert calls[-1] == (
+        "GET",
+        "/goal-map",
+        {"scope": "solo", "currency": "USD", "lens": "telemetry"},
+    )
+
+    # 2. upsert_goal_node single create
+    server.upsert_goal_node(
+        tier="milestone",
+        parent_id="gmn_p1",
+        title="£20k ISA",
+        binding={"kind": "portfolio", "entity_id": "port_1", "target_value": 20000},
+    )
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "/goal-map/nodes"
+    assert calls[-1][2]["tier"] == "milestone"  # type: ignore[index]
+    assert calls[-1][2]["binding"]["kind"] == "portfolio"  # type: ignore[index]
+
+    # 3. upsert_goal_node single patch + clear_binding + URL encoding
+    server.upsert_goal_node(id="gmn/a/b", status="completed", clear_binding=True)
+    assert calls[-1] == (
+        "PATCH",
+        "/goal-map/nodes/gmn%2Fa%2Fb",
+        {"status": "completed", "binding": None},
+    )
+
+    # 4. upsert_goal_node batch + validation
+    server.upsert_goal_node(
+        nodes=[
+            {"id": "c1", "tier": "core", "title": "Vision"},
+            {"tier": "pillar", "parent_id": "c1", "title": "Health"},
+        ]
+    )
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "/goal-map/nodes/batch"
+    assert len(calls[-1][2]["nodes"]) == 2  # type: ignore[index]
+
+    with pytest.raises(ValueError, match="1 to 25"):
+        server.upsert_goal_node(nodes=[])
+    with pytest.raises(ValueError, match="1 to 25"):
+        server.upsert_goal_node(nodes=[{"tier": "pillar", "title": f"P{i}"} for i in range(26)])
+    with pytest.raises(ValueError, match="Provide tier and title"):
+        server.upsert_goal_node()
+
+    # 5. delete_goal_node URL encoding + cascade flag + empty validation
+    server.delete_goal_node(node_id="gmn_1/2", cascade=True)
+    assert calls[-1] == ("DELETE", "/goal-map/nodes/gmn_1%2F2", {"cascade": "true"})
+
+    with pytest.raises(ValueError, match="node_id is required"):
+        server.delete_goal_node(node_id="   ")
+

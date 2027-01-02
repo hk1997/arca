@@ -247,7 +247,7 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert notif_res.status_code == 202
 
-    # tools/list returns all 38 remote tools with readOnlyHint/destructiveHint annotations
+    # tools/list returns all 41 remote tools with readOnlyHint/destructiveHint annotations
     list_res = client.post(
         "/mcp",
         headers=headers,
@@ -255,8 +255,24 @@ def test_full_oauth_pkce_dcr_and_streamable_mcp_lifecycle(
     )
     assert list_res.status_code == 200
     tools = list_res.json()["result"]["tools"]
-    assert len(tools) == 38
+    assert len(tools) == 41
     tool_map = {t["name"]: t for t in tools}
+    assert tool_map["get_goal_map"]["annotations"]["readOnlyHint"] is True
+    assert tool_map["get_goal_map"]["annotations"]["destructiveHint"] is False
+    assert tool_map["get_goal_map"]["annotations"]["idempotentHint"] is True
+    assert tool_map["upsert_goal_node"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["upsert_goal_node"]["annotations"]["destructiveHint"] is False
+    assert tool_map["upsert_goal_node"]["annotations"]["idempotentHint"] is True
+    assert "nodes" in tool_map["upsert_goal_node"]["inputSchema"]["properties"]
+    assert "binding" in tool_map["upsert_goal_node"]["inputSchema"]["properties"]
+    assert tool_map["delete_goal_node"]["annotations"]["readOnlyHint"] is False
+    assert tool_map["delete_goal_node"]["annotations"]["destructiveHint"] is True
+    assert tool_map["delete_goal_node"]["annotations"]["idempotentHint"] is True
+    # Strict Gemini JSON Schema check on new Goal Mind Map tools
+    for gm_tool in ("get_goal_map", "upsert_goal_node", "delete_goal_node"):
+        schema_str = json.dumps(tool_map[gm_tool]["inputSchema"])
+        for forbidden in ("anyOf", "oneOf", "$defs", "additionalProperties"):
+            assert forbidden not in schema_str, f"{forbidden} found in {gm_tool} schema"
     assert tool_map["request_arca_feature"]["annotations"]["readOnlyHint"] is False
     assert tool_map["list_feature_requests"]["annotations"]["readOnlyHint"] is True
     assert tool_map["manage_feature_request"]["annotations"]["readOnlyHint"] is False
@@ -688,3 +704,43 @@ def test_remote_mcp_transaction_logging_tools(client: TestClient) -> None:
     detail = call_tool(17, "list_feature_requests", {"job_id": feat["id"]})
     assert detail["id"] == feat["id"]
     assert detail["status"] == "approved"
+
+    # 9. Goal Mind Map tools via MCP: batch create -> get_goal_map -> patch -> cascade delete
+    gm_batch = call_tool(
+        18,
+        "upsert_goal_node",
+        {
+            "nodes": [
+                {"id": "tmp_c", "tier": "core", "title": "2028 Vision"},
+                {"id": "tmp_p", "tier": "pillar", "parent_id": "tmp_c", "title": "Wealth"},
+                {
+                    "id": "tmp_m",
+                    "tier": "milestone",
+                    "parent_id": "tmp_p",
+                    "title": "Winter Trip Fund",
+                    "binding": {"kind": "financial_goal", "entity_id": goal["id"]},
+                },
+            ]
+        },
+    )
+    assert gm_batch["count"] == 3
+    core_id = gm_batch["id_map"]["tmp_c"]
+    ms_id = gm_batch["id_map"]["tmp_m"]
+
+    gm_graph = call_tool(19, "get_goal_map", {"scope": "household", "currency": "GBP"})
+    assert gm_graph["summary"]["total_nodes"] == 3
+    ms_node = next(n for n in gm_graph["nodes"] if n["id"] == ms_id)
+    # Goal has 750 / 3000 = 25.0%
+    assert ms_node["telemetry"]["progress_pct"] == 25.0
+    assert ms_node["health"] == "red"
+
+    gm_patch = call_tool(
+        20,
+        "upsert_goal_node",
+        {"id": ms_id, "title": "Winter Trip Fund Updated", "clear_binding": True},
+    )
+    assert gm_patch["title"] == "Winter Trip Fund Updated"
+    assert gm_patch["binding"] is None
+
+    gm_del = call_tool(21, "delete_goal_node", {"node_id": core_id, "cascade": True})
+    assert gm_del["deleted_count"] == 3

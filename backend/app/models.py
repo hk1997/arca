@@ -487,3 +487,139 @@ class DevJobRunnerUpdate(BaseModel):
     def _strip_runner_id(cls, v: object) -> object:
         return v.strip() if isinstance(v, str) else v
 
+
+# ── Goal Mind Map (Living Goal Graph & Telemetry Lens) ────────────────────────
+GoalNodeTier = Literal["core", "pillar", "milestone", "leaf"]
+GoalNodeStatus = Literal["active", "completed", "paused", "archived"]
+GoalBindingKind = Literal[
+    "financial_goal",
+    "account",
+    "portfolio",
+    "net_worth",
+    "workout_pr",
+    "workout_metric",
+    "brain_todo",
+    "brain_memory",
+]
+GoalBindingMetric = Literal[
+    "balance",
+    "value",
+    "progress",
+    "max_weight_kg",
+    "max_distance_km",
+    "workouts_7d",
+    "workouts_30d",
+    "current_streak_days",
+    "total_workouts",
+    "completion",
+]
+GoalMapLens = Literal["telemetry", "focus", "alignment"]
+
+
+def _validate_iso_date_opt(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) != 10 or cleaned[4] != "-" or cleaned[7] != "-":
+        raise ValueError("due_date must be formatted as YYYY-MM-DD")
+    try:
+        datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("due_date must be a valid YYYY-MM-DD date") from exc
+    return cleaned
+
+
+class GoalNodeBinding(BaseModel):
+    kind: GoalBindingKind
+    entity_id: str | None = Field(default=None, max_length=128)
+    exercise_name: str | None = Field(default=None, max_length=120)
+    metric: GoalBindingMetric | None = None
+    target_value: float | None = Field(default=None, gt=0)
+    currency: CurrencyCode = "GBP"
+    todo_tag: str | None = Field(default=None, max_length=60)
+
+    @field_validator("entity_id", "exercise_name", "todo_tag", mode="before")
+    @classmethod
+    def _clean_optional_str(cls, v: object) -> object:
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
+
+    @field_validator("target_value")
+    @classmethod
+    def _check_finite_target(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("target_value must be a finite positive number")
+        return v
+
+
+class GoalNodeUpsert(BaseModel):
+    id: str | None = Field(default=None, max_length=64)
+    tier: GoalNodeTier
+    parent_id: str | None = Field(default=None, max_length=64)
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    status: GoalNodeStatus = "active"
+    visibility: BrainVisibility = "solo"
+    due_date: str | None = Field(default=None, max_length=32)
+    sort_order: int = 0
+    color: str | None = Field(default=None, max_length=32)
+    binding: GoalNodeBinding | None = None
+
+    @field_validator("title", "description", mode="before")
+    @classmethod
+    def _strip_text(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("id", "parent_id", "color", mode="before")
+    @classmethod
+    def _clean_opt_ids(cls, v: object) -> object:
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
+
+    @field_validator("due_date")
+    @classmethod
+    def _check_due_date(cls, v: str | None) -> str | None:
+        return _validate_iso_date_opt(v)
+
+
+class GoalNodeBatchUpsert(BaseModel):
+    nodes: list[GoalNodeUpsert] = Field(min_length=1, max_length=25)
+
+
+class GoalNodePatch(BaseModel):
+    tier: GoalNodeTier | None = None
+    parent_id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    status: GoalNodeStatus | None = None
+    visibility: BrainVisibility | None = None
+    due_date: str | None = Field(default=None, max_length=32)
+    sort_order: int | None = None
+    color: str | None = Field(default=None, max_length=32)
+    binding: GoalNodeBinding | None = None
+
+    @field_validator("title", "description", mode="before")
+    @classmethod
+    def _strip_patch_text(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("parent_id", "color", mode="before")
+    @classmethod
+    def _clean_patch_opt_str(cls, v: object) -> object:
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
+
+    @field_validator("due_date")
+    @classmethod
+    def _check_patch_due_date(cls, v: str | None) -> str | None:
+        return _validate_iso_date_opt(v)
+
+
