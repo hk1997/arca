@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.db import get_item, put_item, query_prefix
 from app.deps import AuthContext, get_auth_context
 from app.models import AutomationToggle, utc_now_iso
+from app.modules.goal_strategy import run_weekly_orphan_sweep_for_household
 from app.modules.trackers import sync_wisdomhatch_for_household
 from app.modules.wealth import capture_snapshot_for_household, compute_household_net_worth_gbp
 from app.services.market import get_fx_rates
@@ -42,6 +43,17 @@ DEFAULT_AUTOMATIONS: list[dict[str, Any]] = [
         "name": "Wisdom Hatch Portfolio Tracker",
         "schedule": "Daily · 07:00 UTC",
         "description": "Syncs Akshat US Portfolio & Smart SIP tables and logs allocation diffs.",
+        "enabled": True,
+        "last_run": "Never",
+    },
+    {
+        "id": "weekly_orphan_sweep",
+        "name": "Weekly Orphan Work Sweep",
+        "schedule": "Weekly · Sun 18:00 UTC",
+        "description": (
+            "Scans open Second Brain todos unlinked to any Goal Mind Map branch "
+            "for strategic pruning."
+        ),
         "enabled": True,
         "last_run": "Never",
     },
@@ -163,6 +175,8 @@ def run_automation(
         result = generate_monthly_digest(ctx.household_id)
     elif automation_id == "wisdomhatch_sync":
         result = sync_wisdomhatch_for_household(ctx.household_id)
+    elif automation_id == "weekly_orphan_sweep":
+        result = run_weekly_orphan_sweep_for_household(ctx.household_id, ctx=ctx)
 
     item["enabled"] = True
     item["last_run"] = utc_now_iso()

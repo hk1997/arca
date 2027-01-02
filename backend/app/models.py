@@ -516,6 +516,9 @@ GoalBindingMetric = Literal[
 GoalMapLens = Literal["telemetry", "focus", "alignment"]
 GoalFrictionLevel = Literal["low", "medium", "high"]
 FocusSprintStatus = Literal["completed", "aborted"]
+GoalPillarState = Literal["active", "maintenance", "archived"]
+GoalIndicatorType = Literal["lagging", "leading", "unclassified"]
+OrphanResolveAction = Literal["link", "defer", "archive"]
 
 
 def _validate_iso_date_opt(value: str | None) -> str | None:
@@ -576,13 +579,20 @@ class GoalNodeUpsert(BaseModel):
     friction_level: GoalFrictionLevel = "medium"
     scheduled_date: str | None = Field(default=None, max_length=32)
     estimated_sprints: int = Field(default=1, ge=1, le=20)
+    # Phase 3 HBR Strategy, Porter Trade-Off Gate & Leading/Lagging fields (additive)
+    pillar_state: GoalPillarState = "active"
+    indicator_type: GoalIndicatorType | None = None
+    demote_pillar_id: str | None = Field(default=None, max_length=64)
+    override_rationale: str | None = Field(default=None, max_length=600)
 
     @field_validator("title", "description", "likely_failure_point", "recovery_rule", mode="before")
     @classmethod
     def _strip_text(cls, v: object) -> object:
         return v.strip() if isinstance(v, str) else v
 
-    @field_validator("id", "parent_id", "color", mode="before")
+    @field_validator(
+        "id", "parent_id", "color", "demote_pillar_id", "override_rationale", mode="before"
+    )
     @classmethod
     def _clean_opt_ids(cls, v: object) -> object:
         if isinstance(v, str):
@@ -617,13 +627,18 @@ class GoalNodePatch(BaseModel):
     friction_level: GoalFrictionLevel | None = None
     scheduled_date: str | None = Field(default=None, max_length=32)
     estimated_sprints: int | None = Field(default=None, ge=1, le=20)
+    # Phase 3 HBR Strategy, Porter Trade-Off Gate & Leading/Lagging fields (additive)
+    pillar_state: GoalPillarState | None = None
+    indicator_type: GoalIndicatorType | None = None
+    demote_pillar_id: str | None = Field(default=None, max_length=64)
+    override_rationale: str | None = Field(default=None, max_length=600)
 
     @field_validator("title", "description", "likely_failure_point", "recovery_rule", mode="before")
     @classmethod
     def _strip_patch_text(cls, v: object) -> object:
         return v.strip() if isinstance(v, str) else v
 
-    @field_validator("parent_id", "color", mode="before")
+    @field_validator("parent_id", "color", "demote_pillar_id", "override_rationale", mode="before")
     @classmethod
     def _clean_patch_opt_str(cls, v: object) -> object:
         if isinstance(v, str):
@@ -635,6 +650,59 @@ class GoalNodePatch(BaseModel):
     @classmethod
     def _check_patch_dates(cls, v: str | None) -> str | None:
         return _validate_iso_date_opt(v)
+
+
+class OrphanResolveRequest(BaseModel):
+    action: OrphanResolveAction
+    goal_node_id: str | None = Field(default=None, max_length=64)
+    defer_days: int = Field(default=7, ge=1, le=180)
+    defer_until: str | None = Field(default=None, max_length=32)
+
+    @field_validator("goal_node_id", mode="before")
+    @classmethod
+    def _clean_goal_node_id(cls, v: object) -> object:
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
+
+    @field_validator("defer_until")
+    @classmethod
+    def _check_defer_until(cls, v: str | None) -> str | None:
+        return _validate_iso_date_opt(v)
+
+    @model_validator(mode="after")
+    def _validate_link_target(self) -> "OrphanResolveRequest":
+        if self.action == "link" and not self.goal_node_id:
+            raise ValueError("goal_node_id is required when action='link'")
+        return self
+
+
+class ExecutiveReviewGenerateRequest(BaseModel):
+    quarter: str | None = Field(default=None, max_length=16)
+    scope: BrainVisibility = "household"
+    currency: CurrencyCode = "GBP"
+    stagnant_days: int = Field(default=30, ge=7, le=180)
+    save_to_brain: bool = False
+
+    @field_validator("quarter", mode="before")
+    @classmethod
+    def _clean_quarter(cls, v: object) -> object:
+        if isinstance(v, str):
+            stripped = v.strip().upper()
+            return stripped or None
+        return v
+
+    @field_validator("quarter")
+    @classmethod
+    def _validate_quarter(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if len(v) != 7 or v[4] != "-" or v[5] != "Q" or v[6] not in {"1", "2", "3", "4"}:
+            raise ValueError("quarter must be formatted as YYYY-Q1..Q4")
+        if not v[:4].isdigit():
+            raise ValueError("quarter year must be 4 digits")
+        return v
 
 
 class MilestonePremortemUpdate(BaseModel):

@@ -5,6 +5,7 @@ from typing import Any
 from app.db import check_table_health, get_item, put_item, query_gsi1
 from app.models import utc_now_iso
 from app.modules.automations import generate_monthly_digest
+from app.modules.goal_strategy import run_weekly_orphan_sweep_for_household
 from app.modules.trackers import sync_wisdomhatch_for_household
 from app.modules.wealth import capture_snapshot_for_household
 
@@ -19,7 +20,12 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
     ran_at = datetime.now(UTC).isoformat()
     processed = 0
 
-    scheduled_jobs = ("nightly_snapshot", "monthly_digest", "wisdomhatch_sync")
+    scheduled_jobs = (
+        "nightly_snapshot",
+        "monthly_digest",
+        "wisdomhatch_sync",
+        "weekly_orphan_sweep",
+    )
     if job_name in scheduled_jobs and db_status == "active":
         households = query_gsi1("HOUSEHOLDS", "HH#")
         for hh in households:
@@ -33,6 +39,8 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
                 generate_monthly_digest(hh_id)
             elif job_name == "wisdomhatch_sync":
                 sync_wisdomhatch_for_household(hh_id)
+            elif job_name == "weekly_orphan_sweep":
+                run_weekly_orphan_sweep_for_household(hh_id)
             if auto:
                 auto["last_run"] = utc_now_iso()
                 put_item(auto)

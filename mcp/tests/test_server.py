@@ -97,6 +97,9 @@ def test_remote_and_local_mcp_feature_tool_parity() -> None:
         "log_focus_sprint",
         "get_focus_telemetry",
         "update_milestone_premortem",
+        "get_goal_alignment_audit",
+        "resolve_orphan_todo",
+        "generate_executive_review",
     ):
         assert name in remote_names, f"{name} missing from remote MCP"
         assert hasattr(server, name), f"{name} missing from local MCP"
@@ -359,4 +362,89 @@ def test_local_mcp_focus_execution_tools(monkeypatch: pytest.MonkeyPatch) -> Non
             likely_failure_point="x",
             recovery_rule="y",
         )
+
+
+def test_local_mcp_hbr_strategy_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> Any:
+        calls.append((method, path, json_body if json_body is not None else params))
+        return {"ok": True, "path": path}
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    # 1. get_goal_alignment_audit
+    server.get_goal_alignment_audit(scope="solo", currency="USD")
+    assert calls[-1] == (
+        "GET",
+        "/goal-map/alignment-audit",
+        {"scope": "solo", "currency": "USD"},
+    )
+
+    # 2. upsert_goal_node forwards Phase 3 Porter & indicator fields
+    server.upsert_goal_node(
+        tier="pillar",
+        title="Career",
+        pillar_state="active",
+        demote_pillar_id="gmn_p2",
+        override_rationale="Prioritizing promotion track",
+    )
+    assert calls[-1][0] == "POST"
+    assert calls[-1][1] == "/goal-map/nodes"
+    assert calls[-1][2]["pillar_state"] == "active"  # type: ignore[index]
+    assert calls[-1][2]["demote_pillar_id"] == "gmn_p2"  # type: ignore[index]
+
+    # 3. resolve_orphan_todo (link, defer, archive + validation)
+    server.resolve_orphan_todo(
+        brain_item_id="br/1",
+        action="link",
+        goal_node_id="gmn_p1",
+    )
+    assert calls[-1] == (
+        "POST",
+        "/goal-map/orphans/br%2F1/resolve",
+        {"action": "link", "defer_days": 7, "goal_node_id": "gmn_p1"},
+    )
+    server.resolve_orphan_todo(
+        brain_item_id="br_2",
+        action="defer",
+        defer_days=14,
+        defer_until="2027-02-01",
+    )
+    assert calls[-1] == (
+        "POST",
+        "/goal-map/orphans/br_2/resolve",
+        {"action": "defer", "defer_days": 14, "defer_until": "2027-02-01"},
+    )
+    with pytest.raises(ValueError, match="brain_item_id is required"):
+        server.resolve_orphan_todo(brain_item_id="   ", action="archive")
+    with pytest.raises(ValueError, match="goal_node_id is required"):
+        server.resolve_orphan_todo(brain_item_id="br_1", action="link")
+
+    # 4. generate_executive_review
+    server.generate_executive_review(
+        quarter="2026-q4",
+        scope="solo",
+        currency="GBP",
+        stagnant_days=45,
+        save_to_brain=True,
+    )
+    assert calls[-1] == (
+        "POST",
+        "/goal-map/reviews/generate",
+        {
+            "scope": "solo",
+            "currency": "GBP",
+            "stagnant_days": 45,
+            "save_to_brain": True,
+            "quarter": "2026-Q4",
+        },
+    )
 
