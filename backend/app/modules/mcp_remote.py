@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 38 remote Arca tools execute directly in-process against DynamoDB.
+all 41 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -35,6 +35,10 @@ from app.models import (
     ExpenseUpdate,
     ExpenseUpdateItem,
     GoalContributionCreate,
+    GoalNodeBatchUpsert,
+    GoalNodeBinding,
+    GoalNodePatch,
+    GoalNodeUpsert,
     ManualTradeBulkRequest,
     ManualTradeCreate,
     PortfolioCreate,
@@ -43,7 +47,17 @@ from app.models import (
     TransferCreate,
     VaultSealUpsert,
 )
-from app.modules import brain, dev_jobs, expenses, goals, portfolio, trackers, vault, wealth
+from app.modules import (
+    brain,
+    dev_jobs,
+    expenses,
+    goal_map,
+    goals,
+    portfolio,
+    trackers,
+    vault,
+    wealth,
+)
 from app.modules.oauth import (
     DEFAULT_SCOPES,
     MCP_CORS_HEADERS,
@@ -80,7 +94,11 @@ SERVER_INSTRUCTIONS = (
     "When the user asks to add a new feature, fix a bug, or inspect/approve an autonomous Arca "
     "engineering build, use `request_arca_feature` (default `mode='plan_first'` for safety, or "
     "`mode='auto_pr'` for small self-contained tweaks), `list_feature_requests` to check plans/PR "
-    "status, and `manage_feature_request` to approve plans or send revision feedback."
+    "status, and `manage_feature_request` to approve plans or send revision feedback. "
+    "For the living Goal Mind Map (4-tier hierarchy: core -> pillar -> milestone -> leaf wired "
+    "to live financial goals, accounts, portfolios, net worth, workout PRs/metrics, and Second "
+    "Brain todos/memories), use `get_goal_map`, `upsert_goal_node` (supports `nodes: [...]` "
+    "batch creation with temporary parent refs), and `delete_goal_node`."
 )
 
 
@@ -137,7 +155,65 @@ def _authenticate_mcp(request: Request) -> AuthContext | None:
     return None
 
 
-# ── Tool Registry (38 Remote Arca Tools) ─────────────────────────────────────
+# ── Tool Registry (41 Remote Arca Tools) ─────────────────────────────────────
+
+
+_GOAL_BINDING_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Optional live telemetry binding linking this node to an Arca entity",
+    "properties": {
+        "kind": {
+            "type": "string",
+            "enum": [
+                "financial_goal",
+                "account",
+                "portfolio",
+                "net_worth",
+                "workout_pr",
+                "workout_metric",
+                "brain_todo",
+                "brain_memory",
+            ],
+        },
+        "entity_id": {
+            "type": "string",
+            "description": "Target Goal, Account, Portfolio, or Second Brain item ID",
+        },
+        "exercise_name": {
+            "type": "string",
+            "description": "Exercise name for workout_pr bindings (e.g. 'Bench Press')",
+        },
+        "metric": {
+            "type": "string",
+            "enum": [
+                "balance",
+                "value",
+                "progress",
+                "max_weight_kg",
+                "max_distance_km",
+                "workouts_7d",
+                "workouts_30d",
+                "current_streak_days",
+                "total_workouts",
+                "completion",
+            ],
+        },
+        "target_value": {
+            "type": "number",
+            "description": "Positive numeric target for account/portfolio/net_worth/workout",
+        },
+        "currency": {
+            "type": "string",
+            "enum": ["GBP", "USD", "INR", "EUR"],
+            "default": "GBP",
+        },
+        "todo_tag": {
+            "type": "string",
+            "description": "Optional tag for tag-group brain_todo bindings",
+        },
+    },
+    "required": ["kind"],
+}
 
 
 def _ro_annotations() -> dict[str, bool]:
@@ -1416,6 +1492,139 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": _write_annotations(idempotent=False),
     },
+    {
+        "name": "get_goal_map",
+        "description": (
+            "Get the user's live-resolved Goal Mind Map (4-tier hierarchy: core -> pillar -> "
+            "milestone -> leaf) with automatic Telemetry Lens progress rings from bound financial "
+            "goals, accounts, portfolios, net worth, workout PRs/streaks, and Second Brain "
+            "todos/memories, plus computed pillar health rings (green/amber/red)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["household", "solo"], "default": "household"},
+                "currency": {
+                    "type": "string",
+                    "enum": ["GBP", "USD", "INR", "EUR"],
+                    "default": "GBP",
+                },
+                "lens": {
+                    "type": "string",
+                    "enum": ["telemetry", "focus", "alignment"],
+                    "default": "telemetry",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "upsert_goal_node",
+        "description": (
+            "Create or update one Goal Mind Map node OR a batch (`nodes: [...]`, 1-25 nodes) in "
+            "one call, and wire live telemetry bindings to Arca goals, accounts, portfolios, "
+            "net worth, workout PRs/metrics, or Second Brain todos/memories. In batch mode, "
+            "temporary placeholder IDs (e.g. 'tmp_core') can be referenced as `parent_id` by "
+            "subsequent nodes in the same array."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nodes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 25,
+                    "description": (
+                        "Optional batch array (1-25 nodes) to create/update a branch in one call"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "tier": {
+                                "type": "string",
+                                "enum": ["core", "pillar", "milestone", "leaf"],
+                            },
+                            "parent_id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "description": {"type": "string", "default": ""},
+                            "status": {
+                                "type": "string",
+                                "enum": ["active", "completed", "paused", "archived"],
+                                "default": "active",
+                            },
+                            "visibility": {
+                                "type": "string",
+                                "enum": ["solo", "household"],
+                                "default": "solo",
+                            },
+                            "due_date": {
+                                "type": "string",
+                                "description": "Optional YYYY-MM-DD target date",
+                            },
+                            "sort_order": {"type": "integer", "default": 0},
+                            "color": {"type": "string"},
+                            "binding": _GOAL_BINDING_SCHEMA,
+                        },
+                        "required": ["tier", "title"],
+                    },
+                },
+                "id": {"type": "string", "description": "Existing node ID to update/patch"},
+                "tier": {
+                    "type": "string",
+                    "enum": ["core", "pillar", "milestone", "leaf"],
+                    "description": "Node tier (required when creating a new node)",
+                },
+                "parent_id": {
+                    "type": "string",
+                    "description": "Parent node ID (omit for core or top-level pillar)",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Node title (required when creating a new node)",
+                },
+                "description": {"type": "string"},
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "completed", "paused", "archived"],
+                },
+                "visibility": {
+                    "type": "string",
+                    "enum": ["solo", "household"],
+                },
+                "due_date": {"type": "string", "description": "Optional YYYY-MM-DD target date"},
+                "sort_order": {"type": "integer"},
+                "color": {"type": "string", "description": "Optional accent hex color"},
+                "binding": _GOAL_BINDING_SCHEMA,
+                "clear_binding": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true when updating an existing node to remove its binding",
+                },
+            },
+        },
+        "annotations": _write_annotations(idempotent=True),
+    },
+    {
+        "name": "delete_goal_node",
+        "description": (
+            "Delete a Goal Mind Map node by `node_id`. Fails with 409 if the node has children "
+            "unless `cascade=true`, which deletes the node and its entire descendant subtree."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string", "description": "Node ID from get_goal_map"},
+                "cascade": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Delete descendant subtree when true",
+                },
+            },
+            "required": ["node_id"],
+        },
+        "annotations": _destructive_annotations(idempotent=True),
+    },
 ]
 
 
@@ -2171,6 +2380,105 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         return dev_jobs.act_on_dev_job(
             job_id=job_id,
             payload=DevJobActionRequest(**action_kwargs),
+            ctx=ctx,
+        )
+
+    if name == "get_goal_map":
+        return goal_map.get_goal_map(
+            scope=str(args.get("scope") or "household"),  # type: ignore[arg-type]
+            currency=str(args.get("currency") or "GBP"),  # type: ignore[arg-type]
+            lens=str(args.get("lens") or "telemetry"),  # type: ignore[arg-type]
+            ctx=ctx,
+        )
+
+    if name == "upsert_goal_node":
+        raw_nodes = args.get("nodes")
+        if raw_nodes is not None:
+            if not isinstance(raw_nodes, list) or not raw_nodes:
+                raise ValueError("nodes must be a non-empty array (1-25 nodes)")
+            if len(raw_nodes) > 25:
+                raise ValueError("Maximum 25 nodes per upsert_goal_node batch")
+            batch_models: list[GoalNodeUpsert] = []
+            for entry in raw_nodes:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each item in nodes must be an object")
+                node_kw: dict[str, Any] = {
+                    "tier": str(entry["tier"]),
+                    "title": str(entry["title"]),
+                    "description": str(entry.get("description") or ""),
+                    "status": str(entry.get("status") or "active"),
+                    "visibility": str(entry.get("visibility") or "solo"),
+                    "sort_order": int(entry.get("sort_order") or 0),
+                }
+                if entry.get("id"):
+                    node_kw["id"] = str(entry["id"])
+                if entry.get("parent_id"):
+                    node_kw["parent_id"] = str(entry["parent_id"])
+                if entry.get("due_date"):
+                    node_kw["due_date"] = str(entry["due_date"])
+                if entry.get("color"):
+                    node_kw["color"] = str(entry["color"])
+                if isinstance(entry.get("binding"), dict):
+                    node_kw["binding"] = GoalNodeBinding(**entry["binding"])
+                batch_models.append(GoalNodeUpsert(**node_kw))
+            return goal_map.batch_upsert_goal_nodes(
+                payload=GoalNodeBatchUpsert(nodes=batch_models),
+                ctx=ctx,
+            )
+
+        existing_id = str(args.get("id") or "").strip()
+        if existing_id:
+            patch_kw: dict[str, Any] = {}
+            for key in (
+                "tier",
+                "parent_id",
+                "title",
+                "description",
+                "status",
+                "visibility",
+                "due_date",
+                "sort_order",
+                "color",
+            ):
+                if key in args and args[key] is not None:
+                    patch_kw[key] = args[key]
+            if args.get("clear_binding"):
+                patch_kw["binding"] = None
+            elif isinstance(args.get("binding"), dict):
+                patch_kw["binding"] = GoalNodeBinding(**args["binding"])
+            return goal_map.patch_goal_node(
+                node_id=existing_id,
+                payload=GoalNodePatch(**patch_kw),
+                ctx=ctx,
+            )
+
+        if not args.get("tier") or not args.get("title"):
+            raise ValueError("Provide tier and title when creating a new goal node, or nodes array")
+        create_kw: dict[str, Any] = {
+            "tier": str(args["tier"]),
+            "title": str(args["title"]),
+            "description": str(args.get("description") or ""),
+            "status": str(args.get("status") or "active"),
+            "visibility": str(args.get("visibility") or "solo"),
+            "sort_order": int(args.get("sort_order") or 0),
+        }
+        if args.get("parent_id"):
+            create_kw["parent_id"] = str(args["parent_id"])
+        if args.get("due_date"):
+            create_kw["due_date"] = str(args["due_date"])
+        if args.get("color"):
+            create_kw["color"] = str(args["color"])
+        if isinstance(args.get("binding"), dict):
+            create_kw["binding"] = GoalNodeBinding(**args["binding"])
+        return goal_map.upsert_goal_node(
+            payload=GoalNodeUpsert(**create_kw),
+            ctx=ctx,
+        )
+
+    if name == "delete_goal_node":
+        return goal_map.delete_goal_node(
+            node_id=str(args["node_id"]).strip(),
+            cascade=bool(args.get("cascade", False)),
             ctx=ctx,
         )
 

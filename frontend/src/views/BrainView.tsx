@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Compass,
   Copy,
   Download,
   Dumbbell,
@@ -29,6 +30,7 @@ import {
   User,
   X,
 } from 'lucide-react'
+import { GoalMindMapPanel } from '../components/GoalMindMapPanel'
 import { TrackersPanel } from '../components/TrackersPanel'
 import { VaultPanel } from '../components/VaultPanel'
 import {
@@ -39,8 +41,6 @@ import {
 } from '../data/mockData'
 import { apiFetch } from '../lib/api'
 import { useArca } from '../state/arcaStore'
-
-type SubFilter = 'all' | 'todo' | 'workout' | 'memory' | 'trackers' | 'vault'
 
 const WORKOUT_TYPES = ['strength', 'run', 'cardio', 'mobility', 'sport', 'other'] as const
 
@@ -138,6 +138,8 @@ export function BrainView() {
   const {
     mode,
     scope,
+    brainSubTab: subTab,
+    setBrainSubTab: setSubTab,
     brainItems,
     brainWorkoutStats,
     brainLoading,
@@ -147,7 +149,6 @@ export function BrainView() {
     deleteBrainItem,
   } = useArca()
 
-  const [subTab, setSubTab] = useState<SubFilter>('all')
   const [query, setQuery] = useState('')
   const [activeTag, setActiveTag] = useState<string | null>(null)
   const [showCompleted, setShowCompleted] = useState(false)
@@ -807,7 +808,7 @@ export function BrainView() {
 
       {/* Universal Search & Sub-Tabs */}
       <div className="space-y-2.5">
-        {subTab !== 'vault' && subTab !== 'trackers' && (
+        {subTab !== 'vault' && subTab !== 'trackers' && subTab !== 'goal_map' && (
           <div className="flex items-center gap-2 rounded-xl border border-[#1f2733] bg-[#11151b] px-3 py-2 focus-within:border-[#22c58b]">
             <Search className="h-4 w-4 shrink-0 text-[#687588]" />
             <input
@@ -856,6 +857,18 @@ export function BrainView() {
             ))}
             <button
               type="button"
+              onClick={() => setSubTab('goal_map')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                subTab === 'goal_map'
+                  ? 'bg-[#a855f7] text-white'
+                  : 'text-[#c084fc] hover:bg-[#171d26]'
+              }`}
+            >
+              <Compass className="h-3 w-3" />
+              Goal Map
+            </button>
+            <button
+              type="button"
               onClick={() => setSubTab('trackers')}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
                 subTab === 'trackers'
@@ -890,7 +903,7 @@ export function BrainView() {
               <X className="h-3 w-3" />
             </button>
           )}
-          {subTab !== 'vault' && subTab !== 'trackers' && (
+          {subTab !== 'vault' && subTab !== 'trackers' && subTab !== 'goal_map' && (
             <button
               type="button"
               onClick={toggleRawRefs}
@@ -906,7 +919,7 @@ export function BrainView() {
           )}
         </div>
 
-        {subTab !== 'vault' && subTab !== 'trackers' && pendingRawCount > 0 && (
+        {subTab !== 'vault' && subTab !== 'trackers' && subTab !== 'goal_map' && pendingRawCount > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e5a54b]/30 bg-[#e5a54b]/8 px-3 py-2 text-xs">
             <span className="text-[#f3f5f7]">
               <strong className="text-[#e5a54b]">{pendingRawCount}</strong> raw capture
@@ -936,7 +949,7 @@ export function BrainView() {
           </div>
         )}
 
-        {subTab !== 'vault' && subTab !== 'trackers' && showRawRefs && (
+        {subTab !== 'vault' && subTab !== 'trackers' && subTab !== 'goal_map' && showRawRefs && (
           <section className="rounded-xl border border-[#1f2733] bg-[#0d1015] p-3">
             <div className="mb-2 flex items-center justify-between">
               <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[#e5a54b]">
@@ -964,7 +977,7 @@ export function BrainView() {
           </section>
         )}
 
-        {subTab !== 'vault' && subTab !== 'trackers' && topTags.length > 0 && (
+        {subTab !== 'vault' && subTab !== 'trackers' && subTab !== 'goal_map' && topTags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {topTags.map((tag) => (
               <button
@@ -1046,8 +1059,10 @@ export function BrainView() {
         </section>
       )}
 
-      {/* Main Feed, Tracked Portfolios, or Zero-Knowledge Password Vault */}
-      {subTab === 'vault' ? (
+      {/* Main Feed, Goal Mind Map, Tracked Portfolios, or Zero-Knowledge Password Vault */}
+      {subTab === 'goal_map' ? (
+        <GoalMindMapPanel />
+      ) : subTab === 'vault' ? (
         <VaultPanel />
       ) : subTab === 'trackers' ? (
         <TrackersPanel

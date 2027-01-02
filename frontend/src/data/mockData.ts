@@ -640,3 +640,297 @@ export const INITIAL_BRAIN_ITEMS: BrainItem[] = [
     },
   },
 ]
+
+// ── Goal Mind Map (Living Goal Graph & Telemetry Lens) ────────────────────────
+
+export type GoalNodeTier = 'core' | 'pillar' | 'milestone' | 'leaf'
+export type GoalNodeStatus = 'active' | 'completed' | 'paused' | 'archived'
+export type GoalBindingKind =
+  | 'financial_goal'
+  | 'account'
+  | 'portfolio'
+  | 'net_worth'
+  | 'workout_pr'
+  | 'workout_metric'
+  | 'brain_todo'
+  | 'brain_memory'
+export type GoalBindingMetric =
+  | 'balance'
+  | 'value'
+  | 'progress'
+  | 'max_weight_kg'
+  | 'max_distance_km'
+  | 'workouts_7d'
+  | 'workouts_30d'
+  | 'current_streak_days'
+  | 'total_workouts'
+  | 'completion'
+export type GoalMapLens = 'telemetry' | 'focus' | 'alignment'
+export type GoalHealthStatus = 'green' | 'amber' | 'red' | 'neutral'
+
+export interface GoalNodeBinding {
+  kind: GoalBindingKind
+  entityId?: string | null
+  exerciseName?: string | null
+  metric?: GoalBindingMetric | null
+  targetValue?: number | null
+  currency?: CurrencyCode
+  todoTag?: string | null
+}
+
+export interface GoalNodeTelemetry {
+  source: 'binding' | 'rollup' | 'manual' | 'none'
+  resolved: boolean
+  bindingKind?: GoalBindingKind | null
+  entityId?: string | null
+  entityLabel?: string | null
+  metric?: string | null
+  currentValue?: number | null
+  targetValue?: number | null
+  unit?: string | null
+  progressPct: number | null
+  displayValue: string
+  isCompleted: boolean
+  visionExcerpt?: string | null
+  warning?: string | null
+}
+
+export interface GoalMapNode {
+  id: string
+  ownerId?: string
+  visibility: BrainVisibility
+  tier: GoalNodeTier
+  parentId: string | null
+  title: string
+  description: string
+  status: GoalNodeStatus
+  dueDate?: string | null
+  sortOrder: number
+  color?: string | null
+  binding: GoalNodeBinding | null
+  telemetry: GoalNodeTelemetry
+  health: GoalHealthStatus
+  childCount: number
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface GoalMapEdge {
+  id: string
+  source: string
+  target: string
+}
+
+export interface GoalMapSummary {
+  totalNodes: number
+  countsByTier: Record<GoalNodeTier, number>
+  pillarHealthCounts: Record<GoalHealthStatus, number>
+  overallProgressPct: number
+  completedLeaves: number
+  totalLeaves: number
+}
+
+export interface GoalMapGraph {
+  scope: ViewScope
+  currency: CurrencyCode
+  lens: GoalMapLens
+  availableLenses: GoalMapLens[]
+  nodes: GoalMapNode[]
+  edges: GoalMapEdge[]
+  summary: GoalMapSummary
+  computedAt: string
+}
+
+export type StoredGoalMapNode = Omit<GoalMapNode, 'telemetry' | 'health' | 'childCount'>
+
+export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
+  {
+    id: 'gmn_demo_core',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'core',
+    parentId: null,
+    title: '2028 Financial Freedom & Peak Health',
+    description: 'Build £250k resilient wealth, strong athletic baseline, and high-craft shipping.',
+    status: 'active',
+    dueDate: '2028-12-31',
+    sortOrder: 0,
+    color: '#38bdf8',
+    binding: {
+      kind: 'brain_memory',
+      entityId: 'br_demo_mem1',
+    },
+  },
+  {
+    id: 'gmn_demo_p_wealth',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'pillar',
+    parentId: 'gmn_demo_core',
+    title: 'Wealth',
+    description: 'Tax-efficient compounding & home deposit readiness.',
+    status: 'active',
+    sortOrder: 0,
+    color: '#22c58b',
+    binding: null,
+  },
+  {
+    id: 'gmn_demo_p_health',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'pillar',
+    parentId: 'gmn_demo_core',
+    title: 'Health',
+    description: 'Consistent strength progression & recovery habits.',
+    status: 'active',
+    sortOrder: 1,
+    color: '#e5a54b',
+    binding: null,
+  },
+  {
+    id: 'gmn_demo_p_craft',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'pillar',
+    parentId: 'gmn_demo_core',
+    title: 'Craft',
+    description: 'Deep work, Arca engineering, and high-leverage systems.',
+    status: 'active',
+    sortOrder: 2,
+    color: '#a855f7',
+    binding: null,
+  },
+  {
+    id: 'gmn_demo_m_deposit',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'milestone',
+    parentId: 'gmn_demo_p_wealth',
+    title: 'London Flat Deposit',
+    description: 'Auto-synced from London Flat Deposit financial goal.',
+    status: 'active',
+    dueDate: '2028-06-01',
+    sortOrder: 0,
+    binding: {
+      kind: 'financial_goal',
+      entityId: 'g-1',
+    },
+  },
+  {
+    id: 'gmn_demo_m_buffer',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'milestone',
+    parentId: 'gmn_demo_p_wealth',
+    title: 'HSBC £20k Safety Buffer',
+    description: 'Live balance of HSBC Savings toward £20k target.',
+    status: 'active',
+    dueDate: '2027-06-01',
+    sortOrder: 1,
+    binding: {
+      kind: 'account',
+      entityId: 'acc-2',
+      metric: 'balance',
+      targetValue: 20000,
+      currency: 'GBP',
+    },
+  },
+  {
+    id: 'gmn_demo_m_bench',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'milestone',
+    parentId: 'gmn_demo_p_health',
+    title: '80kg Bench Press PR',
+    description: 'Tracked live from Second Brain workout logs.',
+    status: 'active',
+    dueDate: '2027-09-01',
+    sortOrder: 0,
+    binding: {
+      kind: 'workout_pr',
+      exerciseName: 'Bench Press',
+      metric: 'max_weight_kg',
+      targetValue: 80,
+    },
+  },
+  {
+    id: 'gmn_demo_m_weekly',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'milestone',
+    parentId: 'gmn_demo_p_health',
+    title: '4 Workouts / Week',
+    description: 'Rolling 7-day training volume.',
+    status: 'active',
+    sortOrder: 1,
+    binding: {
+      kind: 'workout_metric',
+      metric: 'workouts_7d',
+      targetValue: 4,
+    },
+  },
+  {
+    id: 'gmn_demo_m_ship',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'milestone',
+    parentId: 'gmn_demo_p_craft',
+    title: 'Ship Living Goal Graph',
+    description: 'Deliver Phase 1 mind map & daily review ritual.',
+    status: 'active',
+    sortOrder: 0,
+    binding: null,
+  },
+  {
+    id: 'gmn_demo_l_isa',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'leaf',
+    parentId: 'gmn_demo_m_deposit',
+    title: 'Automate £1,600 monthly ISA transfer',
+    description: 'Completed standing order on 1st of month.',
+    status: 'completed',
+    sortOrder: 0,
+    binding: null,
+  },
+  {
+    id: 'gmn_demo_l_gym',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'leaf',
+    parentId: 'gmn_demo_m_bench',
+    title: 'Renew gym locker & protein',
+    description: 'Wired directly to Second Brain todo.',
+    status: 'active',
+    sortOrder: 0,
+    binding: {
+      kind: 'brain_todo',
+      entityId: 'br_demo_todo2',
+    },
+  },
+  {
+    id: 'gmn_demo_l_spec',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'leaf',
+    parentId: 'gmn_demo_m_ship',
+    title: 'Finalize Phase 1 telemetry spec',
+    description: 'Ship core radial layout & telemetry lens.',
+    status: 'completed',
+    sortOrder: 0,
+    binding: null,
+  },
+  {
+    id: 'gmn_demo_l_review',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    tier: 'leaf',
+    parentId: 'gmn_demo_m_ship',
+    title: 'Run Sunday goal graph review',
+    description: '15-minute weekly pillar health check.',
+    status: 'active',
+    sortOrder: 1,
+    binding: null,
+  },
+]
+

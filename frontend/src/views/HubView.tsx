@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Compass,
   FileBarChart2,
   KeyRound,
   Landmark,
@@ -92,6 +93,7 @@ export function HubView() {
     rules,
     currency,
     setActiveTab,
+    openGoalMindMap,
     openPortfolioInInvest,
     toggleAutomation,
     runAutomationNow,
@@ -363,7 +365,15 @@ export function HubView() {
             <Target className="h-4 w-4 text-[#e5a54b]" />
             Financial Goals
           </h2>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={openGoalMindMap}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#a855f7]/40 bg-[#a855f7]/12 px-2.5 py-1 text-xs font-medium text-[#c084fc] transition hover:bg-[#a855f7]/20"
+            >
+              <Compass className="h-3.5 w-3.5" />
+              Goal Mind Map
+            </button>
             <button
               type="button"
               onClick={openNewGoalModal}

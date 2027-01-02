@@ -16,12 +16,23 @@ import {
   EMPTY_WORKOUT_STATS,
   type ExpenseItem,
   type FinancialGoal,
+  type GoalBindingKind,
+  type GoalBindingMetric,
+  type GoalHealthStatus,
   type GoalLinkedSource,
+  type GoalMapGraph,
+  type GoalMapLens,
+  type GoalMapNode,
+  type GoalNodeBinding,
+  type GoalNodeStatus,
+  type GoalNodeTelemetry,
+  type GoalNodeTier,
   INITIAL_ACCOUNT_TXNS,
   INITIAL_ACCOUNTS,
   INITIAL_AUTOMATIONS,
   INITIAL_BRAIN_ITEMS,
   INITIAL_EXPENSES,
+  INITIAL_GOAL_MAP_NODES,
   INITIAL_GOALS,
   INITIAL_HOLDINGS,
   INITIAL_RULES,
@@ -31,9 +42,11 @@ import {
   PORTFOLIOS,
   type PortfolioHolding,
   type PortfolioSummary,
+  type StoredGoalMapNode,
   type TabId,
   type ViewScope,
   convertCurrency,
+  formatMoney,
   formatRelativeFreshness,
   getCommodityUnitPrice,
   setLiveFxRates,
@@ -73,6 +86,757 @@ export interface SyncedPortfolioAccount {
 }
 
 export type QuickAddMode = 'expense' | 'transfer' | 'goal' | 'todo' | 'workout' | 'memory'
+export type BrainSubTab =
+  | 'all'
+  | 'todo'
+  | 'workout'
+  | 'memory'
+  | 'goal_map'
+  | 'trackers'
+  | 'vault'
+
+export interface GoalNodeUpsertInput {
+  id?: string
+  tier: GoalNodeTier
+  parentId?: string | null
+  title: string
+  description?: string
+  status?: GoalNodeStatus
+  visibility?: BrainVisibility
+  dueDate?: string | null
+  sortOrder?: number
+  color?: string | null
+  binding?: GoalNodeBinding | null
+}
+
+export interface GoalNodePatchInput {
+  tier?: GoalNodeTier
+  parentId?: string | null
+  title?: string
+  description?: string
+  status?: GoalNodeStatus
+  visibility?: BrainVisibility
+  dueDate?: string | null
+  sortOrder?: number
+  color?: string | null
+  binding?: GoalNodeBinding | null
+}
+
+interface RawGoalNodeBinding {
+  kind: GoalBindingKind
+  entity_id?: string | null
+  exercise_name?: string | null
+  metric?: GoalBindingMetric | null
+  target_value?: number | null
+  currency?: CurrencyCode
+  todo_tag?: string | null
+}
+
+interface RawGoalNodeTelemetry {
+  source?: 'binding' | 'rollup' | 'manual' | 'none'
+  resolved?: boolean
+  binding_kind?: GoalBindingKind | null
+  entity_id?: string | null
+  entity_label?: string | null
+  metric?: string | null
+  current_value?: number | null
+  target_value?: number | null
+  unit?: string | null
+  progress_pct?: number | null
+  display_value?: string
+  is_completed?: boolean
+  vision_excerpt?: string | null
+  warning?: string | null
+}
+
+interface RawGoalMapNode {
+  id: string
+  owner_id?: string
+  visibility?: BrainVisibility
+  tier: GoalNodeTier
+  parent_id?: string | null
+  title: string
+  description?: string
+  status?: GoalNodeStatus
+  due_date?: string | null
+  sort_order?: number
+  color?: string | null
+  binding?: RawGoalNodeBinding | null
+  telemetry?: RawGoalNodeTelemetry
+  health?: GoalHealthStatus
+  child_count?: number
+  created_at?: string
+  updated_at?: string
+}
+
+interface RawGoalMapResponse {
+  scope?: ViewScope
+  currency?: CurrencyCode
+  lens?: GoalMapLens
+  available_lenses?: GoalMapLens[]
+  nodes?: RawGoalMapNode[]
+  edges?: Array<{ id: string; source: string; target: string }>
+  summary?: {
+    total_nodes?: number
+    counts_by_tier?: Record<GoalNodeTier, number>
+    pillar_health_counts?: Record<GoalHealthStatus, number>
+    overall_progress_pct?: number
+    completed_leaves?: number
+    total_leaves?: number
+  }
+  computed_at?: string
+}
+
+function emptyGoalMapGraph(
+  scope: ViewScope,
+  currency: CurrencyCode,
+  lens: GoalMapLens = 'telemetry',
+): GoalMapGraph {
+  return {
+    scope,
+    currency,
+    lens,
+    availableLenses: ['telemetry', 'focus', 'alignment'],
+    nodes: [],
+    edges: [],
+    summary: {
+      totalNodes: 0,
+      countsByTier: { core: 0, pillar: 0, milestone: 0, leaf: 0 },
+      pillarHealthCounts: { green: 0, amber: 0, red: 0, neutral: 0 },
+      overallProgressPct: 0,
+      completedLeaves: 0,
+      totalLeaves: 0,
+    },
+    computedAt: new Date().toISOString(),
+  }
+}
+
+function mapRawGoalBinding(raw?: RawGoalNodeBinding | null): GoalNodeBinding | null {
+  if (!raw || !raw.kind) return null
+  return {
+    kind: raw.kind,
+    entityId: raw.entity_id ?? null,
+    exerciseName: raw.exercise_name ?? null,
+    metric: raw.metric ?? null,
+    targetValue: raw.target_value ?? null,
+    currency: raw.currency ?? 'GBP',
+    todoTag: raw.todo_tag ?? null,
+  }
+}
+
+function serializeGoalBinding(binding?: GoalNodeBinding | null): Record<string, unknown> | null {
+  if (!binding) return null
+  const out: Record<string, unknown> = {
+    kind: binding.kind,
+    currency: binding.currency ?? 'GBP',
+  }
+  if (binding.entityId) out.entity_id = binding.entityId
+  if (binding.exerciseName) out.exercise_name = binding.exerciseName
+  if (binding.metric) out.metric = binding.metric
+  if (typeof binding.targetValue === 'number' && Number.isFinite(binding.targetValue)) {
+    out.target_value = binding.targetValue
+  }
+  if (binding.todoTag) out.todo_tag = binding.todoTag
+  return out
+}
+
+function mapRawGoalNode(raw: RawGoalMapNode): GoalMapNode {
+  const tel = raw.telemetry ?? {}
+  return {
+    id: raw.id,
+    ownerId: raw.owner_id,
+    visibility: raw.visibility === 'household' ? 'household' : 'solo',
+    tier: raw.tier || 'leaf',
+    parentId: raw.parent_id ?? null,
+    title: raw.title || '',
+    description: raw.description || '',
+    status: raw.status || 'active',
+    dueDate: raw.due_date ?? null,
+    sortOrder: Number(raw.sort_order ?? 0),
+    color: raw.color ?? null,
+    binding: mapRawGoalBinding(raw.binding),
+    telemetry: {
+      source: tel.source || 'none',
+      resolved: tel.resolved !== false,
+      bindingKind: tel.binding_kind ?? null,
+      entityId: tel.entity_id ?? null,
+      entityLabel: tel.entity_label ?? null,
+      metric: tel.metric ?? null,
+      currentValue: tel.current_value ?? null,
+      targetValue: tel.target_value ?? null,
+      unit: tel.unit ?? null,
+      progressPct: typeof tel.progress_pct === 'number' ? tel.progress_pct : null,
+      displayValue: tel.display_value || '',
+      isCompleted: Boolean(tel.is_completed),
+      visionExcerpt: tel.vision_excerpt ?? null,
+      warning: tel.warning ?? null,
+    },
+    health: raw.health || 'neutral',
+    childCount: Number(raw.child_count ?? 0),
+    createdAt: raw.created_at,
+    updatedAt: raw.updated_at,
+  }
+}
+
+function mapRawGoalMapGraph(
+  raw: RawGoalMapResponse,
+  fallbackScope: ViewScope,
+  fallbackCurrency: CurrencyCode,
+  fallbackLens: GoalMapLens,
+): GoalMapGraph {
+  const nodes = Array.isArray(raw.nodes) ? raw.nodes.map(mapRawGoalNode) : []
+  const edges = Array.isArray(raw.edges) ? raw.edges : []
+  const s = raw.summary ?? {}
+  return {
+    scope: raw.scope || fallbackScope,
+    currency: raw.currency || fallbackCurrency,
+    lens: raw.lens || fallbackLens,
+    availableLenses:
+      Array.isArray(raw.available_lenses) && raw.available_lenses.length > 0
+        ? raw.available_lenses
+        : ['telemetry', 'focus', 'alignment'],
+    nodes,
+    edges,
+    summary: {
+      totalNodes: Number(s.total_nodes ?? nodes.length),
+      countsByTier: s.counts_by_tier ?? { core: 0, pillar: 0, milestone: 0, leaf: 0 },
+      pillarHealthCounts: s.pillar_health_counts ?? { green: 0, amber: 0, red: 0, neutral: 0 },
+      overallProgressPct: Number(s.overall_progress_pct ?? 0),
+      completedLeaves: Number(s.completed_leaves ?? 0),
+      totalLeaves: Number(s.total_leaves ?? 0),
+    },
+    computedAt: raw.computed_at || new Date().toISOString(),
+  }
+}
+
+function computeGoalHealth(
+  progressPct: number | null,
+  isCompleted: boolean,
+  status: GoalNodeStatus,
+  dueDate: string | null | undefined,
+  hasBinding: boolean,
+  bindingResolved: boolean,
+  todayIso: string,
+): GoalHealthStatus {
+  if (status === 'completed' || isCompleted) return 'green'
+  if (dueDate && dueDate < todayIso) return 'red'
+  if (hasBinding && !bindingResolved && progressPct === null) return 'red'
+  if (progressPct === null) return 'neutral'
+  if (progressPct >= 70) return 'green'
+  if (progressPct >= 35) return 'amber'
+  return 'red'
+}
+
+function resolveDemoGoalMap(params: {
+  rawNodes: StoredGoalMapNode[]
+  scope: ViewScope
+  currency: CurrencyCode
+  lens: GoalMapLens
+  goals: FinancialGoal[]
+  accounts: AccountItem[]
+  portfolios: PortfolioSummary[]
+  portfolioValuesGbp: Map<string, { valueGbp: number; costGbp: number; count: number }>
+  netWorthInCurrency: number
+  brainItems: BrainItem[]
+  workoutStats: BrainWorkoutStats
+}): GoalMapGraph {
+  const {
+    rawNodes,
+    scope,
+    currency,
+    lens,
+    goals,
+    accounts,
+    portfolios,
+    portfolioValuesGbp,
+    netWorthInCurrency,
+    brainItems,
+    workoutStats,
+  } = params
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const visible = rawNodes.filter((n) => {
+    if (n.status === 'archived') return false
+    if (scope === 'solo') return n.visibility === 'solo'
+    return true
+  })
+
+  const goalById = new Map(goals.map((g) => [g.id, g]))
+  const accById = new Map(accounts.map((a) => [a.id, a]))
+  const portById = new Map(portfolios.map((p) => [p.id, p]))
+  const brainById = new Map(brainItems.map((b) => [b.id, b]))
+  const prByName = new Map(
+    workoutStats.exercise_prs.map((pr) => [pr.exercise.toLowerCase(), pr]),
+  )
+
+  const directTelemetry = new Map<string, GoalNodeTelemetry>()
+  const childrenMap = new Map<string, string[]>()
+
+  for (const node of visible) {
+    if (node.parentId) {
+      const list = childrenMap.get(node.parentId) ?? []
+      list.push(node.id)
+      childrenMap.set(node.parentId, list)
+    }
+
+    const b = node.binding
+    if (!b) {
+      if (node.tier === 'leaf') {
+        const done = node.status === 'completed'
+        directTelemetry.set(node.id, {
+          source: 'manual',
+          resolved: true,
+          metric: 'completion',
+          currentValue: done ? 1 : 0,
+          targetValue: 1,
+          unit: 'status',
+          progressPct: done ? 100 : 0,
+          displayValue: done ? 'Completed' : node.status === 'paused' ? 'Paused' : 'Active',
+          isCompleted: done,
+        })
+      } else if (node.status === 'completed') {
+        directTelemetry.set(node.id, {
+          source: 'manual',
+          resolved: true,
+          progressPct: 100,
+          displayValue: 'Completed',
+          isCompleted: true,
+        })
+      } else {
+        directTelemetry.set(node.id, {
+          source: 'none',
+          resolved: true,
+          progressPct: null,
+          displayValue: '',
+          isCompleted: false,
+        })
+      }
+      continue
+    }
+
+    const bindCurr: CurrencyCode = b.currency || 'GBP'
+    if (b.kind === 'financial_goal') {
+      const goal = b.entityId ? goalById.get(b.entityId) : undefined
+      if (!goal) {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: false,
+          bindingKind: b.kind,
+          entityId: b.entityId,
+          progressPct: null,
+          displayValue: 'Linked goal missing',
+          isCompleted: node.status === 'completed',
+          warning: 'Linked financial goal not found',
+        })
+      } else {
+        const curGbp = goal.effectiveCurrentGbp ?? goal.currentGbp
+        const curDisp = convertCurrency(curGbp, 'GBP', currency)
+        const tgtDisp = convertCurrency(goal.targetGbp, 'GBP', currency)
+        const pct =
+          goal.targetGbp > 0
+            ? Math.round(Math.min(100, Math.max(0, (curGbp / goal.targetGbp) * 100)) * 10) / 10
+            : 0
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: true,
+          bindingKind: b.kind,
+          entityId: goal.id,
+          entityLabel: goal.title,
+          metric: 'progress',
+          currentValue: curDisp,
+          targetValue: tgtDisp,
+          unit: currency,
+          progressPct: pct,
+          displayValue: `${formatMoney(curDisp, currency, { compact: true })} / ${formatMoney(tgtDisp, currency, { compact: true })}`,
+          isCompleted: pct >= 100 || node.status === 'completed',
+        })
+      }
+    } else if (b.kind === 'account') {
+      const acc = b.entityId ? accById.get(b.entityId) : undefined
+      if (!acc) {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: false,
+          bindingKind: b.kind,
+          entityId: b.entityId,
+          progressPct: null,
+          displayValue: 'Linked account missing',
+          isCompleted: node.status === 'completed',
+          warning: 'Linked account not found',
+        })
+      } else {
+        const curDisp = convertCurrency(acc.balance, acc.currency, currency)
+        const tgtDisp =
+          typeof b.targetValue === 'number'
+            ? convertCurrency(b.targetValue, bindCurr, currency)
+            : null
+        const pct =
+          tgtDisp && tgtDisp > 0
+            ? Math.round(Math.min(100, Math.max(0, (curDisp / tgtDisp) * 100)) * 10) / 10
+            : null
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: true,
+          bindingKind: b.kind,
+          entityId: acc.id,
+          entityLabel: acc.name,
+          metric: 'balance',
+          currentValue: curDisp,
+          targetValue: tgtDisp,
+          unit: currency,
+          progressPct: pct,
+          displayValue:
+            tgtDisp !== null
+              ? `${formatMoney(curDisp, currency, { compact: true })} / ${formatMoney(tgtDisp, currency, { compact: true })}`
+              : formatMoney(curDisp, currency, { compact: true }),
+          isCompleted: (pct !== null && pct >= 100) || node.status === 'completed',
+        })
+      }
+    } else if (b.kind === 'portfolio') {
+      const port = b.entityId ? portById.get(b.entityId) : undefined
+      if (!port) {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: false,
+          bindingKind: b.kind,
+          entityId: b.entityId,
+          progressPct: null,
+          displayValue: 'Linked portfolio missing',
+          isCompleted: node.status === 'completed',
+          warning: 'Linked portfolio not found',
+        })
+      } else {
+        const curGbp = portfolioValuesGbp.get(port.id)?.valueGbp ?? 0
+        const curDisp = convertCurrency(curGbp, 'GBP', currency)
+        const tgtDisp =
+          typeof b.targetValue === 'number'
+            ? convertCurrency(b.targetValue, bindCurr, currency)
+            : null
+        const pct =
+          tgtDisp && tgtDisp > 0
+            ? Math.round(Math.min(100, Math.max(0, (curDisp / tgtDisp) * 100)) * 10) / 10
+            : null
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: true,
+          bindingKind: b.kind,
+          entityId: port.id,
+          entityLabel: port.name,
+          metric: 'value',
+          currentValue: curDisp,
+          targetValue: tgtDisp,
+          unit: currency,
+          progressPct: pct,
+          displayValue:
+            tgtDisp !== null
+              ? `${formatMoney(curDisp, currency, { compact: true })} / ${formatMoney(tgtDisp, currency, { compact: true })}`
+              : formatMoney(curDisp, currency, { compact: true }),
+          isCompleted: (pct !== null && pct >= 100) || node.status === 'completed',
+        })
+      }
+    } else if (b.kind === 'net_worth') {
+      const tgtDisp =
+        typeof b.targetValue === 'number'
+          ? convertCurrency(b.targetValue, bindCurr, currency)
+          : null
+      const pct =
+        tgtDisp && tgtDisp > 0
+          ? Math.round(Math.min(100, Math.max(0, (netWorthInCurrency / tgtDisp) * 100)) * 10) / 10
+          : null
+      directTelemetry.set(node.id, {
+        source: 'binding',
+        resolved: true,
+        bindingKind: b.kind,
+        entityLabel: scope === 'solo' ? 'Personal Net Worth' : 'Household Net Worth',
+        metric: 'value',
+        currentValue: netWorthInCurrency,
+        targetValue: tgtDisp,
+        unit: currency,
+        progressPct: pct,
+        displayValue:
+          tgtDisp !== null
+            ? `${formatMoney(netWorthInCurrency, currency, { compact: true })} / ${formatMoney(tgtDisp, currency, { compact: true })}`
+            : formatMoney(netWorthInCurrency, currency, { compact: true }),
+        isCompleted: (pct !== null && pct >= 100) || node.status === 'completed',
+      })
+    } else if (b.kind === 'workout_pr') {
+      const exQuery = (b.exerciseName || '').trim()
+      const pr = prByName.get(exQuery.toLowerCase())
+      const isDist = b.metric === 'max_distance_km'
+      const unit = isDist ? 'km' : 'kg'
+      if (!pr) {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: false,
+          bindingKind: b.kind,
+          entityLabel: exQuery || 'Exercise PR',
+          metric: b.metric || 'max_weight_kg',
+          currentValue: 0,
+          targetValue: b.targetValue ?? null,
+          unit,
+          progressPct: b.targetValue ? 0 : null,
+          displayValue: b.targetValue ? `0 / ${b.targetValue} ${unit}` : 'No PR logged',
+          isCompleted: node.status === 'completed',
+          warning: `No workout PR found for '${exQuery || 'exercise'}'`,
+        })
+      } else {
+        const cur = Number(isDist ? (pr.max_distance_km ?? 0) : (pr.max_weight_kg ?? 0))
+        const tgt = typeof b.targetValue === 'number' ? b.targetValue : null
+        const pct =
+          tgt && tgt > 0 ? Math.round(Math.min(100, Math.max(0, (cur / tgt) * 100)) * 10) / 10 : null
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: true,
+          bindingKind: b.kind,
+          entityLabel: pr.exercise,
+          metric: isDist ? 'max_distance_km' : 'max_weight_kg',
+          currentValue: cur,
+          targetValue: tgt,
+          unit,
+          progressPct: pct,
+          displayValue: tgt !== null ? `${cur} / ${tgt} ${unit}` : `${cur} ${unit} PR`,
+          isCompleted: (pct !== null && pct >= 100) || node.status === 'completed',
+        })
+      }
+    } else if (b.kind === 'workout_metric') {
+      const m = b.metric || 'workouts_7d'
+      const val =
+        m === 'workouts_30d'
+          ? workoutStats.workouts_30d
+          : m === 'current_streak_days'
+            ? workoutStats.current_streak_days
+            : m === 'total_workouts'
+              ? workoutStats.total_workouts
+              : workoutStats.workouts_7d
+      const unit = m === 'current_streak_days' ? 'days' : 'workouts'
+      const tgt = typeof b.targetValue === 'number' ? b.targetValue : null
+      const pct =
+        tgt && tgt > 0 ? Math.round(Math.min(100, Math.max(0, (val / tgt) * 100)) * 10) / 10 : null
+      directTelemetry.set(node.id, {
+        source: 'binding',
+        resolved: true,
+        bindingKind: b.kind,
+        entityLabel:
+          m === 'current_streak_days'
+            ? 'Workout Streak'
+            : m === 'workouts_30d'
+              ? 'Workouts (30d)'
+              : m === 'total_workouts'
+                ? 'Total Workouts'
+                : 'Workouts (7d)',
+        metric: m,
+        currentValue: val,
+        targetValue: tgt,
+        unit,
+        progressPct: pct,
+        displayValue: tgt !== null ? `${val} / ${tgt} ${unit}` : `${val} ${unit}`,
+        isCompleted: (pct !== null && pct >= 100) || node.status === 'completed',
+      })
+    } else if (b.kind === 'brain_todo') {
+      if (b.entityId) {
+        const todo = brainById.get(b.entityId)
+        if (!todo || todo.type !== 'todo') {
+          directTelemetry.set(node.id, {
+            source: 'binding',
+            resolved: false,
+            bindingKind: b.kind,
+            entityId: b.entityId,
+            progressPct: null,
+            displayValue: 'Linked todo missing',
+            isCompleted: node.status === 'completed',
+            warning: 'Linked Second Brain todo not found',
+          })
+        } else {
+          const done = todo.status === 'done'
+          directTelemetry.set(node.id, {
+            source: 'binding',
+            resolved: true,
+            bindingKind: b.kind,
+            entityId: todo.id,
+            entityLabel: todo.title,
+            metric: 'completion',
+            currentValue: done ? 1 : 0,
+            targetValue: 1,
+            unit: 'todos',
+            progressPct: done ? 100 : 0,
+            displayValue: done ? 'Done' : 'Open',
+            isCompleted: done || node.status === 'completed',
+          })
+        }
+      } else if (b.todoTag) {
+        const tag = b.todoTag.toLowerCase().replace(/^#/, '')
+        const matched = brainItems.filter(
+          (i) => i.type === 'todo' && i.status !== 'archived' && i.tags.includes(tag),
+        )
+        if (matched.length === 0) {
+          directTelemetry.set(node.id, {
+            source: 'binding',
+            resolved: false,
+            bindingKind: b.kind,
+            entityLabel: `#${tag} todos`,
+            progressPct: null,
+            displayValue: `No #${tag} todos`,
+            isCompleted: node.status === 'completed',
+            warning: `No todos tagged #${tag}`,
+          })
+        } else {
+          const doneCnt = matched.filter((i) => i.status === 'done').length
+          const pct = Math.round((doneCnt / matched.length) * 1000) / 10
+          directTelemetry.set(node.id, {
+            source: 'binding',
+            resolved: true,
+            bindingKind: b.kind,
+            entityLabel: `#${tag} todos`,
+            metric: 'completion',
+            currentValue: doneCnt,
+            targetValue: matched.length,
+            unit: 'todos',
+            progressPct: pct,
+            displayValue: `${doneCnt} / ${matched.length} done`,
+            isCompleted: doneCnt === matched.length || node.status === 'completed',
+          })
+        }
+      } else {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: false,
+          bindingKind: b.kind,
+          progressPct: null,
+          displayValue: 'Unconfigured todo link',
+          isCompleted: node.status === 'completed',
+          warning: 'Select a todo or tag',
+        })
+      }
+    } else if (b.kind === 'brain_memory') {
+      const mem = b.entityId ? brainById.get(b.entityId) : undefined
+      if (!mem) {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: false,
+          bindingKind: b.kind,
+          entityId: b.entityId,
+          progressPct: null,
+          displayValue: 'Linked memory missing',
+          isCompleted: node.status === 'completed',
+          warning: 'Linked Second Brain memory not found',
+        })
+      } else {
+        directTelemetry.set(node.id, {
+          source: 'binding',
+          resolved: true,
+          bindingKind: b.kind,
+          entityId: mem.id,
+          entityLabel: mem.title,
+          progressPct: null,
+          displayValue: mem.title,
+          isCompleted: node.status === 'completed',
+          visionExcerpt: mem.content.slice(0, 220),
+        })
+      }
+    }
+  }
+
+  for (const tierName of ['milestone', 'pillar', 'core'] as GoalNodeTier[]) {
+    for (const node of visible) {
+      if (node.tier !== tierName) continue
+      const tel = directTelemetry.get(node.id)!
+      if (tel.progressPct !== null) continue
+      const kids = childrenMap.get(node.id) ?? []
+      const pcts: number[] = []
+      let doneKids = 0
+      for (const cid of kids) {
+        const cTel = directTelemetry.get(cid)
+        if (!cTel) continue
+        if (cTel.isCompleted) doneKids += 1
+        if (cTel.progressPct !== null) pcts.push(cTel.progressPct)
+      }
+      if (pcts.length > 0) {
+        const avg = Math.round((pcts.reduce((s, v) => s + v, 0) / pcts.length) * 10) / 10
+        tel.progressPct = avg
+        if (tel.source === 'none') tel.source = 'rollup'
+        if (tierName === 'milestone') {
+          tel.displayValue = `${doneKids}/${kids.length} actions`
+          tel.isCompleted = (kids.length > 0 && doneKids === kids.length) || node.status === 'completed'
+        } else if (!tel.displayValue) {
+          tel.displayValue = `${Math.round(avg)}% avg`
+        }
+      }
+    }
+  }
+
+  const countsByTier: Record<GoalNodeTier, number> = { core: 0, pillar: 0, milestone: 0, leaf: 0 }
+  const pillarHealthCounts: Record<GoalHealthStatus, number> = {
+    green: 0,
+    amber: 0,
+    red: 0,
+    neutral: 0,
+  }
+  const pillarPcts: number[] = []
+  const milestonePcts: number[] = []
+  let completedLeaves = 0
+  let totalLeaves = 0
+
+  const resolvedNodes: GoalMapNode[] = visible.map((n) => {
+    const tel = directTelemetry.get(n.id)!
+    const health = computeGoalHealth(
+      tel.progressPct,
+      tel.isCompleted,
+      n.status,
+      n.dueDate,
+      n.binding !== null,
+      tel.resolved,
+      todayIso,
+    )
+    countsByTier[n.tier] += 1
+    if (n.tier === 'pillar') {
+      pillarHealthCounts[health] += 1
+      if (tel.progressPct !== null) pillarPcts.push(tel.progressPct)
+    } else if (n.tier === 'milestone' && tel.progressPct !== null) {
+      milestonePcts.push(tel.progressPct)
+    } else if (n.tier === 'leaf') {
+      totalLeaves += 1
+      if (tel.isCompleted || n.status === 'completed') completedLeaves += 1
+    }
+    return {
+      ...n,
+      telemetry: tel,
+      health,
+      childCount: (childrenMap.get(n.id) ?? []).length,
+    }
+  })
+
+  const visibleIds = new Set(resolvedNodes.map((n) => n.id))
+  const edges = resolvedNodes
+    .filter((n) => Boolean(n.parentId && visibleIds.has(n.parentId)))
+    .map((n) => ({
+      id: `e_${n.parentId}_${n.id}`,
+      source: n.parentId!,
+      target: n.id,
+    }))
+
+  const basis = pillarPcts.length > 0 ? pillarPcts : milestonePcts
+  const overallProgressPct =
+    basis.length > 0
+      ? Math.round((basis.reduce((s, v) => s + v, 0) / basis.length) * 10) / 10
+      : 0
+
+  return {
+    scope,
+    currency,
+    lens,
+    availableLenses: ['telemetry', 'focus', 'alignment'],
+    nodes: resolvedNodes,
+    edges,
+    summary: {
+      totalNodes: resolvedNodes.length,
+      countsByTier,
+      pillarHealthCounts,
+      overallProgressPct,
+      completedLeaves,
+      totalLeaves,
+    },
+    computedAt: new Date().toISOString(),
+  }
+}
 
 export interface BrainUpsertInput {
   id?: string
@@ -276,6 +1040,9 @@ interface ArcaContextValue {
   refreshData: () => Promise<void>
   activeTab: TabId
   setActiveTab: (tab: TabId) => void
+  brainSubTab: BrainSubTab
+  setBrainSubTab: (sub: BrainSubTab) => void
+  openGoalMindMap: () => void
   selectedInvestPortfolio: string
   setSelectedInvestPortfolio: (portfolioId: string) => void
   openPortfolioInInvest: (portfolioId: string) => void
@@ -294,6 +1061,14 @@ interface ArcaContextValue {
   upsertBrainItem: (input: BrainUpsertInput) => Promise<BrainItem | null>
   patchBrainItem: (itemId: string, patch: BrainPatchInput) => Promise<void>
   deleteBrainItem: (itemId: string) => Promise<void>
+  goalMap: GoalMapGraph
+  goalMapLoading: boolean
+  goalMapLens: GoalMapLens
+  setGoalMapLens: (lens: GoalMapLens) => void
+  loadGoalMap: () => Promise<void>
+  upsertGoalNode: (input: GoalNodeUpsertInput) => Promise<GoalMapNode | null>
+  patchGoalNode: (nodeId: string, patch: GoalNodePatchInput) => Promise<void>
+  deleteGoalNode: (nodeId: string, cascade?: boolean) => Promise<void>
   accounts: AccountItem[]
   allAccounts: AccountItem[]
   syncedEquityPortfolios: SyncedPortfolioAccount[]
@@ -468,6 +1243,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
 
   const initialUrl = readUrlState()
   const [activeTab, setActiveTabState] = useState<TabId>(initialUrl.tab)
+  const [brainSubTab, setBrainSubTab] = useState<BrainSubTab>('all')
   const [selectedInvestPortfolio, setSelectedInvestPortfolioState] = useState<string>(initialUrl.port)
   const [currency, setCurrency] = useState<CurrencyCode>('GBP')
   const [scope, setScopeState] = useState<ViewScope>(initialUrl.scope)
@@ -481,6 +1257,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   )
   const [brainStatsScope, setBrainStatsScope] = useState<ViewScope | null>(null)
   const [brainLoading, setBrainLoading] = useState(false)
+  const [demoGoalNodes, setDemoGoalNodes] = useState<StoredGoalMapNode[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_GOAL_MAP_NODES,
+  )
+  const [liveGoalMap, setLiveGoalMap] = useState<GoalMapGraph>(() =>
+    emptyGoalMapGraph(initialUrl.scope, 'GBP', 'telemetry'),
+  )
+  const [goalMapLens, setGoalMapLens] = useState<GoalMapLens>('telemetry')
+  const [goalMapLoading, setGoalMapLoading] = useState(false)
 
   // Never seed live signed-in sessions with dummy/demo data
   const [accounts, setAccounts] = useState<AccountItem[]>(() =>
@@ -928,6 +1712,8 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setBrainItems([])
     setBrainWorkoutStats(EMPTY_WORKOUT_STATS)
     setBrainStatsScope(null)
+    setDemoGoalNodes([])
+    setLiveGoalMap(emptyGoalMapGraph(scope, currency, goalMapLens))
     setUserName(newSession.email?.split('@')[0] || 'Account')
     setMode('live')
     setAuthenticated(true)
@@ -945,6 +1731,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setBrainItems(INITIAL_BRAIN_ITEMS)
     setBrainWorkoutStats(computeDemoWorkoutStats(INITIAL_BRAIN_ITEMS))
     setBrainStatsScope(null)
+    setDemoGoalNodes(INITIAL_GOAL_MAP_NODES)
     setUserName('Demo User')
     setMode('demo')
     setAuthenticated(true)
@@ -968,6 +1755,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     },
     [pushUrlState],
   )
+
+  const openGoalMindMap = useCallback(() => {
+    setBrainSubTab('goal_map')
+    setActiveTabState('brain')
+    pushUrlState('brain', selectedInvestPortfolio)
+  }, [pushUrlState, selectedInvestPortfolio])
 
   const nonBrokerageAccounts = useMemo(
     () => accounts.filter((a) => a.accountClass !== 'brokerage'),
@@ -2427,6 +3220,211 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     return brainWorkoutStats
   }, [mode, scopedBrainItems, brainStatsScope, scope, brainWorkoutStats])
 
+  const loadGoalMap = useCallback(async (): Promise<void> => {
+    if (mode !== 'live') return
+    setGoalMapLoading(true)
+    try {
+      const res = await apiFetch<RawGoalMapResponse>(
+        `/api/v1/goal-map?scope=${encodeURIComponent(scope)}&currency=${encodeURIComponent(currency)}&lens=${encodeURIComponent(goalMapLens)}`,
+      )
+      setLiveGoalMap(mapRawGoalMapGraph(res, scope, currency, goalMapLens))
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load Goal Mind Map')
+    } finally {
+      setGoalMapLoading(false)
+    }
+  }, [mode, scope, currency, goalMapLens, showToast])
+
+  useEffect(() => {
+    if (mode === 'live' && authenticated && activeTab === 'brain' && brainSubTab === 'goal_map') {
+      void loadGoalMap()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, authenticated, activeTab, brainSubTab, scope, currency, goalMapLens])
+
+  const goalMap = useMemo<GoalMapGraph>(() => {
+    if (mode === 'live') return liveGoalMap
+    return resolveDemoGoalMap({
+      rawNodes: demoGoalNodes,
+      scope,
+      currency,
+      lens: goalMapLens,
+      goals,
+      accounts: scopedAccounts,
+      portfolios: scope === 'household' ? portfolios : portfolios.filter((p) => p.owner === 'me'),
+      portfolioValuesGbp: allPortfolioValuesGbp,
+      netWorthInCurrency,
+      brainItems: scopedBrainItems,
+      workoutStats: scopedBrainWorkoutStats,
+    })
+  }, [
+    mode,
+    liveGoalMap,
+    demoGoalNodes,
+    scope,
+    currency,
+    goalMapLens,
+    goals,
+    scopedAccounts,
+    portfolios,
+    allPortfolioValuesGbp,
+    netWorthInCurrency,
+    scopedBrainItems,
+    scopedBrainWorkoutStats,
+  ])
+
+  const upsertGoalNode = async (input: GoalNodeUpsertInput): Promise<GoalMapNode | null> => {
+    const title = input.title.trim()
+    if (!title) return null
+    if (mode === 'live') {
+      return trackAction(
+        input.id ? 'Updating goal node...' : 'Adding goal node...',
+        async () => {
+          const saved = await apiFetch<RawGoalMapNode>(
+            `/api/v1/goal-map/nodes?currency=${encodeURIComponent(currency)}`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                ...(input.id ? { id: input.id } : {}),
+                tier: input.tier,
+                parent_id: input.parentId ?? null,
+                title,
+                description: input.description ?? '',
+                status: input.status ?? 'active',
+                visibility: input.visibility ?? 'solo',
+                due_date: input.dueDate || null,
+                sort_order: input.sortOrder ?? 0,
+                color: input.color || null,
+                binding: serializeGoalBinding(input.binding),
+              }),
+            },
+          )
+          await loadGoalMap()
+          return mapRawGoalNode(saved)
+        },
+        input.id ? 'Goal node updated' : 'Goal node added',
+      )
+    }
+
+    const nowIso = new Date().toISOString()
+    const nodeId = input.id || `gmn_local_${Date.now().toString(36)}`
+    const stored: StoredGoalMapNode = {
+      id: nodeId,
+      ownerId: 'demo-user',
+      visibility: input.visibility ?? 'solo',
+      tier: input.tier,
+      parentId: input.parentId ?? null,
+      title,
+      description: input.description ?? '',
+      status: input.status ?? 'active',
+      dueDate: input.dueDate || null,
+      sortOrder: input.sortOrder ?? 0,
+      color: input.color || null,
+      binding: input.binding ?? null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    setDemoGoalNodes((prev) => {
+      const exists = prev.some((n) => n.id === nodeId)
+      return exists ? prev.map((n) => (n.id === nodeId ? { ...n, ...stored } : n)) : [...prev, stored]
+    })
+    showToast('success', input.id ? 'Goal node updated' : 'Goal node added')
+    return {
+      ...stored,
+      telemetry: { source: 'none', resolved: true, progressPct: null, displayValue: '', isCompleted: false },
+      health: 'neutral',
+      childCount: 0,
+    }
+  }
+
+  const patchGoalNode = async (nodeId: string, patch: GoalNodePatchInput): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Updating goal node...',
+        async () => {
+          const body: Record<string, unknown> = {}
+          if (patch.tier !== undefined) body.tier = patch.tier
+          if ('parentId' in patch) body.parent_id = patch.parentId ?? null
+          if (patch.title !== undefined) body.title = patch.title.trim()
+          if (patch.description !== undefined) body.description = patch.description
+          if (patch.status !== undefined) body.status = patch.status
+          if (patch.visibility !== undefined) body.visibility = patch.visibility
+          if ('dueDate' in patch) body.due_date = patch.dueDate || null
+          if (patch.sortOrder !== undefined) body.sort_order = patch.sortOrder
+          if ('color' in patch) body.color = patch.color || null
+          if ('binding' in patch) body.binding = serializeGoalBinding(patch.binding)
+
+          await apiFetch(
+            `/api/v1/goal-map/nodes/${encodeURIComponent(nodeId)}?currency=${encodeURIComponent(currency)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify(body),
+            },
+          )
+          await loadGoalMap()
+        },
+        'Goal node updated',
+      )
+      return
+    }
+
+    setDemoGoalNodes((prev) =>
+      prev.map((n) => {
+        if (n.id !== nodeId) return n
+        return {
+          ...n,
+          ...(patch.tier !== undefined ? { tier: patch.tier } : {}),
+          ...('parentId' in patch ? { parentId: patch.parentId ?? null } : {}),
+          ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+          ...(patch.description !== undefined ? { description: patch.description } : {}),
+          ...(patch.status !== undefined ? { status: patch.status } : {}),
+          ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
+          ...('dueDate' in patch ? { dueDate: patch.dueDate || null } : {}),
+          ...(patch.sortOrder !== undefined ? { sortOrder: patch.sortOrder } : {}),
+          ...('color' in patch ? { color: patch.color || null } : {}),
+          ...('binding' in patch ? { binding: patch.binding ?? null } : {}),
+          updatedAt: new Date().toISOString(),
+        }
+      }),
+    )
+    showToast('success', 'Goal node updated')
+  }
+
+  const deleteGoalNode = async (nodeId: string, cascade = false): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Deleting goal node...',
+        async () => {
+          await apiFetch(
+            `/api/v1/goal-map/nodes/${encodeURIComponent(nodeId)}?cascade=${cascade ? 'true' : 'false'}`,
+            { method: 'DELETE' },
+          )
+          await loadGoalMap()
+        },
+        'Goal node deleted',
+      )
+      return
+    }
+
+    setDemoGoalNodes((prev) => {
+      const toRemove = new Set<string>([nodeId])
+      if (cascade) {
+        let added = true
+        while (added) {
+          added = false
+          for (const n of prev) {
+            if (n.parentId && toRemove.has(n.parentId) && !toRemove.has(n.id)) {
+              toRemove.add(n.id)
+              added = true
+            }
+          }
+        }
+      }
+      return prev.filter((n) => !toRemove.has(n.id))
+    })
+    showToast('info', 'Goal node deleted')
+  }
+
   return (
     <ArcaContext.Provider
       value={{
@@ -2446,6 +3444,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         refreshData,
         activeTab,
         setActiveTab,
+        brainSubTab,
+        setBrainSubTab,
+        openGoalMindMap,
         selectedInvestPortfolio,
         setSelectedInvestPortfolio,
         openPortfolioInInvest,
@@ -2464,6 +3465,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         upsertBrainItem,
         patchBrainItem,
         deleteBrainItem,
+        goalMap,
+        goalMapLoading,
+        goalMapLens,
+        setGoalMapLens,
+        loadGoalMap,
+        upsertGoalNode,
+        patchGoalNode,
+        deleteGoalNode,
         accounts: scopedAccounts,
         allAccounts: nonBrokerageAccounts,
         syncedEquityPortfolios,

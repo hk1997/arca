@@ -41,6 +41,8 @@ mcp = FastMCP(
         "for refunds), `update_expense(items=[...])`, `delete_expense(expense_ids=[...])`, "
         "`brain_upsert(items=[...])`, and `vault_upsert(items=[...])`. "
         "Vault tools are strictly write-only sealed boxes and can never read back passwords. "
+        "Use `get_goal_map`, `upsert_goal_node`, and `delete_goal_node` to inspect and update "
+        "the living Goal Mind Map wired to live Arca telemetry. "
         "Use `request_arca_feature`, `list_feature_requests`, and `manage_feature_request` to "
         "queue, inspect, approve, or iterate on autonomous Arca code changes."
     ),
@@ -1000,6 +1002,107 @@ def manage_feature_request(
     if allow_protected_paths is not None:
         payload["allow_protected_paths"] = allow_protected_paths
     return _request("POST", f"/dev/jobs/{quote(clean_job_id, safe='')}/action", json_body=payload)
+
+
+# ── Goal Mind Map (Living Goal Graph & Telemetry Lens) ────────────────────────
+
+
+@mcp.tool(annotations=RO_ANNOTATIONS)
+def get_goal_map(
+    scope: Literal["household", "solo"] = "household",
+    currency: Literal["GBP", "USD", "INR", "EUR"] = "GBP",
+    lens: Literal["telemetry", "focus", "alignment"] = "telemetry",
+) -> dict[str, Any]:
+    """Get the live-resolved Goal Mind Map (core -> pillar -> milestone -> leaf) and pillar health."""
+    return _request(
+        "GET",
+        "/goal-map",
+        params={"scope": scope, "currency": currency, "lens": lens},
+    )
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+def upsert_goal_node(
+    nodes: list[dict[str, Any]] | None = None,
+    id: str | None = None,
+    tier: Literal["core", "pillar", "milestone", "leaf"] | None = None,
+    parent_id: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    status: Literal["active", "completed", "paused", "archived"] | None = None,
+    visibility: Literal["solo", "household"] | None = None,
+    due_date: str | None = None,
+    sort_order: int | None = None,
+    color: str | None = None,
+    binding: dict[str, Any] | None = None,
+    clear_binding: bool = False,
+) -> dict[str, Any]:
+    """Create or update one Goal Mind Map node OR a batch (`nodes=[...]`, 1-25 nodes) with live bindings."""
+    if nodes is not None:
+        if not nodes or len(nodes) > 25:
+            raise ValueError("nodes must contain 1 to 25 entries")
+        return _request("POST", "/goal-map/nodes/batch", json_body={"nodes": nodes})
+
+    clean_id = (id or "").strip()
+    if clean_id:
+        patch: dict[str, Any] = {}
+        if tier is not None:
+            patch["tier"] = tier
+        if parent_id is not None:
+            patch["parent_id"] = parent_id
+        if title is not None:
+            patch["title"] = title
+        if description is not None:
+            patch["description"] = description
+        if status is not None:
+            patch["status"] = status
+        if visibility is not None:
+            patch["visibility"] = visibility
+        if due_date is not None:
+            patch["due_date"] = due_date
+        if sort_order is not None:
+            patch["sort_order"] = sort_order
+        if color is not None:
+            patch["color"] = color
+        if clear_binding:
+            patch["binding"] = None
+        elif binding is not None:
+            patch["binding"] = binding
+        return _request("PATCH", f"/goal-map/nodes/{quote(clean_id, safe='')}", json_body=patch)
+
+    clean_title = (title or "").strip()
+    if not tier or not clean_title:
+        raise ValueError("Provide tier and title when creating a new goal node, or a nodes array")
+    payload: dict[str, Any] = {
+        "tier": tier,
+        "title": clean_title,
+        "description": description or "",
+        "status": status or "active",
+        "visibility": visibility or "solo",
+        "sort_order": sort_order if sort_order is not None else 0,
+    }
+    if parent_id is not None:
+        payload["parent_id"] = parent_id
+    if due_date is not None:
+        payload["due_date"] = due_date
+    if color is not None:
+        payload["color"] = color
+    if binding is not None:
+        payload["binding"] = binding
+    return _request("POST", "/goal-map/nodes", json_body=payload)
+
+
+@mcp.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
+def delete_goal_node(node_id: str, cascade: bool = False) -> dict[str, Any]:
+    """Delete a Goal Mind Map node (returns 409 if it has children unless cascade=True)."""
+    clean_id = node_id.strip()
+    if not clean_id:
+        raise ValueError("node_id is required")
+    return _request(
+        "DELETE",
+        f"/goal-map/nodes/{quote(clean_id, safe='')}",
+        params={"cascade": str(cascade).lower()},
+    )
 
 
 def main() -> None:
