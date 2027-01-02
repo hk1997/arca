@@ -13,6 +13,7 @@ from app.modules import (
     brain,
     dev_jobs,
     expenses,
+    focus,
     goal_map,
     goals,
     mcp_remote,
@@ -65,6 +66,7 @@ def create_app() -> FastAPI:
     app.include_router(portfolio.router)
     app.include_router(goals.router)
     app.include_router(goal_map.router)
+    app.include_router(focus.router)
     app.include_router(automations.router)
     app.include_router(brain.router)
     app.include_router(vault.router)

@@ -12,12 +12,18 @@ import {
   type CommodityPriceMap,
   type CommodityType,
   type CurrencyCode,
+  type DailyUltradianLoad,
   DEFAULT_COMMODITY_PRICES,
   EMPTY_WORKOUT_STATS,
   type ExpenseItem,
   type FinancialGoal,
+  type FocusReinforcement,
+  type FocusSprint,
+  type FocusSprintStatus,
+  type FocusTelemetry,
   type GoalBindingKind,
   type GoalBindingMetric,
+  type GoalFrictionLevel,
   type GoalHealthStatus,
   type GoalLinkedSource,
   type GoalMapGraph,
@@ -32,10 +38,12 @@ import {
   INITIAL_AUTOMATIONS,
   INITIAL_BRAIN_ITEMS,
   INITIAL_EXPENSES,
+  INITIAL_FOCUS_SPRINTS,
   INITIAL_GOAL_MAP_NODES,
   INITIAL_GOALS,
   INITIAL_HOLDINGS,
   INITIAL_RULES,
+  type UltradianLoadStatus,
   type MonthlyBudget,
   type MonthlyDigest,
   type NetWorthPoint,
@@ -107,6 +115,11 @@ export interface GoalNodeUpsertInput {
   sortOrder?: number
   color?: string | null
   binding?: GoalNodeBinding | null
+  likelyFailurePoint?: string
+  recoveryRule?: string
+  frictionLevel?: GoalFrictionLevel
+  scheduledDate?: string | null
+  estimatedSprints?: number
 }
 
 export interface GoalNodePatchInput {
@@ -120,6 +133,30 @@ export interface GoalNodePatchInput {
   sortOrder?: number
   color?: string | null
   binding?: GoalNodeBinding | null
+  likelyFailurePoint?: string
+  recoveryRule?: string
+  frictionLevel?: GoalFrictionLevel
+  scheduledDate?: string | null
+  estimatedSprints?: number
+}
+
+export interface FocusSprintInput {
+  nodeId: string
+  durationMinutes: number
+  plannedMinutes?: number
+  date?: string
+  startedAt?: string
+  completedAt?: string
+  status?: FocusSprintStatus
+  effortRpe?: number | null
+  frictionNote?: string
+  markLeafDone?: boolean
+}
+
+export interface FocusSprintResult {
+  sprint: FocusSprint
+  reinforcement: FocusReinforcement
+  dailyLoad: DailyUltradianLoad
 }
 
 interface RawGoalNodeBinding {
@@ -162,11 +199,450 @@ interface RawGoalMapNode {
   sort_order?: number
   color?: string | null
   binding?: RawGoalNodeBinding | null
+  likely_failure_point?: string
+  recovery_rule?: string
+  friction_level?: GoalFrictionLevel
+  scheduled_date?: string | null
+  estimated_sprints?: number
   telemetry?: RawGoalNodeTelemetry
   health?: GoalHealthStatus
   child_count?: number
   created_at?: string
   updated_at?: string
+}
+
+interface RawFocusSprint {
+  id: string
+  owner_id?: string
+  visibility?: BrainVisibility
+  node_id: string
+  node_title?: string
+  parent_milestone_id?: string | null
+  date: string
+  started_at?: string
+  completed_at?: string
+  planned_minutes?: number
+  duration_minutes: number
+  status?: FocusSprintStatus
+  friction_level?: GoalFrictionLevel
+  effort_rpe?: number | null
+  friction_note?: string
+  reinforcement_triggered?: boolean
+  reinforcement_cue_type?: string | null
+  reinforcement_message?: string | null
+  created_at?: string
+}
+
+interface RawDailyUltradianLoad {
+  date: string
+  completed_sprints?: number
+  focus_minutes?: number
+  scheduled_high_friction_leaves?: number
+  remaining_scheduled_bouts?: number
+  deep_cognitive_bouts?: number
+  brain_workouts?: number
+  total_load_bouts?: number
+  load_status?: UltradianLoadStatus
+  nudge?: string | null
+  scheduled_nodes?: Array<{
+    id: string
+    title: string
+    estimated_sprints?: number
+    remaining_sprints?: number
+  }>
+}
+
+interface RawFocusTelemetryResponse {
+  scope?: ViewScope
+  window_days?: number
+  target_date?: string
+  summary?: {
+    total_sprints?: number
+    completed_sprints?: number
+    aborted_sprints?: number
+    completion_rate_pct?: number
+    total_focus_minutes?: number
+    avg_sprint_minutes?: number
+    avg_effort_rpe?: number | null
+    reinforcements_triggered?: number
+    workouts_in_window?: number
+  }
+  target_day_load?: RawDailyUltradianLoad
+  peak_hours?: Array<{ hour: number; label: string; count: number; avg_rpe?: number | null }>
+  friction_logs?: Array<{
+    sprint_id: string
+    node_id: string
+    node_title: string
+    date: string
+    duration_minutes: number
+    status?: FocusSprintStatus
+    effort_rpe?: number | null
+    friction_note?: string
+    reinforcement_triggered?: boolean
+  }>
+  daily_load?: RawDailyUltradianLoad[]
+  overloaded_days?: RawDailyUltradianLoad[]
+  recovery_nudge?: string | null
+  computed_at?: string
+}
+
+function emptyDailyLoad(date: string): DailyUltradianLoad {
+  return {
+    date,
+    completedSprints: 0,
+    focusMinutes: 0,
+    scheduledHighFrictionLeaves: 0,
+    remainingScheduledBouts: 0,
+    deepCognitiveBouts: 0,
+    brainWorkouts: 0,
+    totalLoadBouts: 0,
+    loadStatus: 'optimal',
+    nudge: null,
+    scheduledNodes: [],
+  }
+}
+
+function emptyFocusTelemetry(scope: ViewScope): FocusTelemetry {
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const targetDay = emptyDailyLoad(todayIso)
+  return {
+    scope,
+    windowDays: 14,
+    targetDate: todayIso,
+    summary: {
+      totalSprints: 0,
+      completedSprints: 0,
+      abortedSprints: 0,
+      completionRatePct: 0,
+      totalFocusMinutes: 0,
+      avgSprintMinutes: 0,
+      avgEffortRpe: null,
+      reinforcementsTriggered: 0,
+      workoutsInWindow: 0,
+    },
+    targetDayLoad: targetDay,
+    peakHours: [],
+    frictionLogs: [],
+    dailyLoad: [targetDay],
+    overloadedDays: [],
+    recoveryNudge: null,
+    computedAt: new Date().toISOString(),
+  }
+}
+
+function mapRawDailyLoad(raw?: RawDailyUltradianLoad | null, fallbackDate?: string): DailyUltradianLoad {
+  const d = raw?.date || fallbackDate || new Date().toISOString().slice(0, 10)
+  if (!raw) return emptyDailyLoad(d)
+  return {
+    date: d,
+    completedSprints: Number(raw.completed_sprints ?? 0),
+    focusMinutes: Number(raw.focus_minutes ?? 0),
+    scheduledHighFrictionLeaves: Number(raw.scheduled_high_friction_leaves ?? 0),
+    remainingScheduledBouts: Number(raw.remaining_scheduled_bouts ?? 0),
+    deepCognitiveBouts: Number(raw.deep_cognitive_bouts ?? 0),
+    brainWorkouts: Number(raw.brain_workouts ?? 0),
+    totalLoadBouts: Number(raw.total_load_bouts ?? 0),
+    loadStatus: raw.load_status || 'optimal',
+    nudge: raw.nudge ?? null,
+    scheduledNodes: Array.isArray(raw.scheduled_nodes)
+      ? raw.scheduled_nodes.map((n) => ({
+          id: n.id,
+          title: n.title,
+          estimatedSprints: Number(n.estimated_sprints ?? 1),
+          remainingSprints: Number(n.remaining_sprints ?? 0),
+        }))
+      : [],
+  }
+}
+
+function mapRawFocusSprint(raw: RawFocusSprint): FocusSprint {
+  return {
+    id: raw.id,
+    ownerId: raw.owner_id,
+    visibility: raw.visibility === 'household' ? 'household' : 'solo',
+    nodeId: raw.node_id,
+    nodeTitle: raw.node_title || '',
+    parentMilestoneId: raw.parent_milestone_id ?? null,
+    date: raw.date,
+    startedAt: raw.started_at,
+    completedAt: raw.completed_at,
+    plannedMinutes: Number(raw.planned_minutes ?? 90),
+    durationMinutes: Number(raw.duration_minutes ?? 0),
+    status: raw.status === 'aborted' ? 'aborted' : 'completed',
+    frictionLevel: raw.friction_level || 'medium',
+    effortRpe: typeof raw.effort_rpe === 'number' ? raw.effort_rpe : null,
+    frictionNote: raw.friction_note || '',
+    reinforcementTriggered: Boolean(raw.reinforcement_triggered),
+    reinforcementCueType: raw.reinforcement_cue_type ?? null,
+    reinforcementMessage: raw.reinforcement_message ?? null,
+    createdAt: raw.created_at,
+  }
+}
+
+function mapRawFocusTelemetry(raw: RawFocusTelemetryResponse, fallbackScope: ViewScope): FocusTelemetry {
+  const targetDate = raw.target_date || new Date().toISOString().slice(0, 10)
+  const s = raw.summary ?? {}
+  return {
+    scope: raw.scope || fallbackScope,
+    windowDays: Number(raw.window_days ?? 14),
+    targetDate,
+    summary: {
+      totalSprints: Number(s.total_sprints ?? 0),
+      completedSprints: Number(s.completed_sprints ?? 0),
+      abortedSprints: Number(s.aborted_sprints ?? 0),
+      completionRatePct: Number(s.completion_rate_pct ?? 0),
+      totalFocusMinutes: Number(s.total_focus_minutes ?? 0),
+      avgSprintMinutes: Number(s.avg_sprint_minutes ?? 0),
+      avgEffortRpe: typeof s.avg_effort_rpe === 'number' ? s.avg_effort_rpe : null,
+      reinforcementsTriggered: Number(s.reinforcements_triggered ?? 0),
+      workoutsInWindow: Number(s.workouts_in_window ?? 0),
+    },
+    targetDayLoad: mapRawDailyLoad(raw.target_day_load, targetDate),
+    peakHours: Array.isArray(raw.peak_hours)
+      ? raw.peak_hours.map((p) => ({
+          hour: Number(p.hour),
+          label: p.label,
+          count: Number(p.count),
+          avgRpe: typeof p.avg_rpe === 'number' ? p.avg_rpe : null,
+        }))
+      : [],
+    frictionLogs: Array.isArray(raw.friction_logs)
+      ? raw.friction_logs.map((f) => ({
+          sprintId: f.sprint_id,
+          nodeId: f.node_id,
+          nodeTitle: f.node_title,
+          date: f.date,
+          durationMinutes: Number(f.duration_minutes),
+          status: f.status === 'aborted' ? 'aborted' : 'completed',
+          effortRpe: typeof f.effort_rpe === 'number' ? f.effort_rpe : null,
+          frictionNote: f.friction_note || '',
+          reinforcementTriggered: Boolean(f.reinforcement_triggered),
+        }))
+      : [],
+    dailyLoad: Array.isArray(raw.daily_load)
+      ? raw.daily_load.map((d) => mapRawDailyLoad(d, targetDate))
+      : [mapRawDailyLoad(raw.target_day_load, targetDate)],
+    overloadedDays: Array.isArray(raw.overloaded_days)
+      ? raw.overloaded_days.map((d) => mapRawDailyLoad(d, targetDate))
+      : [],
+    recoveryNudge: raw.recovery_nudge ?? null,
+    computedAt: raw.computed_at || new Date().toISOString(),
+  }
+}
+
+function evaluateDemoReinforcement(params: {
+  sprintId: string
+  status: FocusSprintStatus
+  effortRpe: number | null
+  frictionNote: string
+  milestoneCompleted: boolean
+}): FocusReinforcement {
+  if (params.status !== 'completed') {
+    return { triggered: false, cueType: null, message: null }
+  }
+  let hash = 2166136261
+  const key = `arca-rpe:${params.sprintId}`
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  const roll = (hash >>> 0) / 4294967296
+  let threshold = 0.35
+  if (params.effortRpe !== null && params.effortRpe >= 7) threshold += 0.2
+  if (params.frictionNote.trim()) threshold += 0.05
+  if (params.milestoneCompleted) threshold = Math.max(threshold, 0.7)
+  if (roll >= threshold) {
+    return { triggered: false, cueType: null, message: null }
+  }
+  if (params.milestoneCompleted) {
+    return {
+      triggered: true,
+      cueType: 'milestone_breakthrough',
+      message:
+        'Milestone completed through deliberate friction. Notice the effort itself—that is where neuroplasticity locks in.',
+    }
+  }
+  if (params.effortRpe !== null && params.effortRpe >= 7) {
+    return {
+      triggered: true,
+      cueType: 'friction_mastery',
+      message:
+        'High-friction sprint completed despite resistance. Staying engaged during cognitive strain drives dopaminergic adaptation.',
+    }
+  }
+  return {
+    triggered: true,
+    cueType: 'deep_focus_pulse',
+    message:
+      'Clean ultradian focus bout logged. Step away from screens for 15–20 minutes (NSDR or optic flow walk) to consolidate memory.',
+  }
+}
+
+function computeDemoFocusTelemetry(params: {
+  sprints: FocusSprint[]
+  nodes: StoredGoalMapNode[]
+  brainItems: BrainItem[]
+  scope: ViewScope
+}): FocusTelemetry {
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const dayMs = 86_400_000
+  const startIso = new Date(Date.parse(todayIso) - 13 * dayMs).toISOString().slice(0, 10)
+
+  const windowSprints = params.sprints
+    .filter((s) => s.date >= startIso && s.date <= todayIso)
+    .sort((a, b) => `${b.date}${b.completedAt ?? ''}`.localeCompare(`${a.date}${a.completedAt ?? ''}`))
+
+  const windowWorkouts = params.brainItems.filter(
+    (b) =>
+      b.type === 'workout' &&
+      b.status !== 'archived' &&
+      Boolean(b.date) &&
+      (b.date as string).slice(0, 10) >= startIso &&
+      (b.date as string).slice(0, 10) <= todayIso,
+  )
+
+  const sprintsByDay = new Map<string, FocusSprint[]>()
+  for (const s of windowSprints) {
+    const list = sprintsByDay.get(s.date) ?? []
+    list.push(s)
+    sprintsByDay.set(s.date, list)
+  }
+
+  const workoutsByDay = new Map<string, BrainItem[]>()
+  for (const w of windowWorkouts) {
+    const d = (w.date as string).slice(0, 10)
+    const list = workoutsByDay.get(d) ?? []
+    list.push(w)
+    workoutsByDay.set(d, list)
+  }
+
+  const daySet = new Set<string>([todayIso])
+  for (const d of sprintsByDay.keys()) daySet.add(d)
+  for (const d of workoutsByDay.keys()) daySet.add(d)
+  for (const n of params.nodes) {
+    if (
+      n.tier === 'leaf' &&
+      n.status === 'active' &&
+      n.frictionLevel === 'high' &&
+      n.scheduledDate &&
+      n.scheduledDate >= startIso &&
+      n.scheduledDate <= todayIso
+    ) {
+      daySet.add(n.scheduledDate)
+    }
+  }
+
+  const dailyLoad: DailyUltradianLoad[] = [...daySet]
+    .sort((a, b) => b.localeCompare(a))
+    .map((dayIso) => {
+      const daySprints = sprintsByDay.get(dayIso) ?? []
+      const completed = daySprints.filter((s) => s.status === 'completed')
+      const focusMinutes = daySprints.reduce((acc, s) => acc + s.durationMinutes, 0)
+      const byNode = new Map<string, number>()
+      for (const s of completed) {
+        byNode.set(s.nodeId, (byNode.get(s.nodeId) ?? 0) + 1)
+      }
+
+      const scheduledNodes: DailyUltradianLoad['scheduledNodes'] = []
+      let remainingScheduledBouts = 0
+      for (const n of params.nodes) {
+        if (
+          n.tier === 'leaf' &&
+          n.status === 'active' &&
+          n.frictionLevel === 'high' &&
+          n.scheduledDate === dayIso
+        ) {
+          const est = Math.max(1, n.estimatedSprints ?? 1)
+          const done = byNode.get(n.id) ?? 0
+          const rem = Math.max(0, est - done)
+          remainingScheduledBouts += rem
+          scheduledNodes.push({
+            id: n.id,
+            title: n.title,
+            estimatedSprints: est,
+            remainingSprints: rem,
+          })
+        }
+      }
+
+      const deepCognitiveBouts = completed.length + remainingScheduledBouts
+      const brainWorkouts = (workoutsByDay.get(dayIso) ?? []).length
+      const totalLoadBouts = deepCognitiveBouts + brainWorkouts
+      let loadStatus: UltradianLoadStatus = 'optimal'
+      let nudge: string | null = null
+      if (deepCognitiveBouts > 3 || (deepCognitiveBouts >= 3 && brainWorkouts >= 1)) {
+        loadStatus = 'overloaded'
+        nudge = `Ultradian overload risk on ${dayIso}: ${deepCognitiveBouts} deep cognitive bouts${brainWorkouts ? ` + ${brainWorkouts} workout(s)` : ''}. Defer extra high-friction work, switch to low-friction admin tasks, or take a 20-minute NSDR / walk.`
+      } else if (deepCognitiveBouts === 3 || (deepCognitiveBouts === 2 && brainWorkouts >= 1)) {
+        loadStatus = 'caution'
+        nudge = `Approaching daily biological limit on ${dayIso}: ${deepCognitiveBouts} deep cognitive bouts${brainWorkouts ? ` + ${brainWorkouts} workout(s)` : ''}. Protect recovery with a 20-minute NSDR break before adding another intense block.`
+      }
+
+      return {
+        date: dayIso,
+        completedSprints: completed.length,
+        focusMinutes,
+        scheduledHighFrictionLeaves: scheduledNodes.length,
+        remainingScheduledBouts,
+        deepCognitiveBouts,
+        brainWorkouts,
+        totalLoadBouts,
+        loadStatus,
+        nudge,
+        scheduledNodes,
+      }
+    })
+
+  const targetDayLoad = dailyLoad.find((d) => d.date === todayIso) ?? emptyDailyLoad(todayIso)
+  const overloadedDays = dailyLoad.filter((d) => d.loadStatus !== 'optimal')
+  const completedList = windowSprints.filter((s) => s.status === 'completed')
+  const totalFocusMinutes = windowSprints.reduce((acc, s) => acc + s.durationMinutes, 0)
+  const rpes = windowSprints.map((s) => s.effortRpe).filter((v): v is number => v !== null)
+  const avgEffortRpe =
+    rpes.length > 0 ? Math.round((rpes.reduce((a, b) => a + b, 0) / rpes.length) * 100) / 100 : null
+
+  return {
+    scope: params.scope,
+    windowDays: 14,
+    targetDate: todayIso,
+    summary: {
+      totalSprints: windowSprints.length,
+      completedSprints: completedList.length,
+      abortedSprints: windowSprints.length - completedList.length,
+      completionRatePct:
+        windowSprints.length > 0
+          ? Math.round((completedList.length / windowSprints.length) * 1000) / 10
+          : 0,
+      totalFocusMinutes,
+      avgSprintMinutes:
+        windowSprints.length > 0
+          ? Math.round((totalFocusMinutes / windowSprints.length) * 10) / 10
+          : 0,
+      avgEffortRpe,
+      reinforcementsTriggered: windowSprints.filter((s) => s.reinforcementTriggered).length,
+      workoutsInWindow: windowWorkouts.length,
+    },
+    targetDayLoad,
+    peakHours: [],
+    frictionLogs: windowSprints
+      .filter((s) => s.frictionNote.trim().length > 0 || s.effortRpe !== null)
+      .slice(0, 25)
+      .map((s) => ({
+        sprintId: s.id,
+        nodeId: s.nodeId,
+        nodeTitle: s.nodeTitle,
+        date: s.date,
+        durationMinutes: s.durationMinutes,
+        status: s.status,
+        effortRpe: s.effortRpe,
+        frictionNote: s.frictionNote,
+        reinforcementTriggered: s.reinforcementTriggered,
+      })),
+    dailyLoad,
+    overloadedDays,
+    recoveryNudge: targetDayLoad.nudge ?? overloadedDays[0]?.nudge ?? null,
+    computedAt: new Date().toISOString(),
+  }
 }
 
 interface RawGoalMapResponse {
@@ -255,6 +731,11 @@ function mapRawGoalNode(raw: RawGoalMapNode): GoalMapNode {
     sortOrder: Number(raw.sort_order ?? 0),
     color: raw.color ?? null,
     binding: mapRawGoalBinding(raw.binding),
+    likelyFailurePoint: raw.likely_failure_point || '',
+    recoveryRule: raw.recovery_rule || '',
+    frictionLevel: raw.friction_level || 'medium',
+    scheduledDate: raw.scheduled_date ?? null,
+    estimatedSprints: Number(raw.estimated_sprints ?? 1),
     telemetry: {
       source: tel.source || 'none',
       resolved: tel.resolved !== false,
@@ -1069,6 +1550,16 @@ interface ArcaContextValue {
   upsertGoalNode: (input: GoalNodeUpsertInput) => Promise<GoalMapNode | null>
   patchGoalNode: (nodeId: string, patch: GoalNodePatchInput) => Promise<void>
   deleteGoalNode: (nodeId: string, cascade?: boolean) => Promise<void>
+  focusSprints: FocusSprint[]
+  focusTelemetry: FocusTelemetry
+  focusLoading: boolean
+  loadFocusTelemetry: () => Promise<void>
+  logFocusSprint: (input: FocusSprintInput) => Promise<FocusSprintResult | null>
+  updateMilestonePremortem: (
+    nodeId: string,
+    likelyFailurePoint: string,
+    recoveryRule: string,
+  ) => Promise<void>
   accounts: AccountItem[]
   allAccounts: AccountItem[]
   syncedEquityPortfolios: SyncedPortfolioAccount[]
@@ -1265,6 +1756,14 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
   )
   const [goalMapLens, setGoalMapLens] = useState<GoalMapLens>('telemetry')
   const [goalMapLoading, setGoalMapLoading] = useState(false)
+  const [demoFocusSprints, setDemoFocusSprints] = useState<FocusSprint[]>(() =>
+    initialMode === 'live' ? [] : INITIAL_FOCUS_SPRINTS,
+  )
+  const [liveFocusSprints, setLiveFocusSprints] = useState<FocusSprint[]>([])
+  const [liveFocusTelemetry, setLiveFocusTelemetry] = useState<FocusTelemetry>(() =>
+    emptyFocusTelemetry(initialUrl.scope),
+  )
+  const [focusLoading, setFocusLoading] = useState(false)
 
   // Never seed live signed-in sessions with dummy/demo data
   const [accounts, setAccounts] = useState<AccountItem[]>(() =>
@@ -1714,6 +2213,9 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setBrainStatsScope(null)
     setDemoGoalNodes([])
     setLiveGoalMap(emptyGoalMapGraph(scope, currency, goalMapLens))
+    setDemoFocusSprints([])
+    setLiveFocusSprints([])
+    setLiveFocusTelemetry(emptyFocusTelemetry(scope))
     setUserName(newSession.email?.split('@')[0] || 'Account')
     setMode('live')
     setAuthenticated(true)
@@ -1732,6 +2234,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     setBrainWorkoutStats(computeDemoWorkoutStats(INITIAL_BRAIN_ITEMS))
     setBrainStatsScope(null)
     setDemoGoalNodes(INITIAL_GOAL_MAP_NODES)
+    setDemoFocusSprints(INITIAL_FOCUS_SPRINTS)
     setUserName('Demo User')
     setMode('demo')
     setAuthenticated(true)
@@ -3235,12 +3738,51 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
     }
   }, [mode, scope, currency, goalMapLens, showToast])
 
+  const loadFocusTelemetry = useCallback(async (): Promise<void> => {
+    if (mode !== 'live') return
+    setFocusLoading(true)
+    try {
+      const [telRes, sprintsRes] = await Promise.all([
+        apiFetch<RawFocusTelemetryResponse>(
+          `/api/v1/focus/telemetry?days=14&scope=${encodeURIComponent(scope)}`,
+        ),
+        apiFetch<{ count?: number; items?: RawFocusSprint[] }>(
+          `/api/v1/focus/sprints?days=14&scope=${encodeURIComponent(scope)}`,
+        ),
+      ])
+      setLiveFocusTelemetry(mapRawFocusTelemetry(telRes, scope))
+      setLiveFocusSprints(
+        Array.isArray(sprintsRes.items) ? sprintsRes.items.map(mapRawFocusSprint) : [],
+      )
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load focus telemetry')
+    } finally {
+      setFocusLoading(false)
+    }
+  }, [mode, scope, showToast])
+
   useEffect(() => {
     if (mode === 'live' && authenticated && activeTab === 'brain' && brainSubTab === 'goal_map') {
       void loadGoalMap()
+      void loadFocusTelemetry()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, authenticated, activeTab, brainSubTab, scope, currency, goalMapLens])
+
+  const focusSprints = useMemo<FocusSprint[]>(
+    () => (mode === 'live' ? liveFocusSprints : demoFocusSprints),
+    [mode, liveFocusSprints, demoFocusSprints],
+  )
+
+  const focusTelemetry = useMemo<FocusTelemetry>(() => {
+    if (mode === 'live') return liveFocusTelemetry
+    return computeDemoFocusTelemetry({
+      sprints: demoFocusSprints,
+      nodes: demoGoalNodes,
+      brainItems: scopedBrainItems,
+      scope,
+    })
+  }, [mode, liveFocusTelemetry, demoFocusSprints, demoGoalNodes, scopedBrainItems, scope])
 
   const goalMap = useMemo<GoalMapGraph>(() => {
     if (mode === 'live') return liveGoalMap
@@ -3296,10 +3838,15 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
                 sort_order: input.sortOrder ?? 0,
                 color: input.color || null,
                 binding: serializeGoalBinding(input.binding),
+                likely_failure_point: input.likelyFailurePoint ?? '',
+                recovery_rule: input.recoveryRule ?? '',
+                friction_level: input.frictionLevel ?? 'medium',
+                scheduled_date: input.scheduledDate || null,
+                estimated_sprints: input.estimatedSprints ?? 1,
               }),
             },
           )
-          await loadGoalMap()
+          await Promise.all([loadGoalMap(), loadFocusTelemetry()])
           return mapRawGoalNode(saved)
         },
         input.id ? 'Goal node updated' : 'Goal node added',
@@ -3321,6 +3868,11 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
       sortOrder: input.sortOrder ?? 0,
       color: input.color || null,
       binding: input.binding ?? null,
+      likelyFailurePoint: input.likelyFailurePoint ?? '',
+      recoveryRule: input.recoveryRule ?? '',
+      frictionLevel: input.frictionLevel ?? 'medium',
+      scheduledDate: input.scheduledDate || null,
+      estimatedSprints: input.estimatedSprints ?? 1,
       createdAt: nowIso,
       updatedAt: nowIso,
     }
@@ -3353,6 +3905,13 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           if (patch.sortOrder !== undefined) body.sort_order = patch.sortOrder
           if ('color' in patch) body.color = patch.color || null
           if ('binding' in patch) body.binding = serializeGoalBinding(patch.binding)
+          if (patch.likelyFailurePoint !== undefined) {
+            body.likely_failure_point = patch.likelyFailurePoint
+          }
+          if (patch.recoveryRule !== undefined) body.recovery_rule = patch.recoveryRule
+          if (patch.frictionLevel !== undefined) body.friction_level = patch.frictionLevel
+          if ('scheduledDate' in patch) body.scheduled_date = patch.scheduledDate || null
+          if (patch.estimatedSprints !== undefined) body.estimated_sprints = patch.estimatedSprints
 
           await apiFetch(
             `/api/v1/goal-map/nodes/${encodeURIComponent(nodeId)}?currency=${encodeURIComponent(currency)}`,
@@ -3361,7 +3920,7 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
               body: JSON.stringify(body),
             },
           )
-          await loadGoalMap()
+          await Promise.all([loadGoalMap(), loadFocusTelemetry()])
         },
         'Goal node updated',
       )
@@ -3383,11 +3942,176 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
           ...(patch.sortOrder !== undefined ? { sortOrder: patch.sortOrder } : {}),
           ...('color' in patch ? { color: patch.color || null } : {}),
           ...('binding' in patch ? { binding: patch.binding ?? null } : {}),
+          ...(patch.likelyFailurePoint !== undefined
+            ? { likelyFailurePoint: patch.likelyFailurePoint }
+            : {}),
+          ...(patch.recoveryRule !== undefined ? { recoveryRule: patch.recoveryRule } : {}),
+          ...(patch.frictionLevel !== undefined ? { frictionLevel: patch.frictionLevel } : {}),
+          ...('scheduledDate' in patch ? { scheduledDate: patch.scheduledDate || null } : {}),
+          ...(patch.estimatedSprints !== undefined
+            ? { estimatedSprints: patch.estimatedSprints }
+            : {}),
           updatedAt: new Date().toISOString(),
         }
       }),
     )
     showToast('success', 'Goal node updated')
+  }
+
+  const updateMilestonePremortem = async (
+    nodeId: string,
+    likelyFailurePoint: string,
+    recoveryRule: string,
+  ): Promise<void> => {
+    if (mode === 'live') {
+      await trackAction(
+        'Saving pre-mortem protocol...',
+        async () => {
+          await apiFetch(
+            `/api/v1/goal-map/nodes/${encodeURIComponent(nodeId)}/premortem?currency=${encodeURIComponent(currency)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                likely_failure_point: likelyFailurePoint.trim(),
+                recovery_rule: recoveryRule.trim(),
+              }),
+            },
+          )
+          await loadGoalMap()
+        },
+        'Pre-mortem protocol saved',
+      )
+      return
+    }
+    setDemoGoalNodes((prev) =>
+      prev.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              likelyFailurePoint: likelyFailurePoint.trim(),
+              recoveryRule: recoveryRule.trim(),
+              updatedAt: new Date().toISOString(),
+            }
+          : n,
+      ),
+    )
+    showToast('success', 'Pre-mortem protocol saved')
+  }
+
+  const logFocusSprint = async (input: FocusSprintInput): Promise<FocusSprintResult | null> => {
+    if (mode === 'live') {
+      return trackAction(
+        'Logging focus sprint...',
+        async () => {
+          const res = await apiFetch<{
+            sprint: RawFocusSprint
+            reinforcement: {
+              triggered: boolean
+              cue_type?: FocusReinforcement['cueType']
+              message?: string | null
+            }
+            daily_load: RawDailyUltradianLoad
+          }>('/api/v1/focus/sprints', {
+            method: 'POST',
+            body: JSON.stringify({
+              node_id: input.nodeId,
+              duration_minutes: Math.max(1, Math.min(240, Math.round(input.durationMinutes))),
+              planned_minutes: input.plannedMinutes ?? 90,
+              ...(input.date ? { date: input.date } : {}),
+              ...(input.startedAt ? { started_at: input.startedAt } : {}),
+              ...(input.completedAt ? { completed_at: input.completedAt } : {}),
+              status: input.status ?? 'completed',
+              effort_rpe: input.effortRpe ?? null,
+              friction_note: input.frictionNote ?? '',
+              mark_leaf_done: Boolean(input.markLeafDone),
+            }),
+          })
+          await Promise.all([loadGoalMap(), loadFocusTelemetry()])
+          return {
+            sprint: mapRawFocusSprint(res.sprint),
+            reinforcement: {
+              triggered: Boolean(res.reinforcement?.triggered),
+              cueType: res.reinforcement?.cue_type ?? null,
+              message: res.reinforcement?.message ?? null,
+            },
+            dailyLoad: mapRawDailyLoad(res.daily_load),
+          }
+        },
+        'Focus sprint logged',
+      )
+    }
+
+    const node = demoGoalNodes.find((n) => n.id === input.nodeId)
+    if (!node) return null
+    const nowIso = new Date().toISOString()
+    const sprintDate = input.date || nowIso.slice(0, 10)
+    const sprintId = `fsp_local_${Date.now().toString(36)}_${demoFocusSprints.length + 1}`
+    const status: FocusSprintStatus = input.status ?? 'completed'
+    const nextNodes =
+      input.markLeafDone && status === 'completed'
+        ? demoGoalNodes.map((n) =>
+            n.id === input.nodeId ? { ...n, status: 'completed' as const, updatedAt: nowIso } : n,
+          )
+        : demoGoalNodes
+
+    let milestoneCompleted = false
+    if (input.markLeafDone && status === 'completed' && node.parentId) {
+      const parent = nextNodes.find((n) => n.id === node.parentId)
+      if (parent?.tier === 'milestone') {
+        const siblings = nextNodes.filter(
+          (n) => n.parentId === parent.id && n.tier === 'leaf' && n.status !== 'archived',
+        )
+        milestoneCompleted = siblings.length > 0 && siblings.every((s) => s.status === 'completed')
+      }
+    }
+
+    const reinforcement = evaluateDemoReinforcement({
+      sprintId,
+      status,
+      effortRpe: input.effortRpe ?? null,
+      frictionNote: input.frictionNote ?? '',
+      milestoneCompleted,
+    })
+
+    const createdSprint: FocusSprint = {
+      id: sprintId,
+      ownerId: 'demo-user',
+      visibility: node.visibility,
+      nodeId: node.id,
+      nodeTitle: node.title,
+      parentMilestoneId: node.parentId,
+      date: sprintDate,
+      startedAt: input.startedAt ?? nowIso,
+      completedAt: input.completedAt ?? nowIso,
+      plannedMinutes: input.plannedMinutes ?? 90,
+      durationMinutes: Math.max(1, Math.min(240, Math.round(input.durationMinutes))),
+      status,
+      frictionLevel: node.frictionLevel ?? 'medium',
+      effortRpe: input.effortRpe ?? null,
+      frictionNote: (input.frictionNote ?? '').trim(),
+      reinforcementTriggered: reinforcement.triggered,
+      reinforcementCueType: reinforcement.cueType,
+      reinforcementMessage: reinforcement.message,
+      createdAt: nowIso,
+    }
+
+    const nextSprints = [createdSprint, ...demoFocusSprints]
+    if (input.markLeafDone && status === 'completed') {
+      setDemoGoalNodes(nextNodes)
+    }
+    setDemoFocusSprints(nextSprints)
+    const nextTel = computeDemoFocusTelemetry({
+      sprints: nextSprints,
+      nodes: nextNodes,
+      brainItems: scopedBrainItems,
+      scope,
+    })
+    showToast('success', 'Focus sprint logged')
+    return {
+      sprint: createdSprint,
+      reinforcement,
+      dailyLoad: nextTel.targetDayLoad,
+    }
   }
 
   const deleteGoalNode = async (nodeId: string, cascade = false): Promise<void> => {
@@ -3473,6 +4197,12 @@ export function ArcaProvider({ children }: { children: ReactNode }) {
         upsertGoalNode,
         patchGoalNode,
         deleteGoalNode,
+        focusSprints,
+        focusTelemetry,
+        focusLoading,
+        loadFocusTelemetry,
+        logFocusSprint,
+        updateMilestonePremortem,
         accounts: scopedAccounts,
         allAccounts: nonBrokerageAccounts,
         syncedEquityPortfolios,

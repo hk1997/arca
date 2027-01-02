@@ -667,6 +667,99 @@ export type GoalBindingMetric =
   | 'completion'
 export type GoalMapLens = 'telemetry' | 'focus' | 'alignment'
 export type GoalHealthStatus = 'green' | 'amber' | 'red' | 'neutral'
+export type GoalFrictionLevel = 'low' | 'medium' | 'high'
+export type FocusSprintStatus = 'completed' | 'aborted'
+export type UltradianLoadStatus = 'optimal' | 'caution' | 'overloaded'
+
+export interface FocusReinforcement {
+  triggered: boolean
+  cueType: 'milestone_breakthrough' | 'friction_mastery' | 'deep_focus_pulse' | null
+  message: string | null
+}
+
+export interface FocusSprint {
+  id: string
+  ownerId?: string
+  visibility: BrainVisibility
+  nodeId: string
+  nodeTitle: string
+  parentMilestoneId?: string | null
+  date: string
+  startedAt?: string
+  completedAt?: string
+  plannedMinutes: number
+  durationMinutes: number
+  status: FocusSprintStatus
+  frictionLevel: GoalFrictionLevel
+  effortRpe: number | null
+  frictionNote: string
+  reinforcementTriggered: boolean
+  reinforcementCueType?: string | null
+  reinforcementMessage?: string | null
+  createdAt?: string
+}
+
+export interface DailyUltradianLoad {
+  date: string
+  completedSprints: number
+  focusMinutes: number
+  scheduledHighFrictionLeaves: number
+  remainingScheduledBouts: number
+  deepCognitiveBouts: number
+  brainWorkouts: number
+  totalLoadBouts: number
+  loadStatus: UltradianLoadStatus
+  nudge: string | null
+  scheduledNodes: Array<{
+    id: string
+    title: string
+    estimatedSprints: number
+    remainingSprints: number
+  }>
+}
+
+export interface FocusPeakHour {
+  hour: number
+  label: string
+  count: number
+  avgRpe: number | null
+}
+
+export interface FocusFrictionLog {
+  sprintId: string
+  nodeId: string
+  nodeTitle: string
+  date: string
+  durationMinutes: number
+  status: FocusSprintStatus
+  effortRpe: number | null
+  frictionNote: string
+  reinforcementTriggered: boolean
+}
+
+export interface FocusTelemetry {
+  scope: ViewScope
+  windowDays: number
+  targetDate: string
+  summary: {
+    totalSprints: number
+    completedSprints: number
+    abortedSprints: number
+    completionRatePct: number
+    totalFocusMinutes: number
+    avgSprintMinutes: number
+    avgEffortRpe: number | null
+    reinforcementsTriggered: number
+    workoutsInWindow: number
+  }
+  targetDayLoad: DailyUltradianLoad
+  peakHours: FocusPeakHour[]
+  frictionLogs: FocusFrictionLog[]
+  dailyLoad: DailyUltradianLoad[]
+  overloadedDays: DailyUltradianLoad[]
+  recoveryNudge: string | null
+  computedAt: string
+}
 
 export interface GoalNodeBinding {
   kind: GoalBindingKind
@@ -708,6 +801,11 @@ export interface GoalMapNode {
   sortOrder: number
   color?: string | null
   binding: GoalNodeBinding | null
+  likelyFailurePoint?: string
+  recoveryRule?: string
+  frictionLevel?: GoalFrictionLevel
+  scheduledDate?: string | null
+  estimatedSprints?: number
   telemetry: GoalNodeTelemetry
   health: GoalHealthStatus
   childCount: number
@@ -811,6 +909,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     status: 'active',
     dueDate: '2028-06-01',
     sortOrder: 0,
+    likelyFailurePoint: 'Unplanned travel or lifestyle creep dilutes monthly ISA transfers.',
+    recoveryRule: 'Auto-sweep £1,600 on payday before discretionary spend and review variance on Sunday.',
     binding: {
       kind: 'financial_goal',
       entityId: 'g-1',
@@ -863,6 +963,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     description: 'Rolling 7-day training volume.',
     status: 'active',
     sortOrder: 1,
+    likelyFailurePoint: 'Back-to-back evening meetings cause skipped gym sessions.',
+    recoveryRule: 'Drop immediately to a 25-minute morning kettlebell floor before 08:30 so cadence never breaks.',
     binding: {
       kind: 'workout_metric',
       metric: 'workouts_7d',
@@ -879,6 +981,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     description: 'Deliver Phase 1 mind map & daily review ritual.',
     status: 'active',
     sortOrder: 0,
+    likelyFailurePoint: 'Fragmented afternoon context-switching into Slack and minor UI polish.',
+    recoveryRule: 'Enable Focus Lens, mute notifications for one 90m ultradian bout, and ship one vertical slice.',
     binding: null,
   },
   {
@@ -891,6 +995,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     description: 'Completed standing order on 1st of month.',
     status: 'completed',
     sortOrder: 0,
+    frictionLevel: 'low',
+    estimatedSprints: 1,
     binding: null,
   },
   {
@@ -903,6 +1009,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     description: 'Wired directly to Second Brain todo.',
     status: 'active',
     sortOrder: 0,
+    frictionLevel: 'low',
+    estimatedSprints: 1,
     binding: {
       kind: 'brain_todo',
       entityId: 'br_demo_todo2',
@@ -918,6 +1026,8 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     description: 'Ship core radial layout & telemetry lens.',
     status: 'completed',
     sortOrder: 0,
+    frictionLevel: 'high',
+    estimatedSprints: 1,
     binding: null,
   },
   {
@@ -930,7 +1040,58 @@ export const INITIAL_GOAL_MAP_NODES: StoredGoalMapNode[] = [
     description: '15-minute weekly pillar health check.',
     status: 'active',
     sortOrder: 1,
+    frictionLevel: 'high',
+    scheduledDate: new Date().toISOString().slice(0, 10),
+    estimatedSprints: 1,
     binding: null,
+  },
+]
+
+const DEMO_TODAY_ISO = new Date().toISOString().slice(0, 10)
+
+export const INITIAL_FOCUS_SPRINTS: FocusSprint[] = [
+  {
+    id: 'fsp_demo_1',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    nodeId: 'gmn_demo_l_spec',
+    nodeTitle: 'Finalize Phase 1 telemetry spec',
+    parentMilestoneId: 'gmn_demo_m_ship',
+    date: DEMO_TODAY_ISO,
+    startedAt: `${DEMO_TODAY_ISO}T08:30:00.000Z`,
+    completedAt: `${DEMO_TODAY_ISO}T10:00:00.000Z`,
+    plannedMinutes: 90,
+    durationMinutes: 90,
+    status: 'completed',
+    frictionLevel: 'high',
+    effortRpe: 8,
+    frictionNote: 'Started sluggish before coffee; pushed through first 12 minutes of visual narrowing.',
+    reinforcementTriggered: true,
+    reinforcementCueType: 'friction_mastery',
+    reinforcementMessage:
+      'High-friction sprint completed despite resistance. Staying engaged during cognitive strain is the exact signal that drives dopaminergic adaptation.',
+    createdAt: `${DEMO_TODAY_ISO}T10:00:00.000Z`,
+  },
+  {
+    id: 'fsp_demo_2',
+    ownerId: 'demo-user',
+    visibility: 'solo',
+    nodeId: 'gmn_demo_l_isa',
+    nodeTitle: 'Automate £1,600 monthly ISA transfer',
+    parentMilestoneId: 'gmn_demo_m_deposit',
+    date: DEMO_TODAY_ISO,
+    startedAt: `${DEMO_TODAY_ISO}T11:30:00.000Z`,
+    completedAt: `${DEMO_TODAY_ISO}T12:15:00.000Z`,
+    plannedMinutes: 45,
+    durationMinutes: 45,
+    status: 'completed',
+    frictionLevel: 'low',
+    effortRpe: 5,
+    frictionNote: 'Cleared bank standing order in one focused bout.',
+    reinforcementTriggered: false,
+    reinforcementCueType: null,
+    reinforcementMessage: null,
+    createdAt: `${DEMO_TODAY_ISO}T12:15:00.000Z`,
   },
 ]
 

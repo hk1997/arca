@@ -11,10 +11,12 @@ import {
 import {
   Activity,
   AlertTriangle,
+  Brain,
   Check,
   CheckCircle2,
   Circle,
   Compass,
+  Eye,
   Focus,
   Link2,
   Maximize2,
@@ -22,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Sparkles,
   Target,
   Trash2,
@@ -36,6 +39,7 @@ import {
   type CurrencyCode,
   type GoalBindingKind,
   type GoalBindingMetric,
+  type GoalFrictionLevel,
   type GoalHealthStatus,
   type GoalMapLens,
   type GoalMapNode,
@@ -45,6 +49,7 @@ import {
 } from '../data/mockData'
 import { computeFitTransform, computeGoalMapLayout, TIER_RADII } from '../lib/goalMapLayout'
 import { useArca } from '../state/arcaStore'
+import { FocusExecutionPanel } from './FocusExecutionPanel'
 
 interface LensDefinition {
   id: GoalMapLens
@@ -64,9 +69,8 @@ const GOAL_MAP_LENSES: LensDefinition[] = [
   {
     id: 'focus',
     label: 'Focus',
-    description: 'Weekly critical-path spotlight & bottleneck isolation',
-    available: false,
-    phaseBadge: 'Phase 2',
+    description: 'Foveal Focus Mode, 90m ultradian sprint timer & biological load guardrails',
+    available: true,
   },
   {
     id: 'alignment',
@@ -197,6 +201,9 @@ export function GoalMindMapPanel() {
     upsertGoalNode,
     patchGoalNode,
     deleteGoalNode,
+    focusTelemetry,
+    loadFocusTelemetry,
+    updateMilestonePremortem,
     goals,
     allAccounts,
     portfolios,
@@ -224,6 +231,10 @@ export function GoalMindMapPanel() {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [cascadeDelete, setCascadeDelete] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [fovealLeafId, setFovealLeafId] = useState<string | null>(null)
+  const [editingPremortem, setEditingPremortem] = useState(false)
+  const [inlineFailurePoint, setInlineFailurePoint] = useState('')
+  const [inlineRecoveryRule, setInlineRecoveryRule] = useState('')
 
   // Node form state
   const [formTier, setFormTier] = useState<GoalNodeTier>('pillar')
@@ -240,13 +251,78 @@ export function GoalMindMapPanel() {
   const [formTargetValue, setFormTargetValue] = useState('')
   const [formBindingCurrency, setFormBindingCurrency] = useState<CurrencyCode>(currency)
   const [formTodoTag, setFormTodoTag] = useState('')
+  const [formFailurePoint, setFormFailurePoint] = useState('')
+  const [formRecoveryRule, setFormRecoveryRule] = useState('')
+  const [formFrictionLevel, setFormFrictionLevel] = useState<GoalFrictionLevel>('medium')
+  const [formScheduledDate, setFormScheduledDate] = useState('')
+  const [formEstimatedSprints, setFormEstimatedSprints] = useState('1')
 
   const layout = useMemo(() => computeGoalMapLayout(goalMap.nodes), [goalMap.nodes])
 
-  const selectedNode = useMemo(
-    () => goalMap.nodes.find((n) => n.id === selectedId) ?? null,
-    [goalMap.nodes, selectedId],
+  const nodesById = useMemo(
+    () => new Map(goalMap.nodes.map((n) => [n.id, n])),
+    [goalMap.nodes],
   )
+
+  const selectedNode = useMemo(
+    () => (selectedId ? nodesById.get(selectedId) ?? null : null),
+    [nodesById, selectedId],
+  )
+
+  const activeFocusLeaf = useMemo(() => {
+    if (fovealLeafId) {
+      const n = nodesById.get(fovealLeafId)
+      if (n && n.tier === 'leaf') return n
+    }
+    if (goalMapLens === 'focus') {
+      if (selectedNode?.tier === 'leaf') return selectedNode
+      return (
+        goalMap.nodes.find((n) => n.tier === 'leaf' && n.status !== 'completed') ??
+        goalMap.nodes.find((n) => n.tier === 'leaf') ??
+        null
+      )
+    }
+    return null
+  }, [fovealLeafId, goalMapLens, nodesById, selectedNode, goalMap.nodes])
+
+  const isFovealFocusActive = Boolean(activeFocusLeaf)
+
+  const activeFocusPathIds = useMemo(() => {
+    const ids = new Set<string>()
+    let cursor: GoalMapNode | undefined = activeFocusLeaf ?? undefined
+    while (cursor) {
+      ids.add(cursor.id)
+      cursor = cursor.parentId ? nodesById.get(cursor.parentId) : undefined
+    }
+    return ids
+  }, [activeFocusLeaf, nodesById])
+
+  const activeFocusParentMilestone = useMemo(() => {
+    if (!activeFocusLeaf?.parentId) return null
+    const parent = nodesById.get(activeFocusLeaf.parentId)
+    return parent && parent.tier === 'milestone' ? parent : null
+  }, [activeFocusLeaf, nodesById])
+
+  const handleToggleFocusLens = (enable?: boolean) => {
+    const next = enable !== undefined ? enable : !isFovealFocusActive
+    if (next) {
+      const targetLeaf =
+        selectedNode?.tier === 'leaf'
+          ? selectedNode
+          : (goalMap.nodes.find((n) => n.tier === 'leaf' && n.status !== 'completed') ??
+            goalMap.nodes.find((n) => n.tier === 'leaf') ??
+            null)
+      setGoalMapLens('focus')
+      if (targetLeaf) {
+        setSelectedId(targetLeaf.id)
+        setFovealLeafId(targetLeaf.id)
+        setDrawerMode('inspect')
+      }
+    } else {
+      setFovealLeafId(null)
+      if (goalMapLens === 'focus') setGoalMapLens('telemetry')
+    }
+  }
 
   // Auto-select core (or first node) if nothing is selected yet
   useEffect(() => {
@@ -366,7 +442,13 @@ export function GoalMindMapPanel() {
     setFormTargetValue('')
     setFormBindingCurrency(currency)
     setFormTodoTag('')
+    setFormFailurePoint('')
+    setFormRecoveryRule('')
+    setFormFrictionLevel('medium')
+    setFormScheduledDate('')
+    setFormEstimatedSprints('1')
     setConfirmDelete(false)
+    setEditingPremortem(false)
     setDrawerMode('create')
   }
 
@@ -388,7 +470,13 @@ export function GoalMindMapPanel() {
     setFormTargetValue(b?.targetValue != null ? String(b.targetValue) : '')
     setFormBindingCurrency(b?.currency ?? currency)
     setFormTodoTag(b?.todoTag ?? '')
+    setFormFailurePoint(node.likelyFailurePoint ?? '')
+    setFormRecoveryRule(node.recoveryRule ?? '')
+    setFormFrictionLevel(node.frictionLevel ?? 'medium')
+    setFormScheduledDate(node.scheduledDate ?? '')
+    setFormEstimatedSprints(String(node.estimatedSprints ?? 1))
     setConfirmDelete(false)
+    setEditingPremortem(false)
     setDrawerMode('edit')
   }
 
@@ -466,6 +554,7 @@ export function GoalMindMapPanel() {
     try {
       const binding = buildBindingFromForm()
       const parentId = formTier === 'core' ? null : formParentId || null
+      const estSprintsNum = Math.max(1, Math.min(20, Number(formEstimatedSprints) || 1))
       if (drawerMode === 'edit' && selectedNode) {
         await patchGoalNode(selectedNode.id, {
           tier: formTier,
@@ -476,6 +565,11 @@ export function GoalMindMapPanel() {
           visibility: formVisibility,
           dueDate: formDueDate.trim() || null,
           binding,
+          likelyFailurePoint: formTier === 'milestone' ? formFailurePoint.trim() : '',
+          recoveryRule: formTier === 'milestone' ? formRecoveryRule.trim() : '',
+          frictionLevel: formFrictionLevel,
+          scheduledDate: formTier === 'leaf' ? formScheduledDate.trim() || null : null,
+          estimatedSprints: estSprintsNum,
         })
         setDrawerMode('inspect')
       } else {
@@ -488,6 +582,11 @@ export function GoalMindMapPanel() {
           visibility: formVisibility,
           dueDate: formDueDate.trim() || null,
           binding,
+          likelyFailurePoint: formTier === 'milestone' ? formFailurePoint.trim() : '',
+          recoveryRule: formTier === 'milestone' ? formRecoveryRule.trim() : '',
+          frictionLevel: formFrictionLevel,
+          scheduledDate: formTier === 'leaf' ? formScheduledDate.trim() || null : null,
+          estimatedSprints: estSprintsNum,
         })
         if (created) setSelectedId(created.id)
         setDrawerMode('inspect')
@@ -501,6 +600,7 @@ export function GoalMindMapPanel() {
     if (!selectedNode) return
     const shouldCascade = selectedNode.childCount > 0 ? cascadeDelete : false
     await deleteGoalNode(selectedNode.id, shouldCascade)
+    if (fovealLeafId === selectedNode.id) setFovealLeafId(null)
     setConfirmDelete(false)
     setCascadeDelete(false)
     setSelectedId(null)
@@ -546,7 +646,15 @@ export function GoalMindMapPanel() {
                   aria-selected={isActive}
                   disabled={!lens.available}
                   title={lens.description}
-                  onClick={() => lens.available && setGoalMapLens(lens.id)}
+                  onClick={() => {
+                    if (!lens.available) return
+                    if (lens.id === 'focus') {
+                      handleToggleFocusLens(true)
+                    } else {
+                      setFovealLeafId(null)
+                      setGoalMapLens(lens.id)
+                    }
+                  }}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                     isActive
                       ? 'bg-[#22c58b] text-[#06130e]'
@@ -610,7 +718,24 @@ export function GoalMindMapPanel() {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => void loadGoalMap()}
+            onClick={() => handleToggleFocusLens()}
+            aria-pressed={isFovealFocusActive}
+            data-testid="focus-lens-toggle"
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+              isFovealFocusActive
+                ? 'border-[#22c58b] bg-[#22c58b]/18 text-[#22c58b]'
+                : 'border-[#1f2733] bg-[#090b0e] text-[#98a4b5] hover:border-[#2d3848] hover:text-[#f3f5f7]'
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            {isFovealFocusActive ? 'Focus Lens On' : 'Focus Lens'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void loadGoalMap()
+              void loadFocusTelemetry()
+            }}
             disabled={goalMapLoading}
             aria-label="Refresh Goal Mind Map"
             className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#1f2733] bg-[#090b0e] text-[#98a4b5] transition hover:border-[#2d3848] hover:text-[#f3f5f7]"
@@ -626,6 +751,57 @@ export function GoalMindMapPanel() {
             Add Node
           </button>
         </div>
+      </div>
+
+      {/* Huberman Ultradian Guardrail Banner */}
+      <div
+        data-testid="ultradian-guardrail-banner"
+        data-load-status={focusTelemetry.targetDayLoad.loadStatus}
+        className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-xs ${
+          focusTelemetry.targetDayLoad.loadStatus === 'overloaded'
+            ? 'border-[#f06464]/50 bg-[#f06464]/10'
+            : focusTelemetry.targetDayLoad.loadStatus === 'caution'
+              ? 'border-[#e5a54b]/50 bg-[#e5a54b]/10'
+              : 'border-[#1f2733] bg-[#11151b]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+              focusTelemetry.targetDayLoad.loadStatus === 'overloaded'
+                ? 'bg-[#f06464]/20 text-[#f06464]'
+                : focusTelemetry.targetDayLoad.loadStatus === 'caution'
+                  ? 'bg-[#e5a54b]/20 text-[#e5a54b]'
+                  : 'bg-[#22c58b]/15 text-[#22c58b]'
+            }`}
+          >
+            <Brain className="h-3 w-3" />
+            Ultradian Load:{' '}
+            {focusTelemetry.targetDayLoad.deepCognitiveBouts}/3 deep bouts
+          </span>
+          <span className="text-[11px] tabular-nums text-[#98a4b5]">
+            {focusTelemetry.targetDayLoad.focusMinutes}m focused today ·{' '}
+            {focusTelemetry.targetDayLoad.brainWorkouts} workout
+            {focusTelemetry.targetDayLoad.brainWorkouts === 1 ? '' : 's'}
+          </span>
+          {focusTelemetry.summary.avgEffortRpe !== null && (
+            <span className="hidden text-[11px] tabular-nums text-[#687588] sm:inline">
+              · Avg RPE {focusTelemetry.summary.avgEffortRpe}/10
+            </span>
+          )}
+        </div>
+        {focusTelemetry.targetDayLoad.nudge && (
+          <p
+            data-testid="ultradian-recovery-nudge"
+            className={`text-[11px] font-medium ${
+              focusTelemetry.targetDayLoad.loadStatus === 'overloaded'
+                ? 'text-[#f06464]'
+                : 'text-[#e5a54b]'
+            }`}
+          >
+            {focusTelemetry.targetDayLoad.nudge}
+          </p>
+        )}
       </div>
 
       {/* Main Split: Interactive Spatial Canvas + Click-to-Inspect Side Drawer */}
@@ -758,24 +934,35 @@ export function GoalMindMapPanel() {
                   ))}
                   {layout.edges.map((edge) => {
                     const targetNode = goalMap.nodes.find((n) => n.id === edge.targetId)
+                    const isActiveFocusEdge =
+                      isFovealFocusActive &&
+                      activeFocusPathIds.has(edge.sourceId) &&
+                      activeFocusPathIds.has(edge.targetId)
+                    const isPeripheralEdge = isFovealFocusActive && !isActiveFocusEdge
                     const isSelectedEdge =
-                      selectedId === edge.sourceId || selectedId === edge.targetId
-                    const edgeStroke = isSelectedEdge
-                      ? HEALTH_STYLE[targetNode?.health ?? 'neutral'].stroke
-                      : '#2a3546'
+                      isActiveFocusEdge ||
+                      selectedId === edge.sourceId ||
+                      selectedId === edge.targetId
+                    const edgeStroke = isActiveFocusEdge
+                      ? '#22c58b'
+                      : isSelectedEdge
+                        ? HEALTH_STYLE[targetNode?.health ?? 'neutral'].stroke
+                        : '#2a3546'
                     return (
                       <path
                         key={edge.id}
                         d={edge.path}
                         fill="none"
                         stroke={edgeStroke}
-                        strokeWidth={isSelectedEdge ? 2.4 : 1.5}
+                        strokeWidth={isActiveFocusEdge ? 2.8 : isSelectedEdge ? 2.4 : 1.5}
                         opacity={
-                          targetNode?.tier === 'leaf' && targetNode.telemetry.isCompleted
-                            ? 0.35
-                            : isSelectedEdge
-                              ? 0.95
-                              : 0.65
+                          isPeripheralEdge
+                            ? 0.12
+                            : targetNode?.tier === 'leaf' && targetNode.telemetry.isCompleted
+                              ? 0.35
+                              : isSelectedEdge
+                                ? 0.95
+                                : 0.65
                         }
                       />
                     )
@@ -791,6 +978,15 @@ export function GoalMindMapPanel() {
                     node.tier === 'leaf' &&
                     (node.telemetry.isCompleted || node.status === 'completed')
                   const hasWarning = Boolean(node.binding && !node.telemetry.resolved)
+                  const isPeripheral = isFovealFocusActive && !activeFocusPathIds.has(node.id)
+                  const fovealState = isFovealFocusActive
+                    ? isPeripheral
+                      ? 'peripheral'
+                      : 'active'
+                    : 'normal'
+                  const peripheralClasses = isPeripheral
+                    ? 'opacity-20 blur-[2px] pointer-events-none'
+                    : ''
 
                   const commonStyle = {
                     left: `${pn.x}px`,
@@ -807,10 +1003,14 @@ export function GoalMindMapPanel() {
                         data-testid={`goal-node-${node.id}`}
                         data-tier="core"
                         data-health={node.health}
+                        data-foveal-state={fovealState}
                         style={commonStyle}
                         onClick={() => {
                           setSelectedId(node.id)
+                          setFovealLeafId(null)
+                          if (goalMapLens === 'focus') setGoalMapLens('telemetry')
                           setConfirmDelete(false)
+                          setEditingPremortem(false)
                           setDrawerMode('inspect')
                         }}
                         aria-label={`North Star: ${node.title}`}
@@ -818,7 +1018,7 @@ export function GoalMindMapPanel() {
                           isSelected
                             ? 'border-[#38bdf8] ring-2 ring-[#38bdf8]/40'
                             : 'border-[#38bdf8]/55 hover:border-[#38bdf8]'
-                        }`}
+                        } ${peripheralClasses}`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="inline-flex items-center gap-1 rounded-full bg-[#38bdf8]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#38bdf8]">
@@ -851,10 +1051,14 @@ export function GoalMindMapPanel() {
                         data-testid={`goal-node-${node.id}`}
                         data-tier="pillar"
                         data-health={node.health}
+                        data-foveal-state={fovealState}
                         style={commonStyle}
                         onClick={() => {
                           setSelectedId(node.id)
+                          setFovealLeafId(null)
+                          if (goalMapLens === 'focus') setGoalMapLens('telemetry')
                           setConfirmDelete(false)
+                          setEditingPremortem(false)
                           setDrawerMode('inspect')
                         }}
                         aria-label={`Pillar: ${node.title} (${hStyle.label})`}
@@ -862,7 +1066,7 @@ export function GoalMindMapPanel() {
                           isSelected
                             ? `${hStyle.border} ring-2 ring-white/20`
                             : `${hStyle.border} hover:bg-[#151b24]`
-                        }`}
+                        } ${peripheralClasses}`}
                       >
                         <div className="relative flex items-center justify-center">
                           <ProgressRing
@@ -907,10 +1111,14 @@ export function GoalMindMapPanel() {
                         data-testid={`goal-node-${node.id}`}
                         data-tier="milestone"
                         data-health={node.health}
+                        data-foveal-state={fovealState}
                         style={commonStyle}
                         onClick={() => {
                           setSelectedId(node.id)
+                          setFovealLeafId(null)
+                          if (goalMapLens === 'focus') setGoalMapLens('telemetry')
                           setConfirmDelete(false)
+                          setEditingPremortem(false)
                           setDrawerMode('inspect')
                         }}
                         aria-label={`Milestone: ${node.title}${
@@ -922,7 +1130,7 @@ export function GoalMindMapPanel() {
                           isSelected
                             ? 'border-[#22c58b] ring-2 ring-[#22c58b]/30'
                             : 'border-[#263142] hover:border-[#3b4b63]'
-                        }`}
+                        } ${peripheralClasses}`}
                       >
                         <div className="relative flex items-center justify-center">
                           <ProgressRing
@@ -945,6 +1153,13 @@ export function GoalMindMapPanel() {
                             {hasWarning && (
                               <AlertTriangle className="h-3 w-3 shrink-0 text-[#f06464]" />
                             )}
+                            {Boolean(node.recoveryRule?.trim()) &&
+                              (node.health === 'amber' || node.health === 'red') && (
+                                <ShieldAlert
+                                  aria-label="Recovery rule active"
+                                  className="h-3 w-3 shrink-0 text-[#e5a54b]"
+                                />
+                              )}
                           </div>
                           {node.telemetry.displayValue && (
                             <p className="mt-0.5 truncate text-[10px] tabular-nums text-[#98a4b5]">
@@ -956,7 +1171,7 @@ export function GoalMindMapPanel() {
                     )
                   }
 
-                  // Leaf Node
+                  // Leaf Node — selecting enters Foveal Focus Mode
                   return (
                     <button
                       key={node.id}
@@ -964,10 +1179,14 @@ export function GoalMindMapPanel() {
                       data-testid={`goal-node-${node.id}`}
                       data-tier="leaf"
                       data-completed={isCompletedLeaf ? 'true' : 'false'}
+                      data-foveal-state={fovealState}
                       style={commonStyle}
                       onClick={() => {
                         setSelectedId(node.id)
+                        setFovealLeafId(node.id)
+                        setGoalMapLens('focus')
                         setConfirmDelete(false)
+                        setEditingPremortem(false)
                         setDrawerMode('inspect')
                       }}
                       aria-label={`Action: ${node.title}${isCompletedLeaf ? ' (completed)' : ''}`}
@@ -975,9 +1194,9 @@ export function GoalMindMapPanel() {
                         isCompletedLeaf
                           ? 'border-[#1f2733] bg-[#0d1015]/80 opacity-50 hover:opacity-75'
                           : isSelected
-                            ? 'border-[#22c58b] bg-[#11151b] ring-2 ring-[#22c58b]/30'
+                            ? 'border-[#22c58b] bg-[#11151b] ring-2 ring-[#22c58b]/30 shadow-[0_0_24px_rgba(34,197,139,0.22)]'
                             : 'border-[#263142] bg-[#11151b]/95 hover:border-[#3b4b63]'
-                      }`}
+                      } ${peripheralClasses}`}
                     >
                       {isCompletedLeaf ? (
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#22c58b]" />
@@ -1159,6 +1378,98 @@ export function GoalMindMapPanel() {
                   </select>
                 </div>
               </div>
+
+              {/* Foreshadowing Failure Protocol (Pre-Mortem) for Milestone Nodes */}
+              {formTier === 'milestone' && (
+                <div
+                  data-testid="milestone-premortem-form-section"
+                  className="space-y-2.5 rounded-xl border border-[#e5a54b]/35 bg-[#090b0e] p-3"
+                >
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#e5a54b]">
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    Foreshadowing Failure (Pre-Mortem)
+                  </div>
+                  <div>
+                    <label htmlFor="gm-failure-point" className="block text-[11px] text-[#98a4b5]">
+                      What is the most likely point of failure?
+                    </label>
+                    <textarea
+                      id="gm-failure-point"
+                      rows={2}
+                      value={formFailurePoint}
+                      onChange={(e) => setFormFailurePoint(e.target.value)}
+                      placeholder="e.g. Late evening fatigue causes skipped training sessions..."
+                      className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7] outline-none focus:border-[#e5a54b]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="gm-recovery-rule" className="block text-[11px] text-[#98a4b5]">
+                      What is your immediate recovery rule when this happens?
+                    </label>
+                    <textarea
+                      id="gm-recovery-rule"
+                      rows={2}
+                      value={formRecoveryRule}
+                      onChange={(e) => setFormRecoveryRule(e.target.value)}
+                      placeholder="e.g. Switch immediately to a 25m morning floor session before 08:30..."
+                      className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7] outline-none focus:border-[#e5a54b]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Ultradian Friction & Scheduling for Leaf Nodes */}
+              {formTier === 'leaf' && (
+                <div className="space-y-2 rounded-xl border border-[#1f2733] bg-[#090b0e] p-3">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#a855f7]">
+                    <Brain className="h-3.5 w-3.5" />
+                    Ultradian Effort &amp; Scheduling
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label htmlFor="gm-friction" className="block text-[10px] text-[#98a4b5]">
+                        Friction
+                      </label>
+                      <select
+                        id="gm-friction"
+                        value={formFrictionLevel}
+                        onChange={(e) => setFormFrictionLevel(e.target.value as GoalFrictionLevel)}
+                        className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2 py-1.5 text-xs text-[#f3f5f7]"
+                      >
+                        <option value="low">Low</option>
+                        <option value="medium">Medium</option>
+                        <option value="high">High</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="gm-scheduled" className="block text-[10px] text-[#98a4b5]">
+                        Scheduled Day
+                      </label>
+                      <input
+                        id="gm-scheduled"
+                        type="date"
+                        value={formScheduledDate}
+                        onChange={(e) => setFormScheduledDate(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2 py-1.5 text-xs text-[#f3f5f7]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="gm-est-sprints" className="block text-[10px] text-[#98a4b5]">
+                        Est. Sprints
+                      </label>
+                      <input
+                        id="gm-est-sprints"
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={formEstimatedSprints}
+                        onChange={(e) => setFormEstimatedSprints(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2 py-1.5 text-xs text-[#f3f5f7]"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Live Telemetry Binding Editor */}
               <div className="space-y-2.5 rounded-xl border border-[#1f2733] bg-[#090b0e] p-3">
@@ -1591,6 +1902,148 @@ export function GoalMindMapPanel() {
                   </p>
                 )}
               </div>
+
+              {/* Triggered Recovery Rule Alert when Milestone slips to Amber/Red */}
+              {selectedNode.tier === 'milestone' &&
+                (selectedNode.health === 'amber' || selectedNode.health === 'red') &&
+                (selectedNode.recoveryRule?.trim() || selectedNode.likelyFailurePoint?.trim()) && (
+                  <div
+                    data-testid="premortem-recovery-alert"
+                    className={`rounded-xl border p-3 text-xs ${
+                      selectedNode.health === 'red'
+                        ? 'border-[#f06464]/55 bg-[#f06464]/12'
+                        : 'border-[#e5a54b]/55 bg-[#e5a54b]/12'
+                    }`}
+                  >
+                    <p
+                      className={`flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${
+                        selectedNode.health === 'red' ? 'text-[#f06464]' : 'text-[#e5a54b]'
+                      }`}
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      Recovery Rule Triggered ({HEALTH_STYLE[selectedNode.health].label})
+                    </p>
+                    {selectedNode.recoveryRule?.trim() && (
+                      <p className="mt-1.5 font-medium leading-relaxed text-[#f3f5f7]">
+                        {selectedNode.recoveryRule}
+                      </p>
+                    )}
+                    {selectedNode.likelyFailurePoint?.trim() && (
+                      <p className="mt-1 text-[11px] text-[#98a4b5]">
+                        Likely failure point: {selectedNode.likelyFailurePoint}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+              {/* Embedded Foveal Focus Execution Panel for Leaf Nodes */}
+              {selectedNode.tier === 'leaf' && (
+                <FocusExecutionPanel
+                  node={selectedNode}
+                  parentMilestone={activeFocusParentMilestone}
+                  onExitFocus={isFovealFocusActive ? () => handleToggleFocusLens(false) : undefined}
+                />
+              )}
+
+              {/* Milestone Pre-Mortem Card + Quick Inline Editor */}
+              {selectedNode.tier === 'milestone' && (
+                <div
+                  data-testid="milestone-premortem-card"
+                  className="rounded-xl border border-[#1f2733] bg-[#090b0e] p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-[#e5a54b]">
+                      <ShieldAlert className="h-3 w-3" />
+                      Pre-Mortem Protocol
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineFailurePoint(selectedNode.likelyFailurePoint ?? '')
+                        setInlineRecoveryRule(selectedNode.recoveryRule ?? '')
+                        setEditingPremortem((v) => !v)
+                      }}
+                      className="text-[11px] font-medium text-[#38bdf8] hover:underline"
+                    >
+                      {editingPremortem ? 'Cancel' : 'Edit Pre-Mortem'}
+                    </button>
+                  </div>
+
+                  {editingPremortem ? (
+                    <div className="mt-2.5 space-y-2">
+                      <div>
+                        <label
+                          htmlFor="inline-failure-point"
+                          className="block text-[10px] text-[#98a4b5]"
+                        >
+                          Most likely point of failure
+                        </label>
+                        <textarea
+                          id="inline-failure-point"
+                          rows={2}
+                          value={inlineFailurePoint}
+                          onChange={(e) => setInlineFailurePoint(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7]"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="inline-recovery-rule"
+                          className="block text-[10px] text-[#98a4b5]"
+                        >
+                          Immediate recovery rule
+                        </label>
+                        <textarea
+                          id="inline-recovery-rule"
+                          rows={2}
+                          value={inlineRecoveryRule}
+                          onChange={(e) => setInlineRecoveryRule(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-[#1f2733] bg-[#11151b] px-2.5 py-1.5 text-xs text-[#f3f5f7]"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await updateMilestonePremortem(
+                            selectedNode.id,
+                            inlineFailurePoint,
+                            inlineRecoveryRule,
+                          )
+                          setEditingPremortem(false)
+                        }}
+                        className="w-full rounded-lg bg-[#e5a54b] py-1.5 text-xs font-semibold text-[#06130e] hover:opacity-90"
+                      >
+                        Save Pre-Mortem
+                      </button>
+                    </div>
+                  ) : selectedNode.likelyFailurePoint?.trim() ||
+                    selectedNode.recoveryRule?.trim() ? (
+                    <div className="mt-2 space-y-1.5">
+                      {selectedNode.likelyFailurePoint?.trim() && (
+                        <div>
+                          <p className="text-[10px] uppercase tracking-wider text-[#687588]">
+                            Likely Failure Point
+                          </p>
+                          <p className="mt-0.5 text-[#98a4b5]">{selectedNode.likelyFailurePoint}</p>
+                        </div>
+                      )}
+                      {selectedNode.recoveryRule?.trim() && (
+                        <div>
+                          <p className="text-[10px] uppercase tracking-wider text-[#687588]">
+                            Immediate Recovery Rule
+                          </p>
+                          <p className="mt-0.5 text-[#f3f5f7]">{selectedNode.recoveryRule}</p>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-1.5 text-[11px] text-[#687588]">
+                      No pre-mortem defined yet. Foreshadowing failure doubles goal attainment when
+                      metrics slip.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Live Telemetry Card */}
               <div className="rounded-xl border border-[#1f2733] bg-[#090b0e] p-3">

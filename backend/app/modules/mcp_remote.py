@@ -2,7 +2,7 @@
 
 Implements the MCP Streamable HTTP specification (2025-03-26 / 2025-06-18 / 2025-11-25)
 with OAuth 2.1 Bearer token auth (plus Personal API Key support) and zero HTTP loopback:
-all 41 remote Arca tools execute directly in-process against DynamoDB.
+all 44 remote Arca tools execute directly in-process against DynamoDB.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from app.models import (
     ExpenseDeleteRequest,
     ExpenseUpdate,
     ExpenseUpdateItem,
+    FocusSprintCreate,
     GoalContributionCreate,
     GoalNodeBatchUpsert,
     GoalNodeBinding,
@@ -41,6 +42,7 @@ from app.models import (
     GoalNodeUpsert,
     ManualTradeBulkRequest,
     ManualTradeCreate,
+    MilestonePremortemUpdate,
     PortfolioCreate,
     TradeDeleteRequest,
     TradeMoveRequest,
@@ -51,6 +53,7 @@ from app.modules import (
     brain,
     dev_jobs,
     expenses,
+    focus,
     goal_map,
     goals,
     portfolio,
@@ -98,7 +101,10 @@ SERVER_INSTRUCTIONS = (
     "For the living Goal Mind Map (4-tier hierarchy: core -> pillar -> milestone -> leaf wired "
     "to live financial goals, accounts, portfolios, net worth, workout PRs/metrics, and Second "
     "Brain todos/memories), use `get_goal_map`, `upsert_goal_node` (supports `nodes: [...]` "
-    "batch creation with temporary parent refs), and `delete_goal_node`."
+    "batch creation with temporary parent refs), and `delete_goal_node`. "
+    "For the Huberman Focus Execution layer (90-minute ultradian focus sprints, friction-overcome "
+    "RPE logs, daily cognitive/workout overload guardrails, and Milestone Pre-Mortem recovery "
+    "rules), use `log_focus_sprint`, `get_focus_telemetry`, and `update_milestone_premortem`."
 )
 
 
@@ -1565,6 +1571,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "sort_order": {"type": "integer", "default": 0},
                             "color": {"type": "string"},
                             "binding": _GOAL_BINDING_SCHEMA,
+                            "likely_failure_point": {
+                                "type": "string",
+                                "description": "Milestone pre-mortem: most likely point of failure",
+                            },
+                            "recovery_rule": {
+                                "type": "string",
+                                "description": "Milestone pre-mortem: immediate recovery rule",
+                            },
+                            "friction_level": {
+                                "type": "string",
+                                "enum": ["low", "medium", "high"],
+                                "default": "medium",
+                            },
+                            "scheduled_date": {
+                                "type": "string",
+                                "description": "Optional YYYY-MM-DD date for ultradian planning",
+                            },
+                            "estimated_sprints": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 20,
+                                "default": 1,
+                            },
                         },
                         "required": ["tier", "title"],
                     },
@@ -1596,6 +1625,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "sort_order": {"type": "integer"},
                 "color": {"type": "string", "description": "Optional accent hex color"},
                 "binding": _GOAL_BINDING_SCHEMA,
+                "likely_failure_point": {
+                    "type": "string",
+                    "description": "Milestone pre-mortem: most likely point of failure",
+                },
+                "recovery_rule": {
+                    "type": "string",
+                    "description": "Milestone pre-mortem: immediate recovery rule",
+                },
+                "friction_level": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "Cognitive friction level for Leaf Nodes",
+                },
+                "scheduled_date": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD scheduled execution date",
+                },
+                "estimated_sprints": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Estimated 90-minute ultradian sprints required",
+                },
                 "clear_binding": {
                     "type": "boolean",
                     "default": False,
@@ -1624,6 +1676,121 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["node_id"],
         },
         "annotations": _destructive_annotations(idempotent=True),
+    },
+    {
+        "name": "log_focus_sprint",
+        "description": (
+            "Log a completed or aborted Huberman ultradian focus sprint linked to a Goal Mind Map "
+            "Leaf Node, with optional effort/friction RPE (1-10) and friction-overcome reflection. "
+            "Evaluates intermittent variable-ratio Dopamine RPE reinforcement and returns the "
+            "updated daily ultradian cognitive/physical load."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "type": "string",
+                    "description": "Linked Goal Mind Map Leaf Node ID from get_goal_map",
+                },
+                "duration_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 240,
+                    "description": "Actual minutes spent in the focus sprint",
+                },
+                "planned_minutes": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 180,
+                    "default": 90,
+                    "description": "Planned ultradian sprint duration in minutes (default 90)",
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD sprint date (defaults to today UTC)",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["completed", "aborted"],
+                    "default": "completed",
+                },
+                "effort_rpe": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": (
+                        "Optional friction/effort RPE score (1 = effortless, 10 = max friction)"
+                    ),
+                },
+                "friction_note": {
+                    "type": "string",
+                    "description": "Optional brief note on friction overcome during the sprint",
+                },
+                "mark_leaf_done": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true to also mark the linked Leaf Node as completed",
+                },
+            },
+            "required": ["node_id", "duration_minutes"],
+        },
+        "annotations": _write_annotations(idempotent=False),
+    },
+    {
+        "name": "get_focus_telemetry",
+        "description": (
+            "Read Huberman focus execution telemetry: sprint completion rate, peak focus hours, "
+            "friction-overcome RPE logs, and per-day ultradian overload guardrails combining "
+            "scheduled high-friction Leaf Nodes, completed sprints, and Second Brain workouts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 90,
+                    "default": 14,
+                    "description": "Rolling telemetry lookback window in days (1-90)",
+                },
+                "target_date": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD day to inspect (defaults to today UTC)",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["solo", "household"],
+                    "default": "solo",
+                },
+            },
+        },
+        "annotations": _ro_annotations(),
+    },
+    {
+        "name": "update_milestone_premortem",
+        "description": (
+            "Set or update the Foreshadowing Failure Protocol (Pre-Mortem) on a Goal Mind Map "
+            "Milestone Node: its most likely point of failure and immediate recovery rule."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "type": "string",
+                    "description": "Milestone Node ID from get_goal_map",
+                },
+                "likely_failure_point": {
+                    "type": "string",
+                    "description": "What is the most likely point of failure?",
+                },
+                "recovery_rule": {
+                    "type": "string",
+                    "description": "What is your immediate recovery rule when this happens?",
+                },
+            },
+            "required": ["node_id", "likely_failure_point", "recovery_rule"],
+        },
+        "annotations": _write_annotations(idempotent=True),
     },
 ]
 
@@ -2418,6 +2585,16 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                     node_kw["due_date"] = str(entry["due_date"])
                 if entry.get("color"):
                     node_kw["color"] = str(entry["color"])
+                if entry.get("likely_failure_point") is not None:
+                    node_kw["likely_failure_point"] = str(entry["likely_failure_point"])
+                if entry.get("recovery_rule") is not None:
+                    node_kw["recovery_rule"] = str(entry["recovery_rule"])
+                if entry.get("friction_level"):
+                    node_kw["friction_level"] = str(entry["friction_level"])
+                if entry.get("scheduled_date"):
+                    node_kw["scheduled_date"] = str(entry["scheduled_date"])
+                if entry.get("estimated_sprints") is not None:
+                    node_kw["estimated_sprints"] = int(entry["estimated_sprints"])
                 if isinstance(entry.get("binding"), dict):
                     node_kw["binding"] = GoalNodeBinding(**entry["binding"])
                 batch_models.append(GoalNodeUpsert(**node_kw))
@@ -2439,6 +2616,11 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
                 "due_date",
                 "sort_order",
                 "color",
+                "likely_failure_point",
+                "recovery_rule",
+                "friction_level",
+                "scheduled_date",
+                "estimated_sprints",
             ):
                 if key in args and args[key] is not None:
                     patch_kw[key] = args[key]
@@ -2468,6 +2650,16 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
             create_kw["due_date"] = str(args["due_date"])
         if args.get("color"):
             create_kw["color"] = str(args["color"])
+        if args.get("likely_failure_point") is not None:
+            create_kw["likely_failure_point"] = str(args["likely_failure_point"])
+        if args.get("recovery_rule") is not None:
+            create_kw["recovery_rule"] = str(args["recovery_rule"])
+        if args.get("friction_level"):
+            create_kw["friction_level"] = str(args["friction_level"])
+        if args.get("scheduled_date"):
+            create_kw["scheduled_date"] = str(args["scheduled_date"])
+        if args.get("estimated_sprints") is not None:
+            create_kw["estimated_sprints"] = int(args["estimated_sprints"])
         if isinstance(args.get("binding"), dict):
             create_kw["binding"] = GoalNodeBinding(**args["binding"])
         return goal_map.upsert_goal_node(
@@ -2479,6 +2671,44 @@ def _execute_tool(name: str, args: dict[str, Any], ctx: AuthContext) -> Any:
         return goal_map.delete_goal_node(
             node_id=str(args["node_id"]).strip(),
             cascade=bool(args.get("cascade", False)),
+            ctx=ctx,
+        )
+
+    if name == "log_focus_sprint":
+        sprint_kw: dict[str, Any] = {
+            "node_id": str(args["node_id"]).strip(),
+            "duration_minutes": int(args["duration_minutes"]),
+            "planned_minutes": int(args.get("planned_minutes") or 90),
+            "status": str(args.get("status") or "completed"),
+            "friction_note": str(args.get("friction_note") or ""),
+            "mark_leaf_done": bool(args.get("mark_leaf_done", False)),
+        }
+        if args.get("date"):
+            sprint_kw["date"] = str(args["date"])
+        if args.get("effort_rpe") is not None:
+            sprint_kw["effort_rpe"] = int(args["effort_rpe"])
+        return focus.create_focus_sprint(
+            payload=FocusSprintCreate(**sprint_kw),
+            ctx=ctx,
+        )
+
+    if name == "get_focus_telemetry":
+        days_val = max(1, min(90, int(args.get("days") or 14)))
+        target_dt = str(args["target_date"]).strip() if args.get("target_date") else None
+        return focus.get_focus_telemetry(
+            days=days_val,
+            target_date=target_dt,
+            scope=str(args.get("scope") or "solo"),  # type: ignore[arg-type]
+            ctx=ctx,
+        )
+
+    if name == "update_milestone_premortem":
+        return focus.update_milestone_premortem(
+            node_id=str(args["node_id"]).strip(),
+            payload=MilestonePremortemUpdate(
+                likely_failure_point=str(args.get("likely_failure_point") or ""),
+                recovery_rule=str(args.get("recovery_rule") or ""),
+            ),
             ctx=ctx,
         )
 

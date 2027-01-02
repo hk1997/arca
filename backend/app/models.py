@@ -514,6 +514,8 @@ GoalBindingMetric = Literal[
     "completion",
 ]
 GoalMapLens = Literal["telemetry", "focus", "alignment"]
+GoalFrictionLevel = Literal["low", "medium", "high"]
+FocusSprintStatus = Literal["completed", "aborted"]
 
 
 def _validate_iso_date_opt(value: str | None) -> str | None:
@@ -523,11 +525,11 @@ def _validate_iso_date_opt(value: str | None) -> str | None:
     if not cleaned:
         return None
     if len(cleaned) != 10 or cleaned[4] != "-" or cleaned[7] != "-":
-        raise ValueError("due_date must be formatted as YYYY-MM-DD")
+        raise ValueError("date must be formatted as YYYY-MM-DD")
     try:
         datetime.strptime(cleaned, "%Y-%m-%d")
     except ValueError as exc:
-        raise ValueError("due_date must be a valid YYYY-MM-DD date") from exc
+        raise ValueError("date must be a valid YYYY-MM-DD date") from exc
     return cleaned
 
 
@@ -568,8 +570,14 @@ class GoalNodeUpsert(BaseModel):
     sort_order: int = 0
     color: str | None = Field(default=None, max_length=32)
     binding: GoalNodeBinding | None = None
+    # Phase 2 Huberman Neuroscience & Focus Execution fields (additive)
+    likely_failure_point: str = Field(default="", max_length=600)
+    recovery_rule: str = Field(default="", max_length=600)
+    friction_level: GoalFrictionLevel = "medium"
+    scheduled_date: str | None = Field(default=None, max_length=32)
+    estimated_sprints: int = Field(default=1, ge=1, le=20)
 
-    @field_validator("title", "description", mode="before")
+    @field_validator("title", "description", "likely_failure_point", "recovery_rule", mode="before")
     @classmethod
     def _strip_text(cls, v: object) -> object:
         return v.strip() if isinstance(v, str) else v
@@ -582,9 +590,9 @@ class GoalNodeUpsert(BaseModel):
             return stripped or None
         return v
 
-    @field_validator("due_date")
+    @field_validator("due_date", "scheduled_date")
     @classmethod
-    def _check_due_date(cls, v: str | None) -> str | None:
+    def _check_dates(cls, v: str | None) -> str | None:
         return _validate_iso_date_opt(v)
 
 
@@ -603,8 +611,14 @@ class GoalNodePatch(BaseModel):
     sort_order: int | None = None
     color: str | None = Field(default=None, max_length=32)
     binding: GoalNodeBinding | None = None
+    # Phase 2 Huberman Neuroscience & Focus Execution fields (additive)
+    likely_failure_point: str | None = Field(default=None, max_length=600)
+    recovery_rule: str | None = Field(default=None, max_length=600)
+    friction_level: GoalFrictionLevel | None = None
+    scheduled_date: str | None = Field(default=None, max_length=32)
+    estimated_sprints: int | None = Field(default=None, ge=1, le=20)
 
-    @field_validator("title", "description", mode="before")
+    @field_validator("title", "description", "likely_failure_point", "recovery_rule", mode="before")
     @classmethod
     def _strip_patch_text(cls, v: object) -> object:
         return v.strip() if isinstance(v, str) else v
@@ -617,9 +631,42 @@ class GoalNodePatch(BaseModel):
             return stripped or None
         return v
 
-    @field_validator("due_date")
+    @field_validator("due_date", "scheduled_date")
     @classmethod
-    def _check_patch_due_date(cls, v: str | None) -> str | None:
+    def _check_patch_dates(cls, v: str | None) -> str | None:
+        return _validate_iso_date_opt(v)
+
+
+class MilestonePremortemUpdate(BaseModel):
+    likely_failure_point: str = Field(default="", max_length=600)
+    recovery_rule: str = Field(default="", max_length=600)
+
+    @field_validator("likely_failure_point", "recovery_rule", mode="before")
+    @classmethod
+    def _strip_premortem_text(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class FocusSprintCreate(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+    duration_minutes: int = Field(ge=1, le=240)
+    planned_minutes: int = Field(default=90, ge=5, le=180)
+    date: str | None = Field(default=None, max_length=32)
+    started_at: str | None = Field(default=None, max_length=64)
+    completed_at: str | None = Field(default=None, max_length=64)
+    status: FocusSprintStatus = "completed"
+    effort_rpe: int | None = Field(default=None, ge=1, le=10)
+    friction_note: str = Field(default="", max_length=1000)
+    mark_leaf_done: bool = False
+
+    @field_validator("node_id", "friction_note", mode="before")
+    @classmethod
+    def _strip_sprint_text(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("date")
+    @classmethod
+    def _check_sprint_date(cls, v: str | None) -> str | None:
         return _validate_iso_date_opt(v)
 
 
