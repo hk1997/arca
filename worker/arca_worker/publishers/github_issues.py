@@ -409,3 +409,25 @@ class GitHubIssueTracker:
                 )
             )
         return found
+
+    def get_pr_state(self, pr_number: int, *, target_repo: str) -> str:
+        """Return uppercase GitHub PR state ('OPEN', 'MERGED', 'CLOSED') or '' on error."""
+        raw = self._gh(
+            [
+                "pr",
+                "view",
+                str(pr_number),
+                "--repo",
+                target_repo,
+                "--json",
+                "state",
+            ],
+            check=False,
+        )
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return ""
+        return str(data.get("state") or "").strip().upper()

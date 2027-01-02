@@ -236,6 +236,8 @@ class IssueTracker(Protocol):
         tracked_issue_numbers: set[int],
     ) -> list[ExternalFeatureRequest]: ...
 
+    def get_pr_state(self, pr_number: int, *, target_repo: str) -> str: ...
+
 
 class AgentExecutor(Protocol):
     """Coding agent execution contract (Mac `agy -p`, Remote Agent, or GH Actions CLI)."""

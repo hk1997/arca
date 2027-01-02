@@ -268,6 +268,9 @@ def test_feature_worker_github_issue_sync_end_to_end() -> None:
                 )
             ]
 
+        def get_pr_state(self, pr_number: int, *, target_repo: str) -> str:
+            return "OPEN"
+
     class _Exec:
         executor_kind: ExecutorKind = "agy_local"
         requires_local_worktree = True
@@ -321,3 +324,93 @@ def test_feature_worker_github_issue_sync_end_to_end() -> None:
     # 3. PR opened & posted back to issue #44 with pr-open label
     assert q.updates[-1][1].status == "pr_open"
     assert any(num == 44 and "pull/108" in body for num, body, _lbls, _close in tracker.notified)
+
+
+def test_auto_completes_merged_prs_and_cancels_closed_prs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = GitHubIssueTracker(state_path=tmp_path / "sync_state.json")
+
+    def fake_gh(args: list[str], *, check: bool = True) -> str:
+        if args[:2] == ["pr", "view"]:
+            pr_num = args[2]
+            if pr_num == "8":
+                return json.dumps({"state": "MERGED"})
+            if pr_num == "9":
+                return json.dumps({"state": "CLOSED"})
+            return json.dumps({"state": "OPEN"})
+        return ""
+
+    monkeypatch.setattr(tracker, "_gh", fake_gh)
+    assert tracker.get_pr_state(8, target_repo="hk1997/arca") == "MERGED"
+    assert tracker.get_pr_state(9, target_repo="hk1997/arca") == "CLOSED"
+    assert tracker.get_pr_state(10, target_repo="hk1997/arca") == "OPEN"
+
+    merged_job = FeatureJob(
+        id="feat_m1",
+        title="Merged PR job",
+        description="Done",
+        status="pr_open",
+        pr_number=8,
+        issue_number=5,
+    )
+    closed_job = FeatureJob(
+        id="feat_c1",
+        title="Closed PR job",
+        description="Dropped",
+        status="pr_open",
+        pr_number=9,
+    )
+
+    class _Queue:
+        def __init__(self) -> None:
+            self.actions: list[tuple[str, str, str]] = []
+
+        def list_jobs(self, *, status: str | None = None, limit: int = 50) -> list[FeatureJob]:
+            return [merged_job, closed_job]
+
+        def create_job(self, **_kwargs: Any) -> FeatureJob:
+            raise AssertionError("should not create")
+
+        def apply_action(self, job_id: str, *, action: str, comment: str = "") -> dict[str, Any]:
+            self.actions.append((job_id, action, comment))
+            return {"id": job_id, "status": action}
+
+        def claim_next(self, **_kwargs: Any) -> ClaimedWork | None:
+            return None
+
+        def report_update(self, job_id: str, update: RunnerUpdate) -> dict[str, Any]:
+            return {"id": job_id}
+
+    class _Exec:
+        executor_kind: ExecutorKind = "agy_local"
+        requires_local_worktree = True
+
+        def run(self, **_kwargs: Any) -> ExecutionResult:
+            raise AssertionError("should not execute")
+
+    class _Pub:
+        def prepare_worktree(self, job: FeatureJob, *, phase: PhaseKind) -> WorktreeHandle:
+            raise AssertionError("unused")
+
+        def list_changed_files(self, handle: WorktreeHandle, *, base_branch: str) -> list[str]:
+            return []
+
+        def ensure_committed_and_publish(self, *_args: Any, **_kwargs: Any) -> PublishedPR:
+            raise AssertionError("unused")
+
+        def cleanup_worktree(self, handle: WorktreeHandle) -> None:
+            return None
+
+    q = _Queue()
+    worker = FeatureWorker(
+        queue=q,  # type: ignore[arg-type]
+        executor=_Exec(),
+        publisher=_Pub(),
+        issue_tracker=tracker,
+        runner_id="mac-sync",
+        heartbeat_interval_seconds=0,
+    )
+    assert worker.run_once() is False
+    assert ("feat_m1", "complete", "PR #8 merged on GitHub") in q.actions
+    assert ("feat_c1", "cancel", "PR #9 closed without merging") in q.actions

@@ -169,8 +169,45 @@ class FeatureWorker:
         except Exception as exc:
             logger.warning("Failed to ingest untracked GitHub issues: %s", exc)
 
-        # 2. Poll slash commands on tracked issues waiting on human review
+        # 2. Auto-complete/cancel pr_open jobs whose PR was merged or closed on GitHub
+        resolved_job_ids: set[str] = set()
         for job in jobs:
+            if job.status != "pr_open" or not job.pr_number or job.target_repo != self._target_repo:
+                continue
+            try:
+                pr_state = self._issue_tracker.get_pr_state(
+                    job.pr_number, target_repo=job.target_repo
+                )
+            except Exception as exc:
+                logger.warning("Failed to check PR #%s state: %s", job.pr_number, exc)
+                continue
+            if pr_state == "MERGED":
+                try:
+                    self._queue.apply_action(
+                        job.id,
+                        action="complete",
+                        comment=f"PR #{job.pr_number} merged on GitHub",
+                    )
+                    resolved_job_ids.add(job.id)
+                    logger.info("Marked job %s completed (PR #%s merged)", job.id, job.pr_number)
+                except Exception as exc:
+                    logger.warning("Failed to auto-complete job %s: %s", job.id, exc)
+            elif pr_state == "CLOSED":
+                try:
+                    self._queue.apply_action(
+                        job.id,
+                        action="cancel",
+                        comment=f"PR #{job.pr_number} closed without merging",
+                    )
+                    resolved_job_ids.add(job.id)
+                    logger.info("Marked job %s cancelled (PR #%s closed)", job.id, job.pr_number)
+                except Exception as exc:
+                    logger.warning("Failed to auto-cancel job %s: %s", job.id, exc)
+
+        # 3. Poll slash commands on tracked issues waiting on human review
+        for job in jobs:
+            if job.id in resolved_job_ids:
+                continue
             if not job.issue_number or job.target_repo != self._target_repo:
                 continue
             if job.status not in {"awaiting_approval", "pr_open", "failed"}:
