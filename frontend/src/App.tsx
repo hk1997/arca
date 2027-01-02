@@ -4,6 +4,7 @@ import { QuickAddSheet } from './components/QuickAddSheet'
 import { ArcaProvider, useArca } from './state/arcaStore'
 import { AuthView } from './views/AuthView'
 import { BrainView } from './views/BrainView'
+import { DocumentsView } from './views/DocumentsView'
 import { HomeView } from './views/HomeView'
 import { HubView } from './views/HubView'
 import { InvestView } from './views/InvestView'
@@ -21,6 +22,8 @@ function ActiveScreen() {
       return <InvestView />
     case 'brain':
       return <BrainView />
+    case 'documents':
+      return <DocumentsView />
     case 'hub':
       return <HubView />
     default:

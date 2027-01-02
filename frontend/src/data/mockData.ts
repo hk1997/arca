@@ -1,6 +1,6 @@
 export type CurrencyCode = 'GBP' | 'USD' | 'INR'
 export type ViewScope = 'household' | 'solo'
-export type TabId = 'home' | 'wealth' | 'spend' | 'invest' | 'brain' | 'hub'
+export type TabId = 'home' | 'wealth' | 'spend' | 'invest' | 'brain' | 'documents' | 'hub'
 
 export const CURRENCY_SYMBOL: Record<CurrencyCode, string> = {
   GBP: '£',
@@ -1294,6 +1294,343 @@ export const INITIAL_FOCUS_SPRINTS: FocusSprint[] = [
     reinforcementCueType: null,
     reinforcementMessage: null,
     createdAt: `${DEMO_TODAY_ISO}T12:15:00.000Z`,
+  },
+]
+
+// ── Arca Document Hub (S3 + Facts-First Index) ────────────────────────────────
+
+export type DocumentSensitivity = 'mcp_readable' | 'mcp_masked' | 'vault_only'
+export type DocumentLifecycle = 'active' | 'expiring_soon' | 'expired' | 'archived'
+export type DocumentFactValue = string | number | boolean
+
+export interface DocumentItem {
+  id: string
+  ownerId: string
+  title: string
+  owner: string
+  category: string
+  taxYear: string
+  lifecycle: DocumentLifecycle
+  issuer: string
+  issueDate: string | null
+  expiryDate: string | null
+  daysRemaining: number | null
+  packets: string[]
+  facts: Record<string, DocumentFactValue>
+  summary: string
+  searchKeywords: string[]
+  s3Key: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  sensitivity: DocumentSensitivity
+  pinnedWallet: boolean
+  verified: boolean
+  extractionStatus: 'pending' | 'extracted' | 'failed' | 'manual'
+  extractionProvider: 'gemini' | 'heuristic' | 'manual'
+  extractionError?: string
+  sourcePath?: string
+  previewUrl: string | null
+  downloadUrl: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export const DOCUMENT_OWNER_PRESETS = [
+  'Hardik',
+  'Saumya',
+  'Household',
+  'Ram Khandelwal',
+  'Anuradha Khandelwal',
+  'Mataji',
+] as const
+
+export const DOCUMENT_PARENTS_OWNERS = [
+  'Ram Khandelwal',
+  'Anuradha Khandelwal',
+  'Mataji',
+] as const
+
+export const DOCUMENT_CATEGORY_PRESETS = [
+  'Identity & Cards',
+  'Immigration & Visas',
+  'Tax & ITR',
+  'Employment',
+  'Health',
+  'Housing & Bills',
+  'Vehicles',
+  'Education',
+  'Other',
+] as const
+
+function isoDaysFromNow(deltaDays: number): string {
+  const dt = new Date(Date.now() + deltaDays * 86_400_000)
+  return dt.toISOString().slice(0, 10)
+}
+
+export function computeDocumentLifecycle(
+  expiryDate: string | null,
+  storedLifecycle?: DocumentLifecycle,
+): { lifecycle: DocumentLifecycle; daysRemaining: number | null } {
+  if (storedLifecycle === 'archived') {
+    return { lifecycle: 'archived', daysRemaining: null }
+  }
+  if (!expiryDate) {
+    return { lifecycle: 'active', daysRemaining: null }
+  }
+  const expMs = Date.parse(`${expiryDate.slice(0, 10)}T00:00:00Z`)
+  if (!Number.isFinite(expMs)) {
+    return { lifecycle: 'active', daysRemaining: null }
+  }
+  const todayStr = new Date().toISOString().slice(0, 10)
+  const todayMs = Date.parse(`${todayStr}T00:00:00Z`)
+  const days = Math.round((expMs - todayMs) / 86_400_000)
+  if (days < 0) return { lifecycle: 'expired', daysRemaining: days }
+  if (days <= 90) return { lifecycle: 'expiring_soon', daysRemaining: days }
+  return { lifecycle: 'active', daysRemaining: days }
+}
+
+export const INITIAL_DOCUMENTS: DocumentItem[] = [
+  {
+    id: 'doc_demo_passport',
+    ownerId: 'demo-user',
+    title: 'Indian Passport — Hardik',
+    owner: 'Hardik',
+    category: 'Identity & Cards',
+    taxYear: 'Evergreen',
+    lifecycle: 'active',
+    issuer: 'Ministry of External Affairs, India',
+    issueDate: '2021-06-12',
+    expiryDate: isoDaysFromNow(1600),
+    daysRemaining: 1600,
+    packets: ['ILR 2028 Pack'],
+    facts: {
+      passport_number: 'Z6284910',
+      place_of_issue: 'Jaipur',
+      nationality: 'Indian',
+      dob: '1997-04-14',
+    },
+    summary: 'Primary international passport with UK Skilled Worker eVisa linked.',
+    searchKeywords: ['passport', 'travel', 'hardik', 'id', 'ilr'],
+    s3Key: 'docs/demo-hh/doc_demo_passport/hardik_passport.pdf',
+    filename: 'hardik_passport.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 420_100,
+    sensitivity: 'mcp_readable',
+    pinnedWallet: true,
+    verified: true,
+    extractionStatus: 'extracted',
+    extractionProvider: 'gemini',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:00:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:00:00.000Z`,
+  },
+  {
+    id: 'doc_demo_evisa',
+    ownerId: 'demo-user',
+    title: 'UK Skilled Worker eVisa',
+    owner: 'Hardik',
+    category: 'Immigration & Visas',
+    taxYear: '2026-27',
+    lifecycle: 'active',
+    issuer: 'UK Home Office',
+    issueDate: '2023-08-01',
+    expiryDate: isoDaysFromNow(620),
+    daysRemaining: 620,
+    packets: ['ILR 2028 Pack'],
+    facts: {
+      ukvi_id: 'UKVI-9842-1120',
+      visa_route: 'Skilled Worker',
+      ni_number: 'QQ123456C',
+      right_to_work: 'Full-time',
+    },
+    summary: 'Digital UKVI immigration status linked to passport Z6284910. Eligible for ILR in 2028.',
+    searchKeywords: ['evisa', 'visa', 'brp', 'ilr', 'ukvi', 'share code', 'hardik'],
+    s3Key: 'docs/demo-hh/doc_demo_evisa/hardik_uk_evisa.pdf',
+    filename: 'hardik_uk_evisa.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 218_500,
+    sensitivity: 'mcp_readable',
+    pinnedWallet: true,
+    verified: true,
+    extractionStatus: 'extracted',
+    extractionProvider: 'gemini',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:05:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:05:00.000Z`,
+  },
+  {
+    id: 'doc_demo_pan',
+    ownerId: 'demo-user',
+    title: 'PAN & Aadhaar Card Bundle',
+    owner: 'Saumya',
+    category: 'Identity & Cards',
+    taxYear: 'Evergreen',
+    lifecycle: 'active',
+    issuer: 'Income Tax Department / UIDAI',
+    issueDate: '2018-03-20',
+    expiryDate: null,
+    daysRemaining: null,
+    packets: ['ITR 2024-25'],
+    facts: {
+      pan_number: 'ABCDE1234F',
+      aadhaar_last4: '8921',
+    },
+    summary: 'Masked sensitivity example: MCP exposes last-4 digits and Arca UI link only.',
+    searchKeywords: ['pan', 'aadhaar', 'saumya', 'kyc', 'tax'],
+    s3Key: 'docs/demo-hh/doc_demo_pan/saumya_pan_aadhaar.pdf',
+    filename: 'saumya_pan_aadhaar.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 310_400,
+    sensitivity: 'mcp_masked',
+    pinnedWallet: true,
+    verified: true,
+    extractionStatus: 'extracted',
+    extractionProvider: 'gemini',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:10:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:10:00.000Z`,
+  },
+  {
+    id: 'doc_demo_sonet',
+    ownerId: 'demo-user',
+    title: 'Kia Sonet Comprehensive Insurance',
+    owner: 'Ram Khandelwal',
+    category: 'Vehicles',
+    taxYear: '2026-27',
+    lifecycle: 'expiring_soon',
+    issuer: 'HDFC ERGO General Insurance',
+    issueDate: isoDaysFromNow(-340),
+    expiryDate: isoDaysFromNow(25),
+    daysRemaining: 25,
+    packets: ['Parents Essentials'],
+    facts: {
+      policy_number: 'HDFC-2309-88412',
+      registration_number: 'RJ14-CX-4490',
+      idv_inr: '890000',
+      ncb_pct: '35%',
+    },
+    summary: 'Zero-dep + engine protect motor policy for Papa’s Kia Sonet. Renew before expiry.',
+    searchKeywords: ['papa', 'ram', 'sonet', 'kia', 'car', 'insurance', 'motor', 'parents'],
+    s3Key: 'docs/demo-hh/doc_demo_sonet/papa_kia_sonet_insurance.pdf',
+    filename: 'papa_kia_sonet_insurance.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 512_000,
+    sensitivity: 'mcp_readable',
+    pinnedWallet: false,
+    verified: true,
+    extractionStatus: 'extracted',
+    extractionProvider: 'gemini',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:15:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:15:00.000Z`,
+  },
+  {
+    id: 'doc_demo_health_mom',
+    ownerId: 'demo-user',
+    title: 'Family Floater Health e-Card',
+    owner: 'Anuradha Khandelwal',
+    category: 'Health',
+    taxYear: '2026-27',
+    lifecycle: 'expiring_soon',
+    issuer: 'Niva Bupa Health Insurance',
+    issueDate: isoDaysFromNow(-300),
+    expiryDate: isoDaysFromNow(65),
+    daysRemaining: 65,
+    packets: ['Parents Essentials'],
+    facts: {
+      policy_number: 'NB-7741-90211',
+      tpa_helpline: '1860-500-8888',
+      sum_insured_inr: '2500000',
+      members: 'Ram, Anuradha, Mataji',
+    },
+    summary: 'Cashless hospitalisation health e-Card covering Ram, Anuradha, and Mataji.',
+    searchKeywords: ['mom', 'anuradha', 'papa', 'mataji', 'health', 'ecard', 'insurance', 'parents'],
+    s3Key: 'docs/demo-hh/doc_demo_health_mom/parents_health_ecard.pdf',
+    filename: 'parents_health_ecard.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 194_300,
+    sensitivity: 'mcp_readable',
+    pinnedWallet: true,
+    verified: true,
+    extractionStatus: 'extracted',
+    extractionProvider: 'gemini',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:20:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:20:00.000Z`,
+  },
+  {
+    id: 'doc_demo_itr',
+    ownerId: 'demo-user',
+    title: 'ITR-V Acknowledgement FY 2024-25',
+    owner: 'Household',
+    category: 'Tax & ITR',
+    taxYear: 'FY 2024-25',
+    lifecycle: 'active',
+    issuer: 'Income Tax Department India',
+    issueDate: '2025-07-18',
+    expiryDate: null,
+    daysRemaining: null,
+    packets: ['ITR 2024-25'],
+    facts: {
+      ack_number: '551982041070725',
+      assessment_year: 'AY 2025-26',
+      filing_status: 'E-Verified',
+    },
+    summary: 'Filed and e-verified India income tax return acknowledgement for FY 2024-25.',
+    searchKeywords: ['itr', 'tax', 'india', 'fy24-25', 'acknowledgement'],
+    s3Key: 'docs/demo-hh/doc_demo_itr/itr_fy24_25.pdf',
+    filename: 'itr_fy24_25.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 158_900,
+    sensitivity: 'mcp_readable',
+    pinnedWallet: false,
+    verified: false,
+    extractionStatus: 'extracted',
+    extractionProvider: 'heuristic',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:25:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:25:00.000Z`,
+  },
+  {
+    id: 'doc_demo_e65',
+    ownerId: 'demo-user',
+    title: 'E65 Tenancy & Council Tax Agreement',
+    owner: 'Household',
+    category: 'Housing & Bills',
+    taxYear: '2026-27',
+    lifecycle: 'active',
+    issuer: 'London Borough & Letting Agent',
+    issueDate: '2026-04-01',
+    expiryDate: isoDaysFromNow(220),
+    daysRemaining: 220,
+    packets: ['ILR 2028 Pack'],
+    facts: {
+      council_tax_band: 'Band D',
+      account_ref: 'CT-8821049',
+      property_code: 'E65',
+    },
+    summary: 'Proof of UK address & tenancy agreement for ILR cohabitation evidence.',
+    searchKeywords: ['e65', 'rent', 'tenancy', 'council', 'address', 'proof', 'ilr'],
+    s3Key: 'docs/demo-hh/doc_demo_e65/e65_tenancy_agreement.pdf',
+    filename: 'e65_tenancy_agreement.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 640_200,
+    sensitivity: 'mcp_readable',
+    pinnedWallet: false,
+    verified: true,
+    extractionStatus: 'extracted',
+    extractionProvider: 'gemini',
+    previewUrl: null,
+    downloadUrl: null,
+    createdAt: `${DEMO_TODAY_ISO}T08:30:00.000Z`,
+    updatedAt: `${DEMO_TODAY_ISO}T08:30:00.000Z`,
   },
 ]
 

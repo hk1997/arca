@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
   AlertCircle,
   Brain,
   CheckCircle2,
+  FileText,
   Grid2x2,
   Home,
   Landmark,
@@ -12,6 +13,7 @@ import {
   Plus,
   ReceiptText,
   RefreshCw,
+  Search,
   TrendingUp,
   User,
   Users,
@@ -19,13 +21,15 @@ import {
 } from 'lucide-react'
 import { CURRENCY_SYMBOL, type CurrencyCode, type TabId } from '../data/mockData'
 import { useArca } from '../state/arcaStore'
+import { FactFinderPalette } from './FactFinderPalette'
 
-const NAV_ITEMS: { id: TabId; label: string; icon: typeof Home }[] = [
+const NAV_ITEMS: { id: TabId; label: string; mobileLabel?: string; icon: typeof Home }[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'wealth', label: 'Wealth', icon: Landmark },
   { id: 'spend', label: 'Spend', icon: ReceiptText },
   { id: 'invest', label: 'Invest', icon: TrendingUp },
   { id: 'brain', label: 'Brain', icon: Brain },
+  { id: 'documents', label: 'Documents', mobileLabel: 'Docs', icon: FileText },
   { id: 'hub', label: 'Hub', icon: Grid2x2 },
 ]
 
@@ -62,7 +66,20 @@ export function AppShell({ children }: { children: ReactNode }) {
   } = useArca()
 
   const [profileOpen, setProfileOpen] = useState(false)
+  const [factFinderOpen, setFactFinderOpen] = useState(false)
   const initials = getInitials(userName, userEmail)
+  const containerMaxWidth = activeTab === 'documents' ? 'max-w-6xl' : 'max-w-4xl'
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setFactFinderOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   const cycleCurrency = () => {
     const idx = CURRENCIES.indexOf(currency)
@@ -144,7 +161,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Sticky Top Header */}
         <header className="sticky top-0 z-20 border-b border-[#1f2733] bg-[#090b0e]/92 backdrop-blur">
-          <div className="mx-auto flex h-14 max-w-4xl items-center justify-between px-4">
+          <div className={`mx-auto flex h-14 ${containerMaxWidth} items-center justify-between px-4`}>
             <div className="flex items-center gap-2 md:hidden">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#22c58b]/15 text-[#22c58b] ring-1 ring-[#22c58b]/30">
                 <Layers className="h-4 w-4" />
@@ -152,8 +169,22 @@ export function AppShell({ children }: { children: ReactNode }) {
               <span className="text-base font-semibold tracking-tight">Arca</span>
             </div>
 
-            <div className="hidden text-sm font-medium capitalize text-[#98a4b5] md:block">
-              {NAV_ITEMS.find((i) => i.id === activeTab)?.label}
+            <div className="hidden items-center gap-3 md:flex">
+              <span className="text-sm font-medium capitalize text-[#98a4b5]">
+                {NAV_ITEMS.find((i) => i.id === activeTab)?.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => setFactFinderOpen(true)}
+                aria-label="Open Fact Finder"
+                className="inline-flex items-center gap-2 rounded-full border border-[#1f2733] bg-[#11151b] px-3 py-1 text-xs text-[#687588] transition hover:border-[#2d3848] hover:text-[#f3f5f7]"
+              >
+                <Search className="h-3 w-3 text-[#22c58b]" />
+                <span>Find facts…</span>
+                <kbd className="rounded bg-[#171d26] px-1.5 py-0.5 text-[10px] font-medium text-[#98a4b5]">
+                  ⌘K
+                </kbd>
+              </button>
             </div>
 
             <div className="flex items-center gap-2">
@@ -189,6 +220,16 @@ export function AppShell({ children }: { children: ReactNode }) {
                   <span>Household</span>
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setFactFinderOpen(true)}
+                aria-label="Search facts"
+                title="Fact Finder (Cmd+K)"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-[#1f2733] bg-[#11151b] text-[#98a4b5] transition hover:border-[#2d3848] hover:text-[#f3f5f7] md:hidden"
+              >
+                <Search className="h-3.5 w-3.5" />
+              </button>
 
               <button
                 type="button"
@@ -290,7 +331,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         )}
 
         {/* Scrollable Content */}
-        <main className="mx-auto w-full max-w-4xl flex-1 px-4 pb-28 pt-5 md:pb-10">
+        <main className={`mx-auto w-full ${containerMaxWidth} flex-1 px-4 pb-28 pt-5 md:pb-10`}>
           {children}
         </main>
       </div>
@@ -310,8 +351,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         aria-label="Mobile navigation"
         className="safe-bottom fixed inset-x-0 bottom-0 z-20 border-t border-[#1f2733] bg-[#0d1015]/95 backdrop-blur md:hidden"
       >
-        <div className="mx-auto grid max-w-md grid-cols-5">
-          {MOBILE_NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+        <div className="mx-auto grid max-w-md grid-cols-6">
+          {MOBILE_NAV_ITEMS.map(({ id, label, mobileLabel, icon: Icon }) => {
             const active = activeTab === id
             return (
               <button
@@ -324,12 +365,15 @@ export function AppShell({ children }: { children: ReactNode }) {
                 }`}
               >
                 <Icon className="h-5 w-5" />
-                <span>{label}</span>
+                <span>{mobileLabel ?? label}</span>
               </button>
             )
           })}
         </div>
       </nav>
+
+      {/* Global Cmd+K Fact Finder Palette */}
+      <FactFinderPalette open={factFinderOpen} onClose={() => setFactFinderOpen(false)} />
 
       {/* Profile & Account Modal */}
       {profileOpen && (

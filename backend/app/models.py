@@ -738,3 +738,154 @@ class FocusSprintCreate(BaseModel):
         return _validate_iso_date_opt(v)
 
 
+# ── Arca Document Hub (S3 + Facts-First Index) ────────────────────────────────
+DocumentSensitivity = Literal["mcp_readable", "mcp_masked", "vault_only"]
+DocumentLifecycle = Literal["active", "expiring_soon", "expired", "archived"]
+DocumentFactValue = str | int | float | bool
+
+
+def _validate_facts_dict(
+    facts: dict[str, DocumentFactValue] | None,
+) -> dict[str, DocumentFactValue] | None:
+    if facts is None:
+        return None
+    if len(facts) > 60:
+        raise ValueError("facts cannot contain more than 60 entries")
+    cleaned: dict[str, DocumentFactValue] = {}
+    for raw_k, raw_v in facts.items():
+        k = str(raw_k).strip()[:80]
+        if not k:
+            continue
+        if isinstance(raw_v, bool):
+            cleaned[k] = raw_v
+        elif isinstance(raw_v, (int, float)):
+            if not math.isfinite(float(raw_v)):
+                raise ValueError(f"fact '{k}' must be a finite number")
+            cleaned[k] = raw_v
+        else:
+            cleaned[k] = str(raw_v).strip()[:500]
+    return cleaned
+
+
+class DocumentPresignRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    mime_type: str = Field(default="application/pdf", min_length=3, max_length=120)
+    size_bytes: int | None = Field(default=None, ge=1, le=25 * 1024 * 1024)
+
+    @field_validator("filename", "mime_type", mode="before")
+    @classmethod
+    def _strip_presign_str(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class DocumentRegisterRequest(BaseModel):
+    s3_key: str = Field(min_length=1, max_length=400)
+    filename: str = Field(min_length=1, max_length=200)
+    mime_type: str = Field(default="application/pdf", max_length=120)
+    size_bytes: int | None = Field(default=None, ge=0, le=25 * 1024 * 1024)
+    title: str | None = Field(default=None, max_length=240)
+    owner: str | None = Field(default=None, max_length=80)
+    category: str | None = Field(default=None, max_length=80)
+    tax_year: str | None = Field(default=None, max_length=40)
+    issuer: str | None = Field(default=None, max_length=160)
+    issue_date: str | None = Field(default=None, max_length=32)
+    expiry_date: str | None = Field(default=None, max_length=32)
+    packets: list[str] = Field(default_factory=list, max_length=20)
+    facts: dict[str, DocumentFactValue] = Field(default_factory=dict)
+    summary: str = Field(default="", max_length=16000)
+    search_keywords: list[str] = Field(default_factory=list, max_length=32)
+    sensitivity: DocumentSensitivity = "mcp_readable"
+    pinned_wallet: bool = False
+    verified: bool = False
+    source_path: str = Field(default="", max_length=500)
+    auto_extract: bool = True
+
+    @field_validator(
+        "s3_key",
+        "filename",
+        "mime_type",
+        "title",
+        "owner",
+        "category",
+        "tax_year",
+        "issuer",
+        "summary",
+        "source_path",
+        mode="before",
+    )
+    @classmethod
+    def _strip_doc_str(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("issue_date", "expiry_date")
+    @classmethod
+    def _check_doc_dates(cls, v: str | None) -> str | None:
+        return _validate_iso_date_opt(v)
+
+    @field_validator("facts")
+    @classmethod
+    def _check_doc_facts(
+        cls, v: dict[str, DocumentFactValue]
+    ) -> dict[str, DocumentFactValue]:
+        return _validate_facts_dict(v) or {}
+
+
+class DocumentExtractRequest(BaseModel):
+    force_overwrite: bool = False
+
+
+class DocumentPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    owner: str | None = Field(default=None, min_length=1, max_length=80)
+    category: str | None = Field(default=None, min_length=1, max_length=80)
+    tax_year: str | None = Field(default=None, min_length=1, max_length=40)
+    lifecycle: DocumentLifecycle | None = None
+    issuer: str | None = Field(default=None, max_length=160)
+    issue_date: str | None = Field(default=None, max_length=32)
+    expiry_date: str | None = Field(default=None, max_length=32)
+    packets: list[str] | None = Field(default=None, max_length=20)
+    facts: dict[str, DocumentFactValue] | None = None
+    replace_facts: bool = False
+    summary: str | None = Field(default=None, max_length=16000)
+    search_keywords: list[str] | None = Field(default=None, max_length=32)
+    sensitivity: DocumentSensitivity | None = None
+    pinned_wallet: bool | None = None
+    verified: bool | None = None
+
+    @field_validator(
+        "title",
+        "owner",
+        "category",
+        "tax_year",
+        "issuer",
+        "summary",
+        mode="before",
+    )
+    @classmethod
+    def _strip_patch_doc_str(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("issue_date", "expiry_date")
+    @classmethod
+    def _check_patch_doc_dates(cls, v: str | None) -> str | None:
+        return _validate_iso_date_opt(v)
+
+    @field_validator("facts")
+    @classmethod
+    def _check_patch_doc_facts(
+        cls, v: dict[str, DocumentFactValue] | None
+    ) -> dict[str, DocumentFactValue] | None:
+        return _validate_facts_dict(v)
+
+
+class DocumentExtractorConfigUpdate(BaseModel):
+    gemini_api_key: str | None = Field(default=None, max_length=256)
+    gemini_model: str | None = Field(default=None, min_length=2, max_length=80)
+    enabled: bool | None = None
+
+    @field_validator("gemini_api_key", "gemini_model", mode="before")
+    @classmethod
+    def _strip_cfg_str(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+

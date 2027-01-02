@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     cognito_client_id: str = ""
     public_base_url: str = ""
     media_bucket_name: str = ""
+    gemini_api_key: str = ""
+    gemini_extract_model: str = "gemini-2.5-flash"
 
 
 @lru_cache

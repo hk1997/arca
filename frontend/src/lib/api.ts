@@ -50,3 +50,17 @@ export async function apiUploadCsv<T>(path: string, file: File): Promise<T> {
   form.append('file', file)
   return apiFetch<T>(path, { method: 'POST', body: form })
 }
+
+export async function apiUploadDocument<T>(
+  file: File,
+  metadata?: Record<string, unknown>,
+  autoExtract = true,
+): Promise<T> {
+  const form = new FormData()
+  form.append('file', file)
+  if (metadata && Object.keys(metadata).length > 0) {
+    form.append('metadata', JSON.stringify(metadata))
+  }
+  form.append('auto_extract', autoExtract ? 'true' : 'false')
+  return apiFetch<T>('/api/v1/documents/upload', { method: 'POST', body: form })
+}
